@@ -1,0 +1,98 @@
+namespace cad_core.part_doc_full_tests
+
+test "full 50 feature part doc configs hcproj and disk cache" {
+    let doc = cad_core.part_doc_full.PartDocumentFull.new("TOPlus_Spannfutter_Full", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+
+    let id_sk = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Basis_Skizze",
+        cad_core.part_doc_full.FeatureKindFull.Sketch { plane: p_top, plane_feature_id: Option<u32>.None, sketch_json: "{}" }
+    )
+    let id_ext = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Grundkoerper",
+        cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: id_sk, depth_mm: 85.0, symmetric: false, reverse: false }
+    )
+    let id_fil = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Kantenverrundung",
+        cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids: [1u32, 2u32], radius_mm: 3.0, radius_end_mm: Option.Some(5.0) }
+    )
+    let _id_thd = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "M8_Gewinde",
+        cad_core.part_doc_full.FeatureKindFull.Thread {
+            face_id: 4u32, plane: p_top, x_mm: 20.0, y_mm: 0.0, designation: "M8x1.25",
+            nominal_dia_mm: 8.0, pitch_mm: 1.25, length_mm: 16.0, through_all: false,
+            is_internal: true, left_hand: false, modeled_3d: true, add_chamfer_lead: true,
+        }
+    )
+    let _id_knurl = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Raendelung",
+        cad_core.part_doc_full.FeatureKindFull.Knurl {
+            face_id: 2u32, plane: p_top, pattern: cad_core.threads.KnurlPattern.DiamondRGE,
+            pitch_mm: 1.0, length_mm: 20.0, offset_mm: 5.0, depth_mm: 0.4, modeled_3d: false,
+        }
+    )
+    let _id_sm = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Schutzblech",
+        cad_core.part_doc_full.FeatureKindFull.SheetMetal { part: cad_core.sheet_metal.SheetMetalPart.sample_bracket() }
+    )
+    let _id_weld = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Rahmen",
+        cad_core.part_doc_full.FeatureKindFull.WeldmentFrame { spec: cad_core.weldments.WeldmentFrameSpec.default() }
+    )
+    let _id_pipe = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "KSS_Leitung",
+        cad_core.part_doc_full.FeatureKindFull.PipeRouting { spec: cad_core.routing.PipeRouteSpec.default() }
+    )
+    assert(doc.features.len() == 8u64)
+
+    // Verify explicit parent extraction & parameter field application
+    let parents = cad_core.part_doc_full.FeatureKindFull.explicit_parents(doc.features[1u64].kind.clone())
+    assert(parents.len() == 1u64 && parents[0u64] == id_sk)
+    let fk_ext = doc.features[1u64].kind.clone()
+    assert(cad_core.part_doc_full.apply_feature_field_full(mut fk_ext, "depth_mm", 92.5))
+    doc.features[1u64].kind = fk_ext
+    assert(cad_core.part_doc_full.FeatureKindFull.kind_label_de(doc.features[2u64].kind.clone()) == "Verrundung")
+
+    // Verify configurations & deterministic content hash
+    let h_before = cad_core.part_doc_full.PartDocumentFull.content_hash(doc)
+    let ov = Map.new<str, f64>()
+    ov.insert("L_GESAMT", 95.0)
+    doc.configurations.push(cad_core.part_doc_full.PartConfiguration {
+        name: "Leichtbau", description: "Ohne Verrundung", parameter_overrides: ov, suppressed_feature_ids: [id_fil],
+    })
+    assert(cad_core.part_doc_full.PartDocumentFull.activate_configuration(mut doc, "Leichtbau"))
+    assert(doc.features[2u64].suppressed)
+    let h_after = cad_core.part_doc_full.PartDocumentFull.content_hash(doc)
+    assert(h_before != h_after)
+    let _ = id_ext
+
+    // Verify .hcproj SHA-256 manifest integrity & tamper detection
+    let entries: Vec<cad_core.part_doc_full.ProjectArchiveEntry> = [
+        cad_core.part_doc_full.ProjectArchiveEntry { path: "parts/toplus.hcad", payload: "{\"name\":\"TOPlus\"}" },
+        cad_core.part_doc_full.ProjectArchiveEntry { path: "imports/flansch.step", payload: "ISO-10303-21;" },
+    ]
+    let man = try {
+        cad_core.part_doc_full.build_project_manifest(
+            "TOPlus_Project", 1735000000u64, entries, "parts/toplus.hcad", Option<str>.None, Option<str>.None
+        )?
+    } catch {
+        _ => { assert(false); return }
+    }
+    let issues_ok = cad_core.part_doc_full.verify_project_manifest_integrity(man, entries)
+    assert(issues_ok.len() == 0u64)
+    entries[1u64].payload = "TAMPERED-STEP"
+    let issues_bad = cad_core.part_doc_full.verify_project_manifest_integrity(man, entries)
+    assert(issues_bad.len() == 1u64)
+
+    // Verify Disk Cache keying & LRU eviction
+    let k1 = cad_core.part_doc_full.compute_disk_cache_key("abc", 0.25)
+    let k2 = cad_core.part_doc_full.compute_disk_cache_key("abc", 0.10)
+    assert(k1 != k2 && k1.len() == 64u64)
+    let metas: Vec<cad_core.part_doc_full.DiskCacheEntryMeta> = [
+        cad_core.part_doc_full.DiskCacheEntryMeta { mtime_epoch_s: 100u64, byte_len: 500u64, entry_index: 0u64 },
+        cad_core.part_doc_full.DiskCacheEntryMeta { mtime_epoch_s: 300u64, byte_len: 500u64, entry_index: 1u64 },
+        cad_core.part_doc_full.DiskCacheEntryMeta { mtime_epoch_s: 200u64, byte_len: 500u64, entry_index: 2u64 },
+    ]
+    let ev = cad_core.part_doc_full.plan_disk_cache_eviction(metas, 2u64, 1000u64, Option.Some(0u64))
+    assert(ev.len() == 1u64 && ev[0u64] == 2u64)
+}

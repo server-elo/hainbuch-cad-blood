@@ -1,0 +1,92 @@
+namespace cad_core.cam_gen_tests
+
+fn make_box_cam_mesh(w: f64, h: f64, d: f64) -> cad_core.cam_gen.CamMeshInput {
+    let hw = 0.5 * w
+    let hd = 0.5 * d
+    let pos: Vec<[f64; 3]> = [
+        [-hw, 0.0, -hd], [hw, 0.0, -hd], [hw, h, -hd], [-hw, h, -hd],
+        [-hw, 0.0, hd], [hw, 0.0, hd], [hw, h, hd], [-hw, h, hd],
+    ]
+    let idx: Vec<u32> = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    ]
+    // Add one drillable M8 bore (r=4mm, full 360 deg), one large 24mm helical bore, and one 30-deg tilted face
+    let faces: Vec<cad_core.cam_gen.CamFaceInput> = [
+        cad_core.cam_gen.CamFaceInput {
+            id: 1u32, is_planar: false, is_cylindrical: true, is_internal: true,
+            radius_mm: 4.0, area_mm2: 2.0 * 3.141592653589793 * 4.0 * 15.0,
+            centroid: [15.0, 12.5, 0.0], normal: [0.0, 1.0, 0.0], axis_origin: [15.0, 12.5, 0.0],
+            bbox_min: [11.0, 5.0, -4.0], bbox_max: [19.0, 20.0, 4.0],
+        },
+        cad_core.cam_gen.CamFaceInput {
+            id: 2u32, is_planar: false, is_cylindrical: true, is_internal: true,
+            radius_mm: 12.0, area_mm2: 2.0 * 3.141592653589793 * 12.0 * 20.0,
+            centroid: [-15.0, 10.0, 0.0], normal: [0.0, 1.0, 0.0], axis_origin: [-15.0, 10.0, 0.0],
+            bbox_min: [-27.0, 0.0, -12.0], bbox_max: [-3.0, 20.0, 12.0],
+        },
+        cad_core.cam_gen.CamFaceInput {
+            id: 3u32, is_planar: true, is_cylindrical: false, is_internal: false,
+            radius_mm: 0.0, area_mm2: 120.0,
+            centroid: [0.0, 15.0, 18.0], normal: [0.0, 0.8660254, 0.5], axis_origin: [0.0, 15.0, 18.0],
+            bbox_min: [-10.0, 10.0, 14.0], bbox_max: [10.0, 20.0, 22.0],
+        },
+    ]
+    let threads: Vec<cad_core.cam_gen.CamThreadInput> = [
+        cad_core.cam_gen.CamThreadInput {
+            face_id: 1u32, designation: "M8x1.25", nominal_dia_mm: 8.0, pitch_mm: 1.25,
+            length_mm: 14.0, is_internal: true, left_hand: false,
+            axis_origin: [15.0, 13.0, 0.0], axis_dir: [0.0, 1.0, 0.0],
+        },
+    ]
+    cad_core.cam_gen.CamMeshInput {
+        positions: pos, indices: idx, faces: faces, threads: threads,
+        bbox_min: [-hw, 0.0, -hd], bbox_max: [hw, h, hd], volume_mm3: w * h * d,
+    }
+}
+
+test "full cam generator multi op and gouge free" {
+    let mesh = make_box_cam_mesh(80.0, 20.0, 60.0)
+    // Verify raycast & exact drop-cutter on flat top
+    match cad_core.cam_gen.ball_mill_safe_tip_y(mesh.positions, mesh.indices, 0.0, 0.0, 4.0, 30.0) {
+        Option.Some(ty) => assert(std.f64.abs(ty - 20.0) < 1e-6),
+        Option.None => assert(false),
+    }
+    // Verify 3+2 Euler decomposition roundtrip preserves tool axis
+    let eul = cad_core.cam_gen.compute_3plus2_euler_angles([0.0, -0.5, 0.8660254], Option<[f64; 3]>.None)
+    assert(std.f64.abs(eul.fanuc_j_deg - 30.0) < 0.1)
+
+    let cfg = cad_core.cam_gen.CamConfig.default()
+    cfg.enable_adaptive_trochoidal = true
+    let res = cad_core.cam_gen.generate_cam_program("HAINBUCH_FLANSCH", cad_core.materials.MaterialKind.AlloySteel42CrMo4, mesh, cfg)
+    assert(res.detected_holes.len() == 2u64)
+    assert(res.detected_tilted_faces == 1u64)
+    assert(res.segments.len() > 100u64)
+    assert(res.gouge_warnings.len() == 0u64)
+    assert(res.gcode.contains("G83"))
+    assert(res.gcode.contains("G84"))
+    assert(res.gcode.contains("G68.2"))
+    assert(res.gcode.contains("M30"))
+    assert(res.safety.envelope_checks_passed)
+    match res.tridexel_verification {
+        Option.Some(tv) => assert(tv.removed_volume_mm3 > 0.0),
+        Option.None => assert(false),
+    }
+
+    // Verify Siemens 840D & Heidenhain TNC dialect generation pass validation cleanly
+    let cfg_s = cad_core.cam_gen.CamConfig.default()
+    cfg_s.post_processor = cad_core.cam.PostProcessor.Siemens840D
+    let res_s = cad_core.cam_gen.generate_cam_program("FLANSCH_S840", cad_core.materials.MaterialKind.Aluminum6061, make_box_cam_mesh(60.0, 15.0, 50.0), cfg_s)
+    assert(res_s.safety.postprocessor_warnings.len() == 0u64)
+    assert(res_s.gcode.contains("SIEMENS 840D"))
+
+    let cfg_h = cad_core.cam_gen.CamConfig.default()
+    cfg_h.post_processor = cad_core.cam.PostProcessor.HeidenhainTnc
+    let res_h = cad_core.cam_gen.generate_cam_program("FLANSCH_TNC", cad_core.materials.MaterialKind.Aluminum6061, make_box_cam_mesh(60.0, 15.0, 50.0), cfg_h)
+    assert(res_h.safety.postprocessor_warnings.len() == 0u64)
+    assert(res_h.gcode.contains("BEGIN PGM"))
+}

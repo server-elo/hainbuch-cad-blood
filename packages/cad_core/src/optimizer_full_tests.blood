@@ -1,0 +1,74 @@
+namespace cad_core.optimizer_full_tests
+
+fn make_solid_box_mesh(w: f64, h: f64, d: f64) -> (Vec<[f64; 3]>, Vec<u32>) {
+    let hw = 0.5 * w
+    let hd = 0.5 * d
+    let pos: Vec<[f64; 3]> = [
+        [-hw, 0.0, -hd], [hw, 0.0, -hd], [hw, h, -hd], [-hw, h, -hd],
+        [-hw, 0.0, hd], [hw, 0.0, hd], [hw, h, hd], [-hw, h, hd],
+    ]
+    let idx: Vec<u32> = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    ]
+    (pos, idx)
+}
+
+test "optimizer full ligament two plane balance gdt and kss" {
+    let m = make_solid_box_mesh(120.0, 100.0, 120.0)
+    // 1. Point-in-solid & 301-point wall-ligament probe cage
+    assert(cad_core.optimizer_full.mesh_point_inside(m.0, m.1, [0.0, 50.0, 0.0]))
+    assert(!cad_core.optimizer_full.mesh_point_inside(m.0, m.1, [80.0, 50.0, 0.0]))
+
+    let p_bot = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    match cad_core.optimizer_full.build_balance_hole_ligament_probe_points(p_bot, 20.0, 0.0, 8.0, 20.0, 6.0) {
+        Option.Some(pts) => assert(pts.len() == 301u64),
+        Option.None => assert(false),
+    }
+    match cad_core.optimizer_full.probe_local_axial_solid_span(m.0, m.1, p_bot, 20.0, 0.0, 100.0) {
+        Option.Some(sp) => assert(sp[0] <= 0.1 && sp[1] >= 99.0),
+        Option.None => assert(false),
+    }
+    // Safe interior hole passes; hole near outer edge (x=56mm) fails wall ligament
+    assert(cad_core.optimizer_full.balance_hole_has_safe_wall_ligament_mesh(m.0, m.1, p_bot, 20.0, 0.0, 8.0, 20.0, 6.0))
+    assert(!cad_core.optimizer_full.balance_hole_has_safe_wall_ligament_mesh(m.0, m.1, p_bot, 56.0, 0.0, 8.0, 20.0, 6.0))
+
+    // 2. Two-plane static + dynamic couple balance optimization
+    let inp = cad_core.optimizer_full.SolidMassInertiaInput {
+        volume_mm3: 120.0 * 100.0 * 120.0, density_g_cm3: 7.85,
+        center_of_mass: [0.025, 50.0, 0.0],
+        bbox_min: [-60.0, 0.0, -60.0], bbox_max: [60.0, 100.0, 60.0],
+        ixy_kg_mm2: -4.5, ixz_kg_mm2: 0.0, iyz_kg_mm2: 0.0,
+    }
+    let cfg = cad_core.optimizer.AutoBalanceConfig.default()
+    cfg.rpm = 6000.0
+    cfg.target_g_mm_s = 2.5
+    let bal = cad_core.optimizer_full.optimize_two_plane_balance_holes(inp, m.0, m.1, cad_core.optimizer_full.BalancingAxis.Y, cfg)
+    assert(bal.applied)
+    assert(bal.ligament_verified)
+    assert(bal.holes.len() == 2u64)
+    assert(bal.after_g_stat_mm_s < bal.before_g_stat_mm_s)
+    assert(bal.after_g_dyn_mm_s < bal.before_g_dyn_mm_s)
+
+    // 3. Tolerance scan -> PMI GD&T applicator
+    let specs = cad_core.tolerance_scan.default_chuck_tolerance_specs()
+    let lc = cad_core.tolerance_scan.ScanLoadCase.default()
+    let scan = cad_core.tolerance_scan.run_assembly_tolerance_scan("TOPlus_Scan", lc, specs, 64u64)
+    let pmi: Vec<cad_core.drawing_pmi.GdtCalloutSpec> = Vec.new()
+    let topt = cad_core.optimizer_full.apply_tolerance_optimizations_to_gdt(mut pmi, scan)
+    assert(topt.details_de.len() > 0u64)
+
+    // 4. Symmetric KSS flush channels validator
+    let kss_ok = cad_core.optimizer_full.validate_and_plan_kss_flush_channels(
+        [-60.0, 0.0, -60.0], [60.0, 100.0, 60.0], cad_core.optimizer_full.BalancingAxis.Y, false, 6u32, 6.0, 70.0, 35.0
+    )
+    assert(kss_ok.valid && kss_ok.chord_web_mm > 20.0)
+    let kss_bad = cad_core.optimizer_full.validate_and_plan_kss_flush_channels(
+        [-60.0, 0.0, -60.0], [60.0, 100.0, 60.0], cad_core.optimizer_full.BalancingAxis.Y, false, 6u32, 6.0, 118.0, 35.0
+    )
+    assert(!kss_bad.valid)
+}

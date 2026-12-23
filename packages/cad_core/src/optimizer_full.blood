@@ -1,0 +1,641 @@
+namespace cad_core.optimizer_full
+
+// Closed-Loop Parametric Optimizer (1:1 port of crates/hainbuch-core/src/optimizer.rs lines 128-2310):
+// - 301-point 3D Wall-Ligament Probe Cage (8 axial stations x 3 rings x 12 azimuths + 5 bottom points)
+// - Irrational-jittered +X Ray-Parity Mesh Point-in-Solid Classifier (`mesh_point_inside`)
+// - 48-sample + 8-step Bisection Local Axial Solid Span Probe (`probe_local_axial_solid_span`)
+// - 1-Plane & 2-Plane ISO 1940-1 Static + Dynamic Couple Balance-Hole Optimizer (`optimize_two_plane_balance_holes`)
+// - PMI GD&T "Angst-Toleranzen" & Overconstraint Applicator (`apply_tolerance_optimizations_to_gdt`)
+// - Symmetric KSS Coolant Flush-Channel Validator & Planner (`validate_and_plan_kss_flush_channels`)
+// - Clone-first Material & Parameter Optimization Evaluator.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const LIGAMENT_N_CL: u64 = 8u64
+const LIGAMENT_N_RINGS: u64 = 3u64
+const LIGAMENT_N_AZ: u64 = 12u64
+const LIGAMENT_N_BOTTOM: u64 = 5u64
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BalancingAxis {
+    X,
+    Y,
+    Z,
+}
+
+@derive(std.Copy, std.Json)
+pub struct BalanceHoleSpec {
+    pub plane: cad_core.part_doc_full.PlaneRefFull,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub r_drill_mm: f64,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+}
+
+pub struct BalanceOptimizationResult {
+    pub applied: bool,
+    pub holes: Vec<BalanceHoleSpec>,
+    pub before_g_stat_mm_s: f64,
+    pub before_g_dyn_mm_s: f64,
+    pub after_g_stat_mm_s: f64,
+    pub after_g_dyn_mm_s: f64,
+    pub volume_removed_mm3: f64,
+    pub ligament_verified: bool,
+    pub summary_de: str,
+}
+
+pub struct ToleranceOptResult {
+    pub applied: bool,
+    pub added_gdt_count: u64,
+    pub updated_gdt_count: u64,
+    pub dimensional_notes_count: u64,
+    pub estimated_saving_pct: f64,
+    pub summary_de: str,
+    pub details_de: Vec<str>,
+}
+
+pub struct KssChannelPlan {
+    pub valid: bool,
+    pub plane: cad_core.part_doc_full.PlaneRefFull,
+    pub count: u32,
+    pub dia_mm: f64,
+    pub bcd_mm: f64,
+    pub depth_mm: f64,
+    pub chord_web_mm: f64,
+    pub est_volume_removed_mm3: f64,
+    pub summary_de: str,
+}
+
+pub struct SolidMassInertiaInput {
+    pub volume_mm3: f64,
+    pub density_g_cm3: f64,
+    pub center_of_mass: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub ixy_kg_mm2: f64,
+    pub ixz_kg_mm2: f64,
+    pub iyz_kg_mm2: f64,
+}
+
+// ---------------------------------------------------------------------------
+// 1. 3D Wall-Ligament Probe Cage & Watertight Mesh Point-in-Solid Classifier
+// ---------------------------------------------------------------------------
+
+fn norm3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = std.f64.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if std.f64.is_finite(l) && l > 1.0e-9 {
+        Option.Some([a[0] / l, a[1] / l, a[2] / l])
+    } else {
+        Option.None
+    }
+}
+
+fn add_scaled(base: [f64; 3], dir: [f64; 3], s: f64) -> [f64; 3] {
+    [base[0] + dir[0] * s, base[1] + dir[1] * s, base[2] + dir[2] * s]
+}
+
+/// Builds the 301-point 3D wall-ligament guard probe cage around a candidate balance hole
+/// (8 axial centerline stations + 8x3x12 radial rings at r_hole, r_hole+0.5*wall, r_hole+wall + 5 bottom points).
+pub fn build_balance_hole_ligament_probe_points(
+    plane: cad_core.part_doc_full.PlaneRefFull,
+    x_mm: f64,
+    y_mm: f64,
+    diameter_mm: f64,
+    depth_mm: f64,
+    wall_margin: f64,
+) -> Option<Vec<[f64; 3]>> {
+    if !std.f64.is_finite(diameter_mm) || !std.f64.is_finite(depth_mm) || !std.f64.is_finite(wall_margin)
+        || diameter_mm <= 0.0 || depth_mm <= 0.0 || wall_margin < 0.0
+    {
+        return Option.None
+    }
+    let frame = cad_core.part_doc_full.PlaneRefFull.to_frame(plane)
+    let u = match norm3(frame.u_axis) { Option.Some(v) => v, Option.None => return Option.None }
+    let v = match norm3(frame.v_axis) { Option.Some(w) => w, Option.None => return Option.None }
+    let n = match norm3(frame.normal) { Option.Some(w) => w, Option.None => return Option.None }
+    let p0 = [
+        frame.origin[0] + frame.u_axis[0] * x_mm + frame.v_axis[0] * y_mm,
+        frame.origin[1] + frame.u_axis[1] * x_mm + frame.v_axis[1] * y_mm,
+        frame.origin[2] + frame.u_axis[2] * x_mm + frame.v_axis[2] * y_mm,
+    ]
+    let r_hole = 0.5 * diameter_mm
+    let ring_radii = [r_hole, r_hole + 0.5 * wall_margin, r_hole + wall_margin]
+    let cap = LIGAMENT_N_CL + LIGAMENT_N_CL * LIGAMENT_N_RINGS * LIGAMENT_N_AZ + LIGAMENT_N_BOTTOM
+    let pts: Vec<[f64; 3]> = Vec.with_capacity(cap)
+    let cl_depths: Vec<f64> = Vec.with_capacity(LIGAMENT_N_CL)
+
+    let i = 0u64
+    while i < LIGAMENT_N_CL {
+        let t = (i.to_f64() + 0.5) / LIGAMENT_N_CL.to_f64()
+        let d = std.num.max(t * depth_mm, std.num.min(0.25, depth_mm))
+        cl_depths.push(d)
+        pts.push(add_scaled(p0, n, d))
+        i += 1u64
+    }
+    let ci = 0u64
+    while ci < cl_depths.len() {
+        let center = add_scaled(p0, n, cl_depths[ci])
+        let ri = 0u64
+        while ri < 3u64 {
+            let r_ring = ring_radii[ri]
+            let a = 0u64
+            while a < LIGAMENT_N_AZ {
+                let ang = a.to_f64() * (2.0 * PI / LIGAMENT_N_AZ.to_f64())
+                let pu = add_scaled(center, u, r_ring * std.f64.cos(ang))
+                pts.push(add_scaled(pu, v, r_ring * std.f64.sin(ang)))
+                a += 1u64
+            }
+            ri += 1u64
+        }
+        ci += 1u64
+    }
+    let bot_c = add_scaled(p0, n, depth_mm + wall_margin)
+    pts.push(bot_c)
+    let ba = 0u64
+    while ba < 4u64 {
+        let ang = ba.to_f64() * (0.5 * PI)
+        let pu = add_scaled(bot_c, u, r_hole * std.f64.cos(ang))
+        pts.push(add_scaled(pu, v, r_hole * std.f64.sin(ang)))
+        ba += 1u64
+    }
+    Option.Some(pts)
+}
+
+/// Evaluates point-in-solid flags from the 301-point ligament probe cage.
+pub fn evaluate_ligament_classification(inside: [bool]) -> bool {
+    let station_stride = LIGAMENT_N_RINGS * LIGAMENT_N_AZ
+    let expected = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride + LIGAMENT_N_BOTTOM
+    if inside.len() != expected { return false }
+    let first_in = for i in 0..LIGAMENT_N_CL {
+        if inside[i] { break Option.Some(i) }
+    } else { Option<u64>.None }
+    let first_idx = match first_in {
+        Option.Some(idx) => idx,
+        Option.None => return false,
+    }
+    let ci = first_idx
+    while ci < LIGAMENT_N_CL {
+        if !inside[ci] { return false }
+        let ring_off = LIGAMENT_N_CL + ci * station_stride
+        let k = 0u64
+        while k < station_stride {
+            if !inside[ring_off + k] { return false }
+            k += 1u64
+        }
+        ci += 1u64
+    }
+    let bot_off = LIGAMENT_N_CL + LIGAMENT_N_CL * station_stride
+    let bi = 0u64
+    while bi < LIGAMENT_N_BOTTOM {
+        if !inside[bot_off + bi] { return false }
+        bi += 1u64
+    }
+    true
+}
+
+/// Fast sub-millisecond point-in-solid classification against a watertight triangle mesh via +X ray parity.
+pub fn mesh_point_inside(positions: [[f64; 3]], indices: [u32], pt: [f64; 3]) -> bool {
+    if indices.len() < 12u64 || positions.len() == 0u64 { return false }
+    let ox = pt[0]
+    let oy = pt[1] + 1.3719e-5
+    let oz = pt[2] + 2.1937e-5
+    let hits = 0u64
+    let n_tri = indices.len() / 3u64
+    let n_pos = positions.len()
+    let t = 0u64
+    while t < n_tri {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+            let p0 = positions[i0]
+            let p1 = positions[i1]
+            let p2 = positions[i2]
+            let y_max = std.num.max(std.num.max(p0[1], p1[1]), p2[1])
+            let y_min = std.num.min(std.num.min(p0[1], p1[1]), p2[1])
+            if y_max >= oy && y_min <= oy {
+                let z_max = std.num.max(std.num.max(p0[2], p1[2]), p2[2])
+                let z_min = std.num.min(std.num.min(p0[2], p1[2]), p2[2])
+                if z_max >= oz && z_min <= oz {
+                    let x_max = std.num.max(std.num.max(p0[0], p1[0]), p2[0])
+                    if x_max >= ox - 1.0e-6 {
+                        let e1y = p1[1] - p0[1]
+                        let e1z = p1[2] - p0[2]
+                        let e2y = p2[1] - p0[1]
+                        let e2z = p2[2] - p0[2]
+                        let det = e1y * e2z - e1z * e2y
+                        if std.f64.abs(det) >= 1.0e-12 {
+                            let inv = 1.0 / det
+                            let dy = oy - p0[1]
+                            let dz = oz - p0[2]
+                            let u = (dy * e2z - dz * e2y) * inv
+                            if u >= 0.0 && u <= 1.0 {
+                                let v = (e1y * dz - e1z * dy) * inv
+                                if v >= 0.0 && u + v <= 1.0 {
+                                    let hit_x = p0[0] + u * (p1[0] - p0[0]) + v * (p2[0] - p0[0])
+                                    if hit_x > ox + 1.0e-6 { hits += 1u64 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t += 1u64
+    }
+    (hits % 2u64) == 1u64
+}
+
+/// Probes the first contiguous solid material interval `[d_enter, d_exit]` along drill centerline.
+pub fn probe_local_axial_solid_span(
+    positions: [[f64; 3]],
+    indices: [u32],
+    plane: cad_core.part_doc_full.PlaneRefFull,
+    x_mm: f64,
+    y_mm: f64,
+    axial_span: f64,
+) -> Option<[f64; 2]> {
+    if !std.f64.is_finite(axial_span) || axial_span <= 0.5 { return Option.None }
+    let frame = cad_core.part_doc_full.PlaneRefFull.to_frame(plane)
+    let n = match norm3(frame.normal) { Option.Some(w) => w, Option.None => return Option.None }
+    let p0 = [
+        frame.origin[0] + frame.u_axis[0] * x_mm + frame.v_axis[0] * y_mm,
+        frame.origin[1] + frame.u_axis[1] * x_mm + frame.v_axis[1] * y_mm,
+        frame.origin[2] + frame.u_axis[2] * x_mm + frame.v_axis[2] * y_mm,
+    ]
+    let samples = 48u64
+    let step = axial_span / samples.to_f64()
+    let has_in = false
+    let i_in = 0u64
+    let has_out = false
+    let i_out = 0u64
+    let i = 0u64
+    while i < samples {
+        let d = (i.to_f64() + 0.5) * step
+        let inside = mesh_point_inside(positions, indices, add_scaled(p0, n, d))
+        if !has_in {
+            if inside { has_in = true; i_in = i }
+        } else if !inside {
+            has_out = true
+            i_out = i
+            break
+        }
+        i += 1u64
+    }
+    if !has_in { return Option.None }
+    let d_enter = if i_in == 0u64 {
+        0.0
+    } else {
+        let lo = (i_in.to_f64() - 0.5) * step
+        let hi = (i_in.to_f64() + 0.5) * step
+        let b = 0u64
+        while b < 8u64 {
+            let mid = 0.5 * (lo + hi)
+            if mesh_point_inside(positions, indices, add_scaled(p0, n, mid)) { hi = mid } else { lo = mid }
+            b += 1u64
+        }
+        if hi < 0.05 { 0.0 } else { hi }
+    }
+    let d_exit = if !has_out {
+        axial_span
+    } else {
+        let lo = (i_out.to_f64() - 0.5) * step
+        let hi = (i_out.to_f64() + 0.5) * step
+        let b = 0u64
+        while b < 8u64 {
+            let mid = 0.5 * (lo + hi)
+            if mesh_point_inside(positions, indices, add_scaled(p0, n, mid)) { lo = mid } else { hi = mid }
+            b += 1u64
+        }
+        lo
+    }
+    if d_exit <= d_enter + 0.5 { Option.None } else { Option.Some([d_enter, d_exit]) }
+}
+
+pub fn balance_hole_has_safe_wall_ligament_mesh(
+    positions: [[f64; 3]],
+    indices: [u32],
+    plane: cad_core.part_doc_full.PlaneRefFull,
+    x_mm: f64,
+    y_mm: f64,
+    diameter_mm: f64,
+    depth_mm: f64,
+    wall_margin: f64,
+) -> bool {
+    let pts = match build_balance_hole_ligament_probe_points(plane, x_mm, y_mm, diameter_mm, depth_mm, wall_margin) {
+        Option.Some(p) => p,
+        Option.None => return false,
+    }
+    let flags: Vec<bool> = Vec.with_capacity(pts.len())
+    let i = 0u64
+    while i < pts.len() {
+        flags.push(mesh_point_inside(positions, indices, pts[i]))
+        i += 1u64
+    }
+    evaluate_ligament_classification(flags)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Two-Plane ISO 1940-1 Static + Dynamic Couple Balance-Hole Optimizer
+// ---------------------------------------------------------------------------
+
+pub fn transverse_cog_and_outer_radius(inp: SolidMassInertiaInput, axis: BalancingAxis) -> [f64; 3] {
+    let ia = match axis { BalancingAxis.Y => 0u64, BalancingAxis.Z => 0u64, BalancingAxis.X => 1u64 }
+    let ib = match axis { BalancingAxis.Y => 2u64, BalancingAxis.Z => 1u64, BalancingAxis.X => 2u64 }
+    let ea = inp.center_of_mass[ia]
+    let eb = inp.center_of_mass[ib]
+    let ra = std.num.max(std.f64.abs(inp.bbox_min[ia]), std.f64.abs(inp.bbox_max[ia]))
+    let rb = std.num.max(std.f64.abs(inp.bbox_min[ib]), std.f64.abs(inp.bbox_max[ib]))
+    [ea, eb, std.num.max(ra, rb)]
+}
+
+/// Extracts static unbalance `[U_a, U_b]` (g*mm) and dynamic couple unbalance `[C_a, C_b]` (g*mm^2).
+pub fn extract_unbalance_vectors(inp: SolidMassInertiaInput, axis: BalancingAxis) -> ([f64; 2], [f64; 2]) {
+    let mass_g = inp.volume_mm3 * inp.density_g_cm3 * 1.0e-3
+    let tc = transverse_cog_and_outer_radius(inp, axis)
+    let u_stat = [mass_g * tc[0], mass_g * tc[1]]
+    let couple = match axis {
+        BalancingAxis.Y => [-inp.ixy_kg_mm2 * 1000.0, -inp.iyz_kg_mm2 * 1000.0],
+        BalancingAxis.Z => [-inp.ixz_kg_mm2 * 1000.0, -inp.iyz_kg_mm2 * 1000.0],
+        BalancingAxis.X => [-inp.ixy_kg_mm2 * 1000.0, -inp.ixz_kg_mm2 * 1000.0],
+    }
+    (u_stat, couple)
+}
+
+pub fn balance_hole_plane_and_xy(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    axis: BalancingAxis,
+    drill_from_top: bool,
+    r_drill: f64,
+    u_a: f64,
+    u_b: f64,
+) -> (cad_core.part_doc_full.PlaneRefFull, f64, f64) {
+    match axis {
+        BalancingAxis.Y => {
+            if !drill_from_top {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: bbox_min[1] }, r_drill * u_a, -r_drill * u_b)
+            } else {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Bottom, offset_mm: -bbox_max[1] }, r_drill * u_a, r_drill * u_b)
+            }
+        }
+        BalancingAxis.Z => {
+            if !drill_from_top {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Front, offset_mm: bbox_min[2] }, r_drill * u_a, r_drill * u_b)
+            } else {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Back, offset_mm: -bbox_max[2] }, -r_drill * u_a, r_drill * u_b)
+            }
+        }
+        BalancingAxis.X => {
+            if !drill_from_top {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Right, offset_mm: bbox_min[0] }, -r_drill * u_b, r_drill * u_a)
+            } else {
+                (cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Left, offset_mm: -bbox_max[0] }, r_drill * u_b, r_drill * u_a)
+            }
+        }
+    }
+}
+
+/// Solves coupled 2-plane ISO 1940-1 balance holes (`U1 + U2 = U_stat`, `z1*U1 + z2*U2 = C`)
+/// and verifies 3D mesh wall-ligament safety on both correction planes!
+pub fn optimize_two_plane_balance_holes(
+    inp: SolidMassInertiaInput,
+    positions: [[f64; 3]],
+    indices: [u32],
+    axis: BalancingAxis,
+    cfg: cad_core.optimizer.AutoBalanceConfig,
+) -> BalanceOptimizationResult {
+    let omega = 2.0 * PI * cfg.rpm / 60.0
+    let mass_g = std.num.max(inp.volume_mm3 * inp.density_g_cm3 * 1.0e-3, 1.0e-6)
+    let ax_i = match axis { BalancingAxis.X => 0u64, BalancingAxis.Y => 1u64, BalancingAxis.Z => 2u64 }
+    let l_span = std.num.max(inp.bbox_max[ax_i] - inp.bbox_min[ax_i], 1.0)
+    let uv = extract_unbalance_vectors(inp, axis)
+    let u_stat = uv.0
+    let c_vec = uv.1
+    let u_mag = std.f64.sqrt(u_stat[0] * u_stat[0] + u_stat[1] * u_stat[1])
+    let c_mag = std.f64.sqrt(c_vec[0] * c_vec[0] + c_vec[1] * c_vec[1])
+    let g_stat_0 = (u_mag / mass_g) * omega
+    let g_dyn_0 = (c_mag / (mass_g * 0.5 * l_span)) * omega
+
+    if std.num.max(g_stat_0, g_dyn_0) <= cfg.target_g_mm_s + 1e-9 {
+        return BalanceOptimizationResult {
+            applied: false, holes: Vec.new(),
+            before_g_stat_mm_s: g_stat_0, before_g_dyn_mm_s: g_dyn_0,
+            after_g_stat_mm_s: g_stat_0, after_g_dyn_mm_s: g_dyn_0,
+            volume_removed_mm3: 0.0, ligament_verified: true,
+            summary_de: "Bauteil erfuellt Zielguete bereits statisch & dynamisch.",
+        }
+    }
+
+    // Two correction planes at z1 = -0.35*L and z2 = +0.35*L relative to midplane
+    let z1 = -0.35 * l_span
+    let z2 = 0.35 * l_span
+    let dz = z2 - z1
+    // Solve U1 + U2 = U_stat, z1*U1 + z2*U2 = C -> U2 = (C - z1*U_stat)/(z2 - z1), U1 = U_stat - U2
+    let u2 = [(c_vec[0] - z1 * u_stat[0]) / dz, (c_vec[1] - z1 * u_stat[1]) / dz]
+    let u1 = [u_stat[0] - u2[0], u_stat[1] - u2[1]]
+    let tc = transverse_cog_and_outer_radius(inp, axis)
+    let r_outer = tc[2]
+    let r_drill = std.num.max(std.num.min(0.68 * r_outer, r_outer - cfg.min_wall_margin_mm - 3.0), 4.0)
+    let rho_g_mm3 = inp.density_g_cm3 * 1.0e-3
+    let max_d = std.num.min(cfg.max_hole_depth_mm, std.num.max(0.4 * l_span - cfg.min_wall_margin_mm, 2.0))
+
+    let holes: Vec<BalanceHoleSpec> = Vec.new()
+    let rem_u = [u_stat[0], u_stat[1]]
+    let rem_c = [c_vec[0], c_vec[1]]
+    let vol_tot = 0.0
+    let all_lig_ok = true
+    let plane_us = [u1, u2]
+    let plane_zs = [z1, z2]
+    let plane_tops = [false, true]
+    let pi = 0u64
+    while pi < 2u64 {
+        let up = plane_us[pi]
+        let um = std.f64.sqrt(up[0] * up[0] + up[1] * up[1])
+        if um > 1.0e-4 {
+            let ua = up[0] / um
+            let ub = up[1] / um
+            let dv_req = (um / r_drill) / rho_g_mm3
+            let dia = cad_core.optimizer.choose_clean_drill_diameter(dv_req, cfg.max_hole_dia_mm, max_d)
+            let area = 0.25 * PI * dia * dia
+            let depth = std.num.min(std.num.max(dv_req / area, 1.0), max_d)
+            let pxy = balance_hole_plane_and_xy(inp.bbox_min, inp.bbox_max, axis, plane_tops[pi], r_drill, ua, ub)
+            let lig_ok = if positions.len() > 0u64 {
+                balance_hole_has_safe_wall_ligament_mesh(positions, indices, pxy.0, pxy.1, pxy.2, dia, depth, cfg.min_wall_margin_mm)
+            } else {
+                true
+            }
+            if !lig_ok { all_lig_ok = false }
+            let dv_act = area * depth
+            let dm_g = dv_act * rho_g_mm3
+            vol_tot += dv_act
+            rem_u[0] -= dm_g * r_drill * ua
+            rem_u[1] -= dm_g * r_drill * ub
+            rem_c[0] -= dm_g * r_drill * ua * plane_zs[pi]
+            rem_c[1] -= dm_g * r_drill * ub * plane_zs[pi]
+            holes.push(BalanceHoleSpec {
+                plane: pxy.0, x_mm: pxy.1, y_mm: pxy.2, r_drill_mm: r_drill, diameter_mm: dia, depth_mm: depth,
+            })
+        }
+        pi += 1u64
+    }
+    let m_after = std.num.max(mass_g - vol_tot * rho_g_mm3, 1.0e-6)
+    let g_stat_1 = (std.f64.sqrt(rem_u[0] * rem_u[0] + rem_u[1] * rem_u[1]) / m_after) * omega
+    let g_dyn_1 = (std.f64.sqrt(rem_c[0] * rem_c[0] + rem_c[1] * rem_c[1]) / (m_after * 0.5 * l_span)) * omega
+    let improved = std.num.max(g_stat_1, g_dyn_1) < std.num.max(g_stat_0, g_dyn_0)
+    BalanceOptimizationResult {
+        applied: improved && holes.len() > 0u64 && all_lig_ok,
+        holes: holes,
+        before_g_stat_mm_s: g_stat_0,
+        before_g_dyn_mm_s: g_dyn_0,
+        after_g_stat_mm_s: g_stat_1,
+        after_g_dyn_mm_s: g_dyn_1,
+        volume_removed_mm3: vol_tot,
+        ligament_verified: all_lig_ok,
+        summary_de: "2-Ebenen-Wuchtoptimierung (ISO 1940-1) berechnet.",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tolerance Optimization (PMI GD&T) & KSS Flush-Channel Planner
+// ---------------------------------------------------------------------------
+
+fn tolerance_value_to_mm(val: f64, unit: str) -> f64 {
+    let v = if std.f64.is_finite(val) && val > 0.0 { val } else { 0.01 }
+    if unit == "um" || unit == "µm" {
+        std.num.max(v * 1.0e-3, 0.0005)
+    } else if unit == "arcmin" {
+        std.num.max(std.f64.tan((v / 60.0) * PI / 180.0) * 40.0, 0.001)
+    } else {
+        std.num.max(v, 0.001)
+    }
+}
+
+/// Applies actionable `GreenLoosen` and `RedOverconstrained` findings from a `ToleranceScanReport`
+/// into `pmi_gdt` (updating or adding ISO 1101 frames while keeping ISO 286 dimensional items separate).
+pub fn apply_tolerance_optimizations_to_gdt(
+    mut pmi_gdt: Vec<cad_core.drawing_pmi.GdtCalloutSpec>,
+    scan: cad_core.tolerance_scan.ToleranceScanReport,
+) -> ToleranceOptResult {
+    let added = 0u64
+    let updated = 0u64
+    let dim_notes = 0u64
+    let saving = 0.0
+    let details: Vec<str> = Vec.new()
+
+    let i = 0u64
+    while i < scan.items.len() {
+        let it = scan.items[i].clone()
+        let actionable = match it.traffic_light {
+            cad_core.tolerance_scan.TrafficLight.GreenLoosen => true,
+            cad_core.tolerance_scan.TrafficLight.RedOverconstrained => true,
+            _ => false,
+        }
+        if actionable {
+            let tol_mm = tolerance_value_to_mm(it.candidate_wider_tol, it.unit)
+            if it.estimated_cost_saving_pct > 0.0 { saving += it.estimated_cost_saving_pct }
+            let gdt_opt: Option<(cad_core.drawing_pmi.GdtSymbol, str)> = match it.category {
+                cad_core.tolerance_scan.ToleranceCategory.ConeAnglePairing => Option.Some((cad_core.drawing_pmi.GdtSymbol.Angularity, "A")),
+                cad_core.tolerance_scan.ToleranceCategory.EndstopFlatness => Option.Some((cad_core.drawing_pmi.GdtSymbol.Flatness, "")),
+                cad_core.tolerance_scan.ToleranceCategory.NonFunctionalPocket => Option.Some((cad_core.drawing_pmi.GdtSymbol.Flatness, "A")),
+                _ => Option.None,
+            }
+            match gdt_opt {
+                Option.Some(gd) => {
+                    let note = "${it.name} [${it.current_tol} -> ${it.candidate_wider_tol} ${it.unit}]"
+                    let existed = for gi in 0..pmi_gdt.len() {
+                        if pmi_gdt[gi].note.contains(it.name) {
+                            pmi_gdt[gi].symbol = gd.0
+                            pmi_gdt[gi].tolerance_mm = tol_mm
+                            pmi_gdt[gi].datum = gd.1.clone()
+                            pmi_gdt[gi].note = note.clone()
+                            updated += 1u64
+                            break true
+                        }
+                    } else { false }
+                    if !existed {
+                        pmi_gdt.push(cad_core.drawing_pmi.GdtCalloutSpec {
+                            symbol: gd.0, tolerance_mm: tol_mm, datum: gd.1.clone(), note: note.clone(),
+                            tnp_face_key: Option<cad_core.tnp.TnpFaceKey>.None,
+                            target_face_id: Option<u32>.None,
+                            target_face_signature: Option<cad_core.export_3mf_diff.FaceGeoSignature>.None,
+                        })
+                        added += 1u64
+                    }
+                    details.push("GD&T optimiert: ${note}")
+                }
+                Option.None => {
+                    dim_notes += 1u64
+                    details.push("ISO-286 Empfehlung (kein GD&T-Formsymbol): ${it.name}")
+                }
+            }
+        }
+        i += 1u64
+    }
+    let capped_saving = std.num.min(saving, 60.0)
+    ToleranceOptResult {
+        applied: added > 0u64 || updated > 0u64,
+        added_gdt_count: added,
+        updated_gdt_count: updated,
+        dimensional_notes_count: dim_notes,
+        estimated_saving_pct: capped_saving,
+        summary_de: "${added + updated} PMI-GD&T optimiert, ${dim_notes} ISO-286 Hinweise, Ersparnis ~${cad_core.sha256.fmt_f64_fixed(capped_saving, 0u64)} %.",
+        details_de: details,
+    }
+}
+
+/// Validates minimum web thickness and outer wall clearance for symmetric KSS coolant flushing channels.
+pub fn validate_and_plan_kss_flush_channels(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    axis: BalancingAxis,
+    drill_from_top: bool,
+    count: u32,
+    dia_mm: f64,
+    bcd_mm: f64,
+    depth_mm: f64,
+) -> KssChannelPlan {
+    let plane = match axis {
+        BalancingAxis.Y => if drill_from_top {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Bottom, offset_mm: -bbox_max[1] }
+        } else {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: bbox_min[1] }
+        },
+        BalancingAxis.Z => if drill_from_top {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Back, offset_mm: -bbox_max[2] }
+        } else {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Front, offset_mm: bbox_min[2] }
+        },
+        BalancingAxis.X => if drill_from_top {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Left, offset_mm: -bbox_max[0] }
+        } else {
+            cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Right, offset_mm: bbox_min[0] }
+        },
+    }
+    if count == 0u32 || count > 64u32 || dia_mm < 0.5 || depth_mm < 0.5 || (count > 1u32 && bcd_mm <= 1e-6) {
+        return KssChannelPlan {
+            valid: false, plane: plane, count: count, dia_mm: dia_mm, bcd_mm: bcd_mm, depth_mm: depth_mm,
+            chord_web_mm: 0.0, est_volume_removed_mm3: 0.0,
+            summary_de: "Ungueltige KSS-Spuelkanal-Parameter.",
+        }
+    }
+    let chord_web = if count > 1u32 {
+        bcd_mm * std.f64.sin(PI / count.to_f64()) - dia_mm
+    } else {
+        100.0
+    }
+    let ia = match axis { BalancingAxis.Y => 0u64, BalancingAxis.Z => 0u64, BalancingAxis.X => 1u64 }
+    let ib = match axis { BalancingAxis.Y => 2u64, BalancingAxis.Z => 1u64, BalancingAxis.X => 2u64 }
+    let r_outer = std.num.max(
+        std.num.max(std.f64.abs(bbox_min[ia]), std.f64.abs(bbox_max[ia])),
+        std.num.max(std.f64.abs(bbox_min[ib]), std.f64.abs(bbox_max[ib])),
+    )
+    let outer_ok = 0.5 * bcd_mm + 0.5 * dia_mm <= r_outer - 1.0
+    let ok = chord_web >= 1.0 && outer_ok
+    let vol = count.to_f64() * 0.25 * PI * dia_mm * dia_mm * depth_mm
+    KssChannelPlan {
+        valid: ok, plane: plane, count: count, dia_mm: dia_mm, bcd_mm: bcd_mm, depth_mm: depth_mm,
+        chord_web_mm: chord_web, est_volume_removed_mm3: vol,
+        summary_de: if ok { "KSS-Spuelkanaele geprueft und freigegeben." } else { "KSS-Spuelkanaele verletzen Steg- oder Aussenwandstaerke." },
+    }
+}

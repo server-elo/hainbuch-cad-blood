@@ -1,0 +1,607 @@
+namespace cad_core.part_doc_full
+
+// Complete Parametric PartDocument Model (ALL 50 FeatureKind variants from Rust document.rs),
+// Parameter Bindings, Configurations, Saved Camera Views, Portable `.hcproj` Project Package
+// Manifest & SHA-256 Integrity Gate (project.rs), and Content-Addressable Disk Mesh Cache
+// Keying / Validation / LRU Eviction Planner (disk_cache.rs).
+
+pub const SCHEMA_VERSION_FULL: u32 = 19u32
+pub const PROJECT_PACKAGE_VERSION: u32 = 1u32
+pub const MAX_PROJECT_ENTRY_BYTES: u64 = 134217728u64 // 128 MiB
+pub const DISK_CACHE_SCHEMA_VERSION: u32 = 3u32
+pub const DEFAULT_ANGULAR_DEFLECTION_RAD: f64 = 0.25
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BooleanOp {
+    Fuse,
+    Cut,
+    Common,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BasePlaneFull {
+    Front,
+    Top,
+    Right,
+    Back,
+    Bottom,
+    Left,
+}
+
+pub fn BasePlaneFull.short_label(p: BasePlaneFull) -> str {
+    match p {
+        BasePlaneFull.Front => "Front(XY)",
+        BasePlaneFull.Top => "Top(XZ)",
+        BasePlaneFull.Right => "Right(YZ)",
+        BasePlaneFull.Back => "Back(-XY)",
+        BasePlaneFull.Bottom => "Bottom(-XZ)",
+        BasePlaneFull.Left => "Left(-YZ)",
+    }
+}
+
+pub struct PlaneFrame {
+    pub origin: [f64; 3],
+    pub u_axis: [f64; 3],
+    pub v_axis: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+@derive(std.Copy, std.Json)
+pub struct PlaneRefFull {
+    pub base: BasePlaneFull,
+    pub offset_mm: f64,
+}
+
+pub fn PlaneRefFull.to_frame(p: PlaneRefFull) -> PlaneFrame {
+    let o = p.offset_mm
+    match p.base {
+        BasePlaneFull.Front => PlaneFrame { origin: [0.0, 0.0, o], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0], normal: [0.0, 0.0, 1.0] },
+        BasePlaneFull.Back => PlaneFrame { origin: [0.0, 0.0, -o], u_axis: [-1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0], normal: [0.0, 0.0, -1.0] },
+        BasePlaneFull.Top => PlaneFrame { origin: [0.0, o, 0.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 0.0, -1.0], normal: [0.0, 1.0, 0.0] },
+        BasePlaneFull.Bottom => PlaneFrame { origin: [0.0, -o, 0.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 0.0, 1.0], normal: [0.0, -1.0, 0.0] },
+        BasePlaneFull.Right => PlaneFrame { origin: [o, 0.0, 0.0], u_axis: [0.0, 0.0, -1.0], v_axis: [0.0, 1.0, 0.0], normal: [1.0, 0.0, 0.0] },
+        BasePlaneFull.Left => PlaneFrame { origin: [-o, 0.0, 0.0], u_axis: [0.0, 0.0, 1.0], v_axis: [0.0, 1.0, 0.0], normal: [-1.0, 0.0, 0.0] },
+    }
+}
+
+@derive(std.Copy, std.Json)
+pub struct FaceThicknessOverride {
+    pub face_id: u32,
+    pub thickness_mm: f64,
+}
+
+pub struct SavedCameraView {
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    pub up: [f64; 3],
+    pub fov_deg: f64,
+}
+
+/// Complete 1:1 parity enum covering ALL 50 `FeatureKind` variants from `crates/hainbuch-core/src/document.rs`.
+pub enum FeatureKindFull {
+    Sketch { plane: PlaneRefFull, plane_feature_id: Option<u32>, sketch_json: str },
+    ExtrudeBoss { sketch_id: u32, depth_mm: f64, symmetric: bool, reverse: bool },
+    ExtrudeCut { sketch_id: u32, depth_mm: f64, through_all: bool, symmetric: bool, reverse: bool },
+    HoleWizard {
+        plane: PlaneRefFull, x_mm: f64, y_mm: f64, diameter_mm: f64, depth_mm: f64,
+        through_all: bool, counterbore_dia_mm: f64, counterbore_depth_mm: f64,
+        thread_designation: Option<str>, countersink_dia_mm: f64, countersink_angle_deg: f64, modeled_thread_3d: bool,
+    },
+    CircularHolePattern {
+        plane: PlaneRefFull, bolt_circle_dia_mm: f64, hole_dia_mm: f64, count: u32,
+        start_angle_deg: f64, depth_mm: f64, through_all: bool,
+    },
+    Fillet { edge_ids: Vec<u32>, radius_mm: f64, radius_end_mm: Option<f64> },
+    Chamfer { edge_ids: Vec<u32>, distance_mm: f64 },
+    Shell { remove_face_ids: Vec<u32>, thickness_mm: f64, face_thickness_overrides: Vec<FaceThicknessOverride> },
+    LoftConic { plane: PlaneRefFull, bottom_dia_mm: f64, mid_dia_mm: f64, top_dia_mm: f64, height_mm: f64, ruled: bool },
+    RevolveBoss { sketch_id: u32, angle_deg: f64 },
+    MirrorBody { plane: PlaneRefFull, fuse: bool },
+    SweepPipe { spine_points: Vec<[f64; 3]>, spine_sketch_3d_id: Option<u32>, outer_dia_mm: f64, wall_mm: f64, cut: bool },
+    Draft { neutral_plane: PlaneRefFull, angle_deg: f64 },
+    LinearPattern { count_x: u32, spacing_x_mm: f64, count_z: u32, spacing_z_mm: f64 },
+    CircularBodyPattern { axis_plane: PlaneRefFull, axis_ref: Option<u32>, count: u32, total_angle_deg: f64 },
+    RefPlane { plane: PlaneRefFull, visible: bool },
+    RefAxis { origin: [f64; 3], direction: [f64; 3] },
+    RefPoint { position: [f64; 3] },
+    Rib { plane: PlaneRefFull, x1_mm: f64, y1_mm: f64, x2_mm: f64, y2_mm: f64, thickness_mm: f64, height_mm: f64 },
+    MultiSketchLoft { sketch_ids: Vec<u32>, ruled: bool },
+    ImportedStep { path: str },
+    SketchOnFace { face_id: u32, fallback_plane: PlaneRefFull, sketch_json: str },
+    AsymmetricChamfer { edge_ids: Vec<u32>, dist1_mm: f64, dist2_mm: f64 },
+    BooleanCombine { op: BooleanOp, secondary_sketch_id: u32, depth_mm: f64, symmetric: bool },
+    RevolveCut { sketch_id: u32, angle_deg: f64 },
+    SweepProfile { sketch_id: u32, spine_points: Vec<[f64; 3]>, spine_sketch_3d_id: Option<u32>, cut: bool },
+    Sketch3D { points_3d: Vec<[f64; 3]>, closed: bool },
+    Thread {
+        face_id: u32, plane: PlaneRefFull, x_mm: f64, y_mm: f64, designation: str,
+        nominal_dia_mm: f64, pitch_mm: f64, length_mm: f64, through_all: bool,
+        is_internal: bool, left_hand: bool, modeled_3d: bool, add_chamfer_lead: bool,
+    },
+    Knurl {
+        face_id: u32, plane: PlaneRefFull, pattern: cad_core.threads.KnurlPattern,
+        pitch_mm: f64, length_mm: f64, offset_mm: f64, depth_mm: f64, modeled_3d: bool,
+    },
+    Groove { face_id: u32, plane: PlaneRefFull, offset_mm: f64, width_mm: f64, depth_mm: f64, is_internal: bool },
+    DeleteFace { face_ids: Vec<u32> },
+    MoveFace { face_id: u32, offset_mm: f64 },
+    SplitFace { face_id: u32, plane: PlaneRefFull, plane_feature_id: Option<u32> },
+    DeepHeal,
+    SheetMetal { part: cad_core.sheet_metal.SheetMetalPart },
+    TextEngrave {
+        text: str, plane: PlaneRefFull, plane_feature_id: Option<u32>, face_id: Option<u32>,
+        height_mm: f64, depth_mm: f64, spacing_mm: f64, emboss: bool,
+    },
+    ThickenSurface { face_id: u32, thickness_mm: f64, both_sides: bool },
+    FillPatch { boundary_3d: Vec<[f64; 3]>, thickness_mm: f64 },
+    SurfaceKnit { tolerance_mm: f64 },
+    RuledSurface { loop_a_3d: Vec<[f64; 3]>, loop_b_3d: Vec<[f64; 3]>, thickness_mm: f64 },
+    SurfaceTrim { plane_origin_mm: [f64; 3], plane_normal: [f64; 3] },
+    SurfaceExtend { face_id: u32, distance_mm: f64 },
+    BoundaryPatchG2 { boundary_3d: Vec<[f64; 3]>, interior_guides_3d: Vec<[f64; 3]>, thickness_mm: f64, support_face_id: Option<u32> },
+    GuideLoft { start_loop_3d: Vec<[f64; 3]>, end_loop_3d: Vec<[f64; 3]>, guide_curve_3d: Vec<[f64; 3]>, num_sections: u32, twist_deg: f64 },
+    CurveDrivenPattern { curve_3d: Vec<[f64; 3]>, count: u32, align_tangent: bool },
+    WeldmentFrame { spec: cad_core.weldments.WeldmentFrameSpec },
+    PipeRouting { spec: cad_core.routing.PipeRouteSpec },
+    SheetBaseFlange { base_width_mm: f64, base_depth_mm: f64, params: cad_core.sheet_metal.SheetMetalParams },
+    SheetEdgeFlange { flange: cad_core.sheet_metal.EdgeFlangeSpec },
+    SheetUnfold { unfolded: bool },
+}
+
+pub fn FeatureKindFull.kind_label_de(k: FeatureKindFull) -> str {
+    match k {
+        FeatureKindFull.Sketch { .. } => "Skizze",
+        FeatureKindFull.SketchOnFace { .. } => "Skizze auf Flaeche",
+        FeatureKindFull.Sketch3D { .. } => "3D-Skizze",
+        FeatureKindFull.ExtrudeBoss { .. } => "Linear ausgetragen (Aufsatz)",
+        FeatureKindFull.ExtrudeCut { .. } => "Linear ausgetragen (Schnitt)",
+        FeatureKindFull.HoleWizard { .. } => "Bohrungsassistent",
+        FeatureKindFull.CircularHolePattern { .. } => "Kreisfoermiges Bohrungsmuster",
+        FeatureKindFull.Fillet { .. } => "Verrundung",
+        FeatureKindFull.Chamfer { .. } => "Fase",
+        FeatureKindFull.AsymmetricChamfer { .. } => "Asymmetrische Fase",
+        FeatureKindFull.Shell { .. } => "Wandstaerke",
+        FeatureKindFull.LoftConic { .. } => "Ausformung",
+        FeatureKindFull.RevolveBoss { .. } => "Rotationsaufsatz",
+        FeatureKindFull.RevolveCut { .. } => "Rotationsschnitt",
+        FeatureKindFull.MirrorBody { .. } => "Spiegeln",
+        FeatureKindFull.SweepPipe { .. } => "Rohr-Austragung",
+        FeatureKindFull.SweepProfile { .. } => "Profil-Austragung",
+        FeatureKindFull.Draft { .. } => "Formschraege",
+        FeatureKindFull.LinearPattern { .. } => "Lineares Muster",
+        FeatureKindFull.CircularBodyPattern { .. } => "Kreismuster",
+        FeatureKindFull.RefPlane { .. } => "Referenzebene",
+        FeatureKindFull.RefAxis { .. } => "Referenzachse",
+        FeatureKindFull.RefPoint { .. } => "Referenzpunkt",
+        FeatureKindFull.Rib { .. } => "Versteifungsrippe",
+        FeatureKindFull.MultiSketchLoft { .. } => "Multi-Skizzen-Ausformung",
+        FeatureKindFull.ImportedStep { .. } => "STEP-Import",
+        FeatureKindFull.BooleanCombine { .. } => "Boolesche Verknuepfung",
+        FeatureKindFull.Thread { .. } => "Gewinde",
+        FeatureKindFull.Knurl { .. } => "Raendelung (DIN 82)",
+        FeatureKindFull.Groove { .. } => "Einstich / Nut",
+        FeatureKindFull.DeleteFace { .. } => "Flaeche loeschen",
+        FeatureKindFull.MoveFace { .. } => "Flaeche verschieben",
+        FeatureKindFull.SplitFace { .. } => "Flaeche teilen",
+        FeatureKindFull.DeepHeal => "Geometrie-Heilung",
+        FeatureKindFull.SheetMetal { .. } => "Blechteil (DIN 6935)",
+        FeatureKindFull.TextEngrave { .. } => "Textgravur",
+        FeatureKindFull.ThickenSurface { .. } => "Flaeche verdicken",
+        FeatureKindFull.FillPatch { .. } => "Begrenzungsflaeche",
+        FeatureKindFull.SurfaceKnit { .. } => "Flaechen vernaehen",
+        FeatureKindFull.RuledSurface { .. } => "Regelflaeche",
+        FeatureKindFull.SurfaceTrim { .. } => "Flaeche trimmen",
+        FeatureKindFull.SurfaceExtend { .. } => "Flaeche verlaengern",
+        FeatureKindFull.BoundaryPatchG2 { .. } => "G2-Begrenzungsflaeche",
+        FeatureKindFull.GuideLoft { .. } => "Leitkurven-Loft",
+        FeatureKindFull.CurveDrivenPattern { .. } => "Kurvengesteuertes Muster",
+        FeatureKindFull.WeldmentFrame { .. } => "Schweisskonstruktion",
+        FeatureKindFull.PipeRouting { .. } => "Rohrleitung (DIN 2605)",
+        FeatureKindFull.SheetBaseFlange { .. } => "Blech-Basisflansch",
+        FeatureKindFull.SheetEdgeFlange { .. } => "Blech-Kantenlasche",
+        FeatureKindFull.SheetUnfold { .. } => "Blech-Abwicklung",
+    }
+}
+
+/// Extracts explicit upstream parent feature IDs referenced by any `FeatureKindFull` variant.
+pub fn FeatureKindFull.explicit_parents(k: FeatureKindFull) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    match k {
+        FeatureKindFull.Sketch { plane_feature_id, .. } => {
+            match plane_feature_id { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        FeatureKindFull.ExtrudeBoss { sketch_id, .. } => out.push(sketch_id),
+        FeatureKindFull.ExtrudeCut { sketch_id, .. } => out.push(sketch_id),
+        FeatureKindFull.RevolveBoss { sketch_id, .. } => out.push(sketch_id),
+        FeatureKindFull.RevolveCut { sketch_id, .. } => out.push(sketch_id),
+        FeatureKindFull.BooleanCombine { secondary_sketch_id, .. } => out.push(secondary_sketch_id),
+        FeatureKindFull.SweepPipe { spine_sketch_3d_id, .. } => {
+            match spine_sketch_3d_id { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        FeatureKindFull.SweepProfile { sketch_id, spine_sketch_3d_id, .. } => {
+            out.push(sketch_id)
+            match spine_sketch_3d_id { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        FeatureKindFull.CircularBodyPattern { axis_ref, .. } => {
+            match axis_ref { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        FeatureKindFull.MultiSketchLoft { sketch_ids, .. } => {
+            let i = 0u64
+            while i < sketch_ids.len() { out.push(sketch_ids[i]); i += 1u64 }
+        }
+        FeatureKindFull.SplitFace { plane_feature_id, .. } => {
+            match plane_feature_id { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        FeatureKindFull.TextEngrave { plane_feature_id, .. } => {
+            match plane_feature_id { Option.Some(id) => out.push(id), Option.None => {} }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Applies a numeric parameter binding `val` to a named field of `FeatureKindFull`, returning `true` on match.
+pub fn apply_feature_field_full(mut k: FeatureKindFull, field: str, val: f64) -> bool {
+    match k {
+        FeatureKindFull.ExtrudeBoss { sketch_id, symmetric, reverse, .. } => {
+            if field == "depth_mm" {
+                k = FeatureKindFull.ExtrudeBoss { sketch_id: sketch_id, depth_mm: val, symmetric: symmetric, reverse: reverse }
+                return true
+            }
+        }
+        FeatureKindFull.ExtrudeCut { sketch_id, through_all, symmetric, reverse, .. } => {
+            if field == "depth_mm" {
+                k = FeatureKindFull.ExtrudeCut { sketch_id: sketch_id, depth_mm: val, through_all: through_all, symmetric: symmetric, reverse: reverse }
+                return true
+            }
+        }
+        FeatureKindFull.Fillet { edge_ids, radius_mm, radius_end_mm } => {
+            if field == "radius_mm" {
+                k = FeatureKindFull.Fillet { edge_ids: edge_ids.clone(), radius_mm: val, radius_end_mm: radius_end_mm }
+                return true
+            } else if field == "radius_end_mm" {
+                k = FeatureKindFull.Fillet { edge_ids: edge_ids.clone(), radius_mm: radius_mm, radius_end_mm: Option.Some(val) }
+                return true
+            }
+        }
+        FeatureKindFull.Chamfer { edge_ids, .. } => {
+            if field == "distance_mm" {
+                k = FeatureKindFull.Chamfer { edge_ids: edge_ids.clone(), distance_mm: val }
+                return true
+            }
+        }
+        FeatureKindFull.AsymmetricChamfer { edge_ids, dist1_mm, dist2_mm } => {
+            if field == "dist1_mm" {
+                k = FeatureKindFull.AsymmetricChamfer { edge_ids: edge_ids.clone(), dist1_mm: val, dist2_mm: dist2_mm }
+                return true
+            } else if field == "dist2_mm" {
+                k = FeatureKindFull.AsymmetricChamfer { edge_ids: edge_ids.clone(), dist1_mm: dist1_mm, dist2_mm: val }
+                return true
+            }
+        }
+        FeatureKindFull.Shell { remove_face_ids, face_thickness_overrides, .. } => {
+            if field == "thickness_mm" {
+                k = FeatureKindFull.Shell { remove_face_ids: remove_face_ids.clone(), thickness_mm: val, face_thickness_overrides: face_thickness_overrides.clone() }
+                return true
+            }
+        }
+        FeatureKindFull.RevolveBoss { sketch_id, .. } => {
+            if field == "angle_deg" {
+                k = FeatureKindFull.RevolveBoss { sketch_id: sketch_id, angle_deg: val }
+                return true
+            }
+        }
+        FeatureKindFull.RevolveCut { sketch_id, .. } => {
+            if field == "angle_deg" {
+                k = FeatureKindFull.RevolveCut { sketch_id: sketch_id, angle_deg: val }
+                return true
+            }
+        }
+        FeatureKindFull.Draft { neutral_plane, .. } => {
+            if field == "angle_deg" {
+                k = FeatureKindFull.Draft { neutral_plane: neutral_plane, angle_deg: val }
+                return true
+            }
+        }
+        FeatureKindFull.MoveFace { face_id, .. } => {
+            if field == "offset_mm" {
+                k = FeatureKindFull.MoveFace { face_id: face_id, offset_mm: val }
+                return true
+            }
+        }
+        FeatureKindFull.SurfaceExtend { face_id, .. } => {
+            if field == "distance_mm" {
+                k = FeatureKindFull.SurfaceExtend { face_id: face_id, distance_mm: val }
+                return true
+            }
+        }
+        FeatureKindFull.ThickenSurface { face_id, both_sides, .. } => {
+            if field == "thickness_mm" {
+                k = FeatureKindFull.ThickenSurface { face_id: face_id, thickness_mm: val, both_sides: both_sides }
+                return true
+            }
+        }
+        FeatureKindFull.SurfaceKnit { .. } => {
+            if field == "tolerance_mm" {
+                k = FeatureKindFull.SurfaceKnit { tolerance_mm: val }
+                return true
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub struct FeatureNodeFull {
+    pub id: u32,
+    pub name: str,
+    pub suppressed: bool,
+    pub kind: FeatureKindFull,
+}
+
+pub struct PartConfiguration {
+    pub name: str,
+    pub description: str,
+    pub parameter_overrides: Map<str, f64>,
+    pub suppressed_feature_ids: Vec<u32>,
+}
+
+pub struct PartDocumentFull {
+    pub schema_version: u32,
+    pub name: str,
+    pub material: cad_core.materials.MaterialKind,
+    pub next_id: u32,
+    pub rollback_index: Option<u64>,
+    pub parameters: Map<str, f64>,
+    pub bindings: Vec<cad_core.document_featureworks.ParameterBinding>,
+    pub features: Vec<FeatureNodeFull>,
+    pub configurations: Vec<PartConfiguration>,
+    pub active_configuration: str,
+    pub saved_views: Map<str, SavedCameraView>,
+    pub pmi_gdt: Vec<cad_core.drawing_pmi.GdtCalloutSpec>,
+    pub pmi_datums: Vec<cad_core.drawing_pmi.DatumTagSpec>,
+}
+
+pub fn PartDocumentFull.new(name: str, material: cad_core.materials.MaterialKind) -> PartDocumentFull {
+    PartDocumentFull {
+        schema_version: SCHEMA_VERSION_FULL,
+        name: name.clone(),
+        material: material,
+        next_id: 1u32,
+        rollback_index: Option<u64>.None,
+        parameters: Map.new(),
+        bindings: Vec.new(),
+        features: Vec.new(),
+        configurations: Vec.new(),
+        active_configuration: "Standard",
+        saved_views: Map.new(),
+        pmi_gdt: Vec.new(),
+        pmi_datums: Vec.new(),
+    }
+}
+
+pub fn PartDocumentFull.push_feature(mut doc: PartDocumentFull, name: str, kind: FeatureKindFull) -> u32 {
+    let fid = doc.next_id
+    doc.next_id += 1u32
+    doc.features.push(FeatureNodeFull { id: fid, name: name.clone(), suppressed: false, kind: kind.clone() })
+    fid
+}
+
+pub fn PartDocumentFull.activate_configuration(mut doc: PartDocumentFull, cfg_name: str) -> bool {
+    let found = for i in 0..doc.configurations.len() {
+        if doc.configurations[i].name == cfg_name {
+            let cfg = doc.configurations[i].clone()
+            let ks = cfg.parameter_overrides.keys()
+            let ki = 0u64
+            while ki < ks.len() {
+                match cfg.parameter_overrides.lookup(ks[ki]) {
+                    Option.Some(v) => { doc.parameters.insert(ks[ki].clone(), v) }
+                    Option.None => {}
+                }
+                ki += 1u64
+            }
+            let fi = 0u64
+            while fi < doc.features.len() {
+                let fid = doc.features[fi].id
+                let sup = for si in 0..cfg.suppressed_feature_ids.len() {
+                    if cfg.suppressed_feature_ids[si] == fid { break true }
+                } else { false }
+                doc.features[fi].suppressed = sup
+                fi += 1u64
+            }
+            doc.active_configuration = cfg_name.clone()
+            break true
+        }
+    } else { false }
+    found
+}
+
+pub fn PartDocumentFull.content_hash(doc: PartDocumentFull) -> cad_core.sha256.ContentHash {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("PARTFULL|v${doc.schema_version}|${doc.name}|${cad_core.materials.MaterialKind.name(doc.material)}|cfg:${doc.active_configuration}|")
+    let i = 0u64
+    while i < doc.features.len() {
+        let f = doc.features[i].clone()
+        let s = if f.suppressed { "S" } else { "A" }
+        let lbl = FeatureKindFull.kind_label_de(f.kind)
+        b.push_str("#${f.id}:${s}:${f.name}:${lbl};")
+        i += 1u64
+    }
+    cad_core.sha256.ContentHash.from_str(b.into_str_lossy())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Portable `.hcproj` Project Package Manifest & SHA-256 Integrity Gate
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct ProjectManifest {
+    pub schema_version: u32,
+    pub project_name: str,
+    pub created_utc_epoch_s: u64,
+    pub active_part_entry: str,
+    pub drawing_entry: Option<str>,
+    pub assembly_entry: Option<str>,
+    pub sha256_inventory: Map<str, str>,
+}
+
+pub struct ProjectArchiveEntry {
+    pub path: str,
+    pub payload: str,
+}
+
+/// Builds a deterministic portable `.hcproj` archive manifest with SHA-256 inventory over all entries.
+pub fn build_project_manifest(
+    project_name: str,
+    created_utc_epoch_s: u64,
+    entries: [ProjectArchiveEntry],
+    active_part_entry: str,
+    drawing_entry: Option<str>,
+    assembly_entry: Option<str>,
+) -> ProjectManifest fails { cad_core.document_featureworks.DocumentError } {
+    let inv = Map.new<str, str>()
+    let total_bytes = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i].clone()
+        let n = std.bytes.of_str(e.payload).len()
+        if n > MAX_PROJECT_ENTRY_BYTES {
+            fail cad_core.document_featureworks.DocumentError { message: ".hcproj Eintrag '${e.path}' ueberschreitet 128 MiB Limit" }
+        }
+        total_bytes += n
+        if total_bytes > MAX_PROJECT_ENTRY_BYTES {
+            fail cad_core.document_featureworks.DocumentError { message: ".hcproj Gesamtdatenmenge ueberschreitet 128 MiB Limit" }
+        }
+        let h = cad_core.sha256.ContentHash.from_str(e.payload)
+        inv.insert(e.path, h.hex)
+        i += 1u64
+    }
+    ProjectManifest {
+        schema_version: PROJECT_PACKAGE_VERSION,
+        project_name: project_name.clone(),
+        created_utc_epoch_s: created_utc_epoch_s,
+        active_part_entry: active_part_entry.clone(),
+        drawing_entry: drawing_entry.clone(),
+        assembly_entry: assembly_entry.clone(),
+        sha256_inventory: inv,
+    }
+}
+
+/// Verifies every entry in a `.hcproj` archive against `manifest.sha256_inventory` (detecting missing or tampered files).
+pub fn verify_project_manifest_integrity(
+    manifest: ProjectManifest,
+    entries: [ProjectArchiveEntry],
+) -> Vec<str> {
+    let issues: Vec<str> = Vec.new()
+    if manifest.schema_version > PROJECT_PACKAGE_VERSION {
+        issues.push("Nicht unterstuetzte .hcproj Schema-Version ${manifest.schema_version}")
+    }
+    match manifest.sha256_inventory.lookup(manifest.active_part_entry) {
+        Option.Some(_) => {}
+        Option.None => issues.push("Aktives Teil '${manifest.active_part_entry}' fehlt im SHA-256-Inventar"),
+    }
+    let map_entries = Map.new<str, str>()
+    let i = 0u64
+    while i < entries.len() {
+        map_entries.insert(entries[i].path.clone(), entries[i].payload.clone())
+        i += 1u64
+    }
+    let inv_keys = manifest.sha256_inventory.keys()
+    let k = 0u64
+    while k < inv_keys.len() {
+        let path = inv_keys[k].clone()
+        match manifest.sha256_inventory.lookup(path) {
+            Option.Some(expected_hex) => {
+                match map_entries.lookup(path) {
+                    Option.Some(payload) => {
+                        let actual_hex = cad_core.sha256.ContentHash.from_str(payload).hex
+                        if actual_hex != expected_hex {
+                            issues.push("SHA-256-Manipulation erkannt in '${path}'")
+                        }
+                    }
+                    Option.None => issues.push("Inventarisierter Eintrag '${path}' fehlt im Archiv"),
+                }
+            }
+            Option.None => {}
+        }
+        k += 1u64
+    }
+    issues
+}
+
+// ---------------------------------------------------------------------------
+// 3. Content-Addressable SHA-256 Disk Mesh Cache (disk_cache.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Json)
+pub struct DiskCacheEntryMeta {
+    pub mtime_epoch_s: u64,
+    pub byte_len: u64,
+    pub entry_index: u64,
+}
+
+/// Exact deterministic SHA-256 mesh disk cache key matching Rust `compute_disk_cache_key_with_angular`.
+pub fn compute_disk_cache_key_with_angular(
+    source_fingerprint: str,
+    linear_deflection: f64,
+    angular_deflection: f64,
+) -> str {
+    let ls = cad_core.sha256.fmt_f64_fixed(linear_deflection, 9u64)
+    let as_ = cad_core.sha256.fmt_f64_fixed(angular_deflection, 9u64)
+    let payload = "HAINBUCH_MESH_CACHE_V2|OCCT_BREP_V11|${source_fingerprint}|${ls}|${as_}"
+    cad_core.sha256.ContentHash.from_str(payload).hex
+}
+
+pub fn compute_disk_cache_key(source_fingerprint: str, linear_deflection: f64) -> str {
+    compute_disk_cache_key_with_angular(source_fingerprint, linear_deflection, DEFAULT_ANGULAR_DEFLECTION_RAD)
+}
+
+/// Pure LRU eviction planner returning the entry indices to evict so disk cache stays within `max_entries` & `max_bytes`.
+pub fn plan_disk_cache_eviction(
+    entries: [DiskCacheEntryMeta],
+    max_entries: u64,
+    max_bytes: u64,
+    protect_index: Option<u64>,
+) -> Vec<u64> {
+    let total_bytes = 0u64
+    let sorted: Vec<DiskCacheEntryMeta> = Vec.with_capacity(entries.len())
+    let i = 0u64
+    while i < entries.len() {
+        total_bytes += entries[i].byte_len
+        sorted.push(entries[i])
+        i += 1u64
+    }
+    let evict: Vec<u64> = Vec.new()
+    if sorted.len() <= max_entries && total_bytes <= max_bytes { return evict }
+
+    // Sort oldest mtime first
+    let a = 0u64
+    while a < sorted.len() {
+        let b = a + 1u64
+        while b < sorted.len() {
+            if sorted[b].mtime_epoch_s < sorted[a].mtime_epoch_s {
+                let tmp = sorted[a]
+                sorted[a] = sorted[b]
+                sorted[b] = tmp
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    let rem_count = sorted.len()
+    let k = 0u64
+    while k < sorted.len() {
+        if rem_count <= max_entries && total_bytes <= max_bytes { break }
+        let is_prot = match protect_index {
+            Option.Some(pi) => sorted[k].entry_index == pi,
+            Option.None => false,
+        }
+        if !is_prot {
+            evict.push(sorted[k].entry_index)
+            rem_count -= 1u64
+            if total_bytes >= sorted[k].byte_len { total_bytes -= sorted[k].byte_len } else { total_bytes = 0u64 }
+        }
+        k += 1u64
+    }
+    evict
+}

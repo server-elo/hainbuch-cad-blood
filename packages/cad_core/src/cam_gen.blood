@@ -1,0 +1,1339 @@
+namespace cad_core.cam_gen
+
+// Full 2.5D / 3-Axis / 5-Axis (3+2) CNC CAM Toolpath Generator & Gouge Verification Engine.
+// 1:1 port of crates/hainbuch-core/src/cam.rs (lines 770-3100):
+// - Exact XZ barycentric raycast_top_surface
+// - Exact spherical drop-cutter ball_mill_safe_tip_y (vertices, analytic edge peak, interior tangent)
+// - Exact 3-sample per-segment sphere-vs-triangle check_ball_mill_gouges
+// - Concave internal cylindrical hole detection (>= 270 deg angular span filter)
+// - Exact 3+2 tilted rotation matrix & Fanuc Z-X-Z (G68.2) / Siemens & Heidenhain Z-Y-X Euler decomposition
+// - Multi-OP generator: OP1 Facing, OP2 Contour Roughing, OP2B/2C Adaptive Trochoidal + Rest + Tri-Dexel,
+//   OP3 G83 Peck Drilling, OP3B Helical Bores, OP3C Rigid Tapping (G84/G74 + 3+2 tilted),
+//   OP4 3-Axis Ball-Mill Surfacing (step-up/down/crest anti-gouge), OP5 3+2 Tilted Planar Faces
+// - Multi-controller Postprocessor (ISO/Fanuc, Siemens 840D, Heidenhain TNC 640) + full Safety & 5-Axis Kinematics gate.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const RAD2DEG: f64 = 57.2957795130823208767981548141051703
+const INF: f64 = 1.0e308
+
+pub struct CamConfig {
+    pub stock_allowance_mm: f64,
+    pub stepdown_mm: f64,
+    pub stepover_ratio: f64,
+    pub safe_z_mm: f64,
+    pub enable_facing: bool,
+    pub enable_contour_25d: bool,
+    pub enable_drilling: bool,
+    pub enable_3axis_surface: bool,
+    pub enable_5axis_indexed: bool,
+    pub enable_adaptive_trochoidal: bool,
+    pub post_processor: cad_core.cam.PostProcessor,
+    pub machine_envelope: cad_core.cam.MachineEnvelope,
+    pub fixtures: Vec<cad_core.cam.FixtureBox>,
+}
+
+pub fn CamConfig.default() -> CamConfig {
+    CamConfig {
+        stock_allowance_mm: 2.0,
+        stepdown_mm: 6.0,
+        stepover_ratio: 0.55,
+        safe_z_mm: 15.0,
+        enable_facing: true,
+        enable_contour_25d: true,
+        enable_drilling: true,
+        enable_3axis_surface: true,
+        enable_5axis_indexed: true,
+        enable_adaptive_trochoidal: false,
+        post_processor: cad_core.cam.PostProcessor.IsoFanuc,
+        machine_envelope: cad_core.cam.MachineEnvelope.default(),
+        fixtures: Vec.new(),
+    }
+}
+
+@derive(std.Copy)
+pub struct ToolpathSegment {
+    pub from_cad: [f64; 3],
+    pub to_cad: [f64; 3],
+    pub rapid: bool,
+    pub op_index: u8,
+}
+
+@derive(std.Copy, std.Json)
+pub struct DetectedHole {
+    pub cx: f64,
+    pub cz: f64,
+    pub diameter_mm: f64,
+    pub top_y: f64,
+    pub depth_mm: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct TiltedEulerAngles {
+    pub fanuc_i_deg: f64,
+    pub fanuc_j_deg: f64,
+    pub fanuc_k_deg: f64,
+    pub rot_x_deg: f64,
+    pub rot_y_deg: f64,
+    pub rot_z_deg: f64,
+}
+
+pub struct TiltedPlaneOp {
+    pub face_id: u32,
+    pub mc_x: f64,
+    pub mc_y: f64,
+    pub mc_z: f64,
+    pub euler: TiltedEulerAngles,
+}
+
+pub struct TapOp {
+    pub face_id: u32,
+    pub designation: str,
+    pub pitch_mm: f64,
+    pub nominal_dia_mm: f64,
+    pub depth_mm: f64,
+    pub left_hand: bool,
+    pub is_tilted: bool,
+    pub cad_origin: [f64; 3],
+    pub cad_dir: [f64; 3],
+    pub mc_x: f64,
+    pub mc_y: f64,
+    pub mc_z: f64,
+    pub top_z_mc: f64,
+    pub local_clear_z_mm: f64,
+    pub euler: TiltedEulerAngles,
+    pub rpm: u32,
+    pub feed_mm_min: f64,
+}
+
+pub struct CamFaceInput {
+    pub id: u32,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub is_internal: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub axis_origin: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+pub struct CamThreadInput {
+    pub face_id: u32,
+    pub designation: str,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub length_mm: f64,
+    pub is_internal: bool,
+    pub left_hand: bool,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+}
+
+pub struct CamMeshInput {
+    pub positions: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub faces: Vec<CamFaceInput>,
+    pub threads: Vec<CamThreadInput>,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub volume_mm3: f64,
+}
+
+pub struct CamResult {
+    pub tools: Vec<cad_core.cam.CamTool>,
+    pub segments: Vec<ToolpathSegment>,
+    pub gcode: str,
+    pub estimated_time_min: f64,
+    pub total_cut_length_mm: f64,
+    pub total_rapid_length_mm: f64,
+    pub detected_holes: Vec<DetectedHole>,
+    pub detected_tilted_faces: u64,
+    pub stock_min: [f64; 3],
+    pub stock_max: [f64; 3],
+    pub post_processor: cad_core.cam.PostProcessor,
+    pub safety: cad_core.cam.CamSafetyReport,
+    pub gouge_warnings: Vec<str>,
+    pub kinematics_5axis: Option<cad_core.cam_advanced.KinematicsCheckReport>,
+    pub tridexel_verification: Option<cad_core.cam_advanced.TriDexelVerificationReport>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Vector, Raycast & Exact Drop-Cutter Ball-Mill Geometry
+// ---------------------------------------------------------------------------
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn min3(a: f64, b: f64, c: f64) -> f64 {
+    let ab = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+fn max3(a: f64, b: f64, c: f64) -> f64 {
+    let ab = if a > b { a } else { b }
+    if ab > c { ab } else { c }
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-9 { 0.0 } else { v }
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_norm(v: [f64; 3]) -> f64 {
+    std.f64.sqrt(vec3_dot(v, v))
+}
+
+/// Exact ray intersection straight down (-Y) from `(rx, y_start, rz)` returning `(hit_y, upward_unit_normal)`.
+pub fn raycast_top_surface(
+    positions: [[f64; 3]],
+    indices: [u32],
+    rx: f64,
+    rz: f64,
+    y_start: f64,
+) -> Option<(f64, [f64; 3])> {
+    let best_found = false
+    let best_y = -INF
+    let best_n: [f64; 3] = [0.0, 1.0, 0.0]
+    let n_tri = indices.len() / 3u64
+    let n_pos = positions.len()
+
+    let t = 0u64
+    while t < n_tri {
+        let ia = indices[t * 3u64].to_u64()
+        let ib = indices[t * 3u64 + 1u64].to_u64()
+        let ic = indices[t * 3u64 + 2u64].to_u64()
+        if ia < n_pos && ib < n_pos && ic < n_pos {
+            let a = positions[ia]
+            let b = positions[ib]
+            let c = positions[ic]
+            let min_x = min3(a[0], b[0], c[0])
+            let max_x = max3(a[0], b[0], c[0])
+            if rx >= min_x - 1e-6 && rx <= max_x + 1e-6 {
+                let min_z = min3(a[2], b[2], c[2])
+                let max_z = max3(a[2], b[2], c[2])
+                if rz >= min_z - 1e-6 && rz <= max_z + 1e-6 {
+                    let det = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])
+                    if std.f64.abs(det) >= 1e-10 {
+                        let inv = 1.0 / det
+                        let u = ((rx - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (rz - a[2])) * inv
+                        let v = ((b[0] - a[0]) * (rz - a[2]) - (rx - a[0]) * (b[2] - a[2])) * inv
+                        let w = 1.0 - u - v
+                        if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+                            let y = w * a[1] + u * b[1] + v * c[1]
+                            if y <= y_start + 1e-3 && (!best_found || y > best_y) {
+                                let e1 = vec3_sub(b, a)
+                                let e2 = vec3_sub(c, a)
+                                let nraw = vec3_cross(e1, e2)
+                                let nlen = vec3_norm(nraw)
+                                let nunit: [f64; 3] = if nlen > 1e-12 {
+                                    let s = if nraw[1] < 0.0 { -1.0 / nlen } else { 1.0 / nlen }
+                                    [nraw[0] * s, nraw[1] * s, nraw[2] * s]
+                                } else {
+                                    [0.0, 1.0, 0.0]
+                                }
+                                best_found = true
+                                best_y = y
+                                best_n = nunit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t += 1u64
+    }
+    if best_found { Option.Some((best_y, best_n)) } else { Option.None }
+}
+
+/// Exact squared Euclidean distance from 3D point `p` to triangle `(a, b, c)` (Ericson).
+pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let ab = vec3_sub(b, a)
+    let ac = vec3_sub(c, a)
+    let ap = vec3_sub(p, a)
+    let d1 = vec3_dot(ab, ap)
+    let d2 = vec3_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return vec3_dot(ap, ap) }
+
+    let bp = vec3_sub(p, b)
+    let d3 = vec3_dot(ab, bp)
+    let d4 = vec3_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return vec3_dot(bp, bp) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let q = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]]
+        let pq = vec3_sub(p, q)
+        return vec3_dot(pq, pq)
+    }
+
+    let cp = vec3_sub(p, c)
+    let d5 = vec3_dot(ab, cp)
+    let d6 = vec3_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return vec3_dot(cp, cp) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let q = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]]
+        let pq = vec3_sub(p, q)
+        return vec3_dot(pq, pq)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let bc = vec3_sub(c, b)
+        let q = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]]
+        let pq = vec3_sub(p, q)
+        return vec3_dot(pq, pq)
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+    let pq = vec3_sub(p, q)
+    vec3_dot(pq, pq)
+}
+
+fn check_edge_drop_cutter(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    rx: f64,
+    rz: f64,
+    r_ball: f64,
+    r2: f64,
+    y_start: f64,
+    cur_tip: f64,
+) -> f64 {
+    let tip = cur_tip
+    let ex = p1[0] - p0[0]
+    let ey = p1[1] - p0[1]
+    let ez = p1[2] - p0[2]
+    let fx = p0[0] - rx
+    let fz = p0[2] - rz
+    let len_xz2 = ex * ex + ez * ez
+    if len_xz2 > 1e-12 {
+        let t_mid = -(fx * ex + fz * ez) / len_xz2
+        let t_closest = clamp_f64(t_mid, 0.0, 1.0)
+        let cx = fx + t_closest * ex
+        let cz = fz + t_closest * ez
+        if cx * cx + cz * cz < r2 {
+            let d_line2 = (fx + t_mid * ex) * (fx + t_mid * ex) + (fz + t_mid * ez) * (fz + t_mid * ez)
+            let rem = if r2 > d_line2 { r2 - d_line2 } else { 0.0 }
+            let half_span = std.f64.sqrt(rem / len_xz2)
+            let denom = std.f64.sqrt(len_xz2 + ey * ey)
+            let dt_peak = if denom > 1e-12 { half_span * (ey / denom) } else { 0.0 }
+            let t_cands = [t_closest, clamp_f64(t_mid + dt_peak, 0.0, 1.0)]
+            let k = 0u64
+            while k < 2u64 {
+                let tc = t_cands[k]
+                let qy = p0[1] + tc * ey
+                if qy <= y_start + 1e-3 {
+                    let dx = fx + tc * ex
+                    let dz = fz + tc * ez
+                    let d2 = dx * dx + dz * dz
+                    if d2 < r2 {
+                        let req = qy + std.f64.sqrt(r2 - d2) - r_ball
+                        if req > tip { tip = req }
+                    }
+                }
+                k += 1u64
+            }
+        }
+    }
+    tip
+}
+
+/// Exact spherical drop-cutter minimum safe tool-tip Y for a ball-endmill of radius `r_ball`
+/// centered at `(rx, _, rz)` over triangle mesh `(positions, indices)`.
+pub fn ball_mill_safe_tip_y(
+    positions: [[f64; 3]],
+    indices: [u32],
+    rx: f64,
+    rz: f64,
+    r_ball: f64,
+    y_start: f64,
+) -> Option<f64> {
+    let hit = match raycast_top_surface(positions, indices, rx, rz, y_start) {
+        Option.Some(h) => h,
+        Option.None => return Option.None,
+    }
+    let hy = hit.0
+    let normal = hit.1
+    let ny_clamped = clamp_f64(normal[1], 0.25, 1.0)
+    let tip_y = hy + r_ball * (1.0 / ny_clamped - 1.0)
+    let r2 = r_ball * r_ball
+    let n_tri = indices.len() / 3u64
+    let n_pos = positions.len()
+
+    let t = 0u64
+    while t < n_tri {
+        let ia = indices[t * 3u64].to_u64()
+        let ib = indices[t * 3u64 + 1u64].to_u64()
+        let ic = indices[t * 3u64 + 2u64].to_u64()
+        if ia < n_pos && ib < n_pos && ic < n_pos {
+            let a = positions[ia]
+            let b = positions[ib]
+            let c = positions[ic]
+            let min_x = min3(a[0], b[0], c[0]) - r_ball
+            let max_x = max3(a[0], b[0], c[0]) + r_ball
+            let min_z = min3(a[2], b[2], c[2]) - r_ball
+            let max_z = max3(a[2], b[2], c[2]) + r_ball
+            let tri_max_y = max3(a[1], b[1], c[1])
+            if rx >= min_x && rx <= max_x && rz >= min_z && rz <= max_z && tri_max_y > tip_y - 1e-6 {
+                // 1) Vertex drop-cutter contact
+                let verts = [a, b, c]
+                let vi = 0u64
+                while vi < 3u64 {
+                    let v = verts[vi]
+                    if v[1] <= y_start + 1e-3 {
+                        let d2 = (v[0] - rx) * (v[0] - rx) + (v[2] - rz) * (v[2] - rz)
+                        if d2 < r2 {
+                            let req = v[1] + std.f64.sqrt(r2 - d2) - r_ball
+                            if req > tip_y { tip_y = req }
+                        }
+                    }
+                    vi += 1u64
+                }
+                // 2) Edge drop-cutter contact
+                tip_y = check_edge_drop_cutter(a, b, rx, rz, r_ball, r2, y_start, tip_y)
+                tip_y = check_edge_drop_cutter(b, c, rx, rz, r_ball, r2, y_start, tip_y)
+                tip_y = check_edge_drop_cutter(c, a, rx, rz, r_ball, r2, y_start, tip_y)
+                // 3) Interior tangent contact
+                let e1 = vec3_sub(b, a)
+                let e2 = vec3_sub(c, a)
+                let nraw = vec3_cross(e1, e2)
+                let nlen = vec3_norm(nraw)
+                if nlen > 1e-12 {
+                    let s = if nraw[1] < 0.0 { -1.0 / nlen } else { 1.0 / nlen }
+                    let nx = nraw[0] * s
+                    let ny = nraw[1] * s
+                    let nz = nraw[2] * s
+                    if ny > 1e-4 {
+                        let qx = rx - r_ball * nx
+                        let qz = rz - r_ball * nz
+                        let det = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])
+                        if std.f64.abs(det) > 1e-10 {
+                            let inv = 1.0 / det
+                            let u = ((qx - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (qz - a[2])) * inv
+                            let v = ((b[0] - a[0]) * (qz - a[2]) - (qx - a[0]) * (b[2] - a[2])) * inv
+                            let w = 1.0 - u - v
+                            if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+                                let qy = w * a[1] + u * b[1] + v * c[1]
+                                if qy <= y_start + 1e-3 {
+                                    let req = qy + r_ball * ny - r_ball
+                                    if req > tip_y { tip_y = req }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t += 1u64
+    }
+    Option.Some(tip_y)
+}
+
+/// Verifies OP4 ball-endmill cutting segments against ALL target triangles using exact sphere-vs-triangle distance.
+pub fn check_ball_mill_gouges(
+    segments: [ToolpathSegment],
+    positions: [[f64; 3]],
+    indices: [u32],
+    r_ball: f64,
+    tol_mm: f64,
+) -> Vec<str> {
+    let warnings: Vec<str> = Vec.new()
+    let r_eff = std.num.max(r_ball - tol_mm, 0.1)
+    let r2 = r_eff * r_eff
+    let n_tri = indices.len() / 3u64
+    let n_pos = positions.len()
+    let ts: [f64; 3] = [0.0, 0.5, 1.0]
+
+    let si = 0u64
+    while si < segments.len() && warnings.len() < 8u64 {
+        let seg = segments[si]
+        if seg.op_index == 4u8 && !seg.rapid {
+            let ti = 0u64
+            while ti < 3u64 && warnings.len() < 8u64 {
+                let t = ts[ti]
+                let cx = seg.from_cad[0] + t * (seg.to_cad[0] - seg.from_cad[0])
+                let tip_y = seg.from_cad[1] + t * (seg.to_cad[1] - seg.from_cad[1])
+                let cz = seg.from_cad[2] + t * (seg.to_cad[2] - seg.from_cad[2])
+                let ball_c = [cx, tip_y + r_ball, cz]
+                let k = 0u64
+                while k < n_tri {
+                    let ia = indices[k * 3u64].to_u64()
+                    let ib = indices[k * 3u64 + 1u64].to_u64()
+                    let ic = indices[k * 3u64 + 2u64].to_u64()
+                    if ia < n_pos && ib < n_pos && ic < n_pos {
+                        let a = positions[ia]
+                        let b = positions[ib]
+                        let c = positions[ic]
+                        if ball_c[0] >= min3(a[0], b[0], c[0]) - r_eff
+                            && ball_c[0] <= max3(a[0], b[0], c[0]) + r_eff
+                            && ball_c[1] >= min3(a[1], b[1], c[1]) - r_eff
+                            && ball_c[1] <= max3(a[1], b[1], c[1]) + r_eff
+                            && ball_c[2] >= min3(a[2], b[2], c[2]) - r_eff
+                            && ball_c[2] <= max3(a[2], b[2], c[2]) + r_eff
+                        {
+                            let dsq = point_triangle_dist_sq(ball_c, a, b, c)
+                            if dsq < r2 && max3(a[1], b[1], c[1]) > tip_y + tol_mm {
+                                let pen = r_ball - std.f64.sqrt(dsq)
+                                let ps = cad_core.sha256.fmt_f64_fixed(pen, 2u64)
+                                let xs = cad_core.sha256.fmt_f64_fixed(cx, 1u64)
+                                let ys = cad_core.sha256.fmt_f64_fixed(-cz, 1u64)
+                                let zs = cad_core.sha256.fmt_f64_fixed(tip_y, 1u64)
+                                warnings.push("OP4 Seg #${si}: Kugelfraeser-Gouge von ${ps} mm bei X=${xs}, Y=${ys}, Z=${zs}")
+                                break
+                            }
+                        }
+                    }
+                    k += 1u64
+                }
+                ti += 1u64
+            }
+        }
+        si += 1u64
+    }
+    warnings
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cylindrical Bore Detection & 3+2 Tilted Euler Decomposition
+// ---------------------------------------------------------------------------
+
+struct HoleAccum {
+    hole: DetectedHole,
+    total_area_mm2: f64,
+    radius_mm: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+/// Detects genuine vertical internal cylindrical bores (angular span >= 270 deg, excluding fillets/slots).
+pub fn detect_vertical_holes(faces: [CamFaceInput]) -> Vec<DetectedHole> {
+    let acc: Vec<HoleAccum> = Vec.new()
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        if f.is_cylindrical && f.is_internal && std.f64.abs(f.normal[1]) >= 0.92 && f.radius_mm >= 1.0 {
+            let cx = f.axis_origin[0]
+            let cz = f.axis_origin[2]
+            let top_y = f.bbox_max[1]
+            let bot_y = f.bbox_min[1]
+            let depth = std.num.max(top_y - bot_y, 2.0)
+            let dia = f.radius_mm * 2.0
+            let merged = false
+            let j = 0u64
+            while j < acc.len() {
+                let d_xz = std.f64.sqrt((acc[j].hole.cx - cx) * (acc[j].hole.cx - cx) + (acc[j].hole.cz - cz) * (acc[j].hole.cz - cz))
+                if d_xz < 1.5 && std.f64.abs(acc[j].hole.diameter_mm - dia) < 1.0 {
+                    if bot_y < acc[j].min_y { acc[j].min_y = bot_y }
+                    if top_y > acc[j].max_y { acc[j].max_y = top_y }
+                    acc[j].hole.top_y = acc[j].max_y
+                    acc[j].hole.depth_mm = std.num.max(acc[j].max_y - acc[j].min_y, 2.0)
+                    acc[j].total_area_mm2 += f.area_mm2
+                    merged = true
+                    break
+                }
+                j += 1u64
+            }
+            if !merged {
+                acc.push(HoleAccum {
+                    hole: DetectedHole { cx: cx, cz: cz, diameter_mm: dia, top_y: top_y, depth_mm: depth },
+                    total_area_mm2: f.area_mm2,
+                    radius_mm: f.radius_mm,
+                    min_y: bot_y,
+                    max_y: top_y,
+                })
+            }
+        }
+        i += 1u64
+    }
+
+    let raw: Vec<DetectedHole> = Vec.new()
+    let k = 0u64
+    while k < acc.len() {
+        let h = std.num.max(acc[k].max_y - acc[k].min_y, 1e-3)
+        let angular_span = acc[k].total_area_mm2 / (acc[k].radius_mm * h)
+        if angular_span >= 1.5 * PI {
+            raw.push(acc[k].hole)
+        }
+        k += 1u64
+    }
+    // Sort by diameter ascending, then cx, then cz
+    let a = 0u64
+    while a < raw.len() {
+        let b = a + 1u64
+        while b < raw.len() {
+            let swap = raw[b].diameter_mm < raw[a].diameter_mm
+                || (raw[b].diameter_mm == raw[a].diameter_mm && raw[b].cx < raw[a].cx)
+                || (raw[b].diameter_mm == raw[a].diameter_mm && raw[b].cx == raw[a].cx && raw[b].cz < raw[a].cz)
+            if swap {
+                let tmp = raw[a]
+                raw[a] = raw[b]
+                raw[b] = tmp
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    raw
+}
+
+fn canonical_tangent_frame(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    if std.f64.abs(n[0]) < 0.99 {
+        let v_raw = vec3_cross(n, [1.0, 0.0, 0.0])
+        let v_len = std.num.max(vec3_norm(v_raw), 1e-12)
+        let v = [v_raw[0] / v_len, v_raw[1] / v_len, v_raw[2] / v_len]
+        let u = vec3_cross(v, n)
+        (u, v)
+    } else {
+        let u_raw = vec3_cross([0.0, 1.0, 0.0], n)
+        let u_len = std.num.max(vec3_norm(u_raw), 1e-12)
+        let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len]
+        let v = vec3_cross(n, u)
+        (u, v)
+    }
+}
+
+/// Exact right-handed orthonormal rotation matrix `R` whose 3rd column is unit tool axis `n_mc`.
+pub fn build_tilted_rotation_matrix(
+    n_mc: [f64; 3],
+    u_mc_hint: Option<[f64; 3]>,
+) -> [[f64; 3]; 3] {
+    let n_len = vec3_norm(n_mc)
+    let n: [f64; 3] = if n_len > 1e-12 {
+        [n_mc[0] / n_len, n_mc[1] / n_len, n_mc[2] / n_len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+    let uv = match u_mc_hint {
+        Option.Some(uh) => {
+            let d = vec3_dot(uh, n)
+            let u_perp = [uh[0] - d * n[0], uh[1] - d * n[1], uh[2] - d * n[2]]
+            let u_len = vec3_norm(u_perp)
+            if u_len > 1e-6 {
+                let u_unit = [u_perp[0] / u_len, u_perp[1] / u_len, u_perp[2] / u_len]
+                (u_unit, vec3_cross(n, u_unit))
+            } else {
+                canonical_tangent_frame(n)
+            }
+        }
+        Option.None => canonical_tangent_frame(n),
+    }
+    let u = uv.0
+    let v = uv.1
+    [[u[0], v[0], n[0]], [u[1], v[1], n[1]], [u[2], v[2], n[2]]]
+}
+
+/// Decomposes exact 3+2 tilted working-plane matrix into Fanuc Z-X-Z (I, J, K) and Siemens/Heidenhain Z-Y-X angles.
+pub fn compute_3plus2_euler_angles(
+    n_mc: [f64; 3],
+    u_mc_hint: Option<[f64; 3]>,
+) -> TiltedEulerAngles {
+    let r = build_tilted_rotation_matrix(n_mc, u_mc_hint)
+    let j_rad = std.f64.acos(clamp_f64(r[2][2], -1.0, 1.0))
+    let ik: (f64, f64) = if std.f64.sin(j_rad) > 1e-7 {
+        (std.f64.atan2(r[0][2], -r[1][2]), std.f64.atan2(r[2][0], r[2][1]))
+    } else {
+        (std.f64.atan2(r[1][0], r[0][0]), 0.0)
+    }
+    let b_rad = std.f64.asin(clamp_f64(-r[2][0], -1.0, 1.0))
+    let ac: (f64, f64) = if std.f64.cos(b_rad) > 1e-7 {
+        (std.f64.atan2(r[2][1], r[2][2]), std.f64.atan2(r[1][0], r[0][0]))
+    } else if b_rad >= 0.0 {
+        (std.f64.atan2(r[0][1], r[1][1]), 0.0)
+    } else {
+        (std.f64.atan2(-r[0][1], r[1][1]), 0.0)
+    }
+    TiltedEulerAngles {
+        fanuc_i_deg: clean_zero(ik.0 * RAD2DEG),
+        fanuc_j_deg: clean_zero(j_rad * RAD2DEG),
+        fanuc_k_deg: clean_zero(ik.1 * RAD2DEG),
+        rot_x_deg: clean_zero(ac.0 * RAD2DEG),
+        rot_y_deg: clean_zero(b_rad * RAD2DEG),
+        rot_z_deg: clean_zero(ac.1 * RAD2DEG),
+    }
+}
+
+/// Computes safe retract distance along a 3+2 tilted tool axis to clear the stock envelope.
+pub fn tilted_axis_stock_clearance_mm(
+    origin_cad: [f64; 3],
+    axis_cad: [f64; 3],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    safe_y: f64,
+    min_clear_mm: f64,
+    radial_margin_mm: f64,
+) -> f64 {
+    let best = INF
+    if axis_cad[1] > 0.15 {
+        let ty = std.num.max((safe_y - origin_cad[1]) / axis_cad[1], 0.0)
+        if std.f64.is_finite(ty) && ty < best { best = ty }
+    }
+    let t_xz = INF
+    let ks = [0u64, 2u64]
+    let ki = 0u64
+    while ki < 2u64 {
+        let k = ks[ki]
+        if std.f64.abs(axis_cad[k]) > 0.15 {
+            let bound = if axis_cad[k] > 0.0 { stock_max[k] + radial_margin_mm } else { stock_min[k] - radial_margin_mm }
+            let tk = std.num.max((bound - origin_cad[k]) / axis_cad[k], 0.0)
+            if std.f64.is_finite(tk) && tk < t_xz { t_xz = tk }
+        }
+        ki += 1u64
+    }
+    if t_xz < best { best = t_xz }
+    if best < 1e200 {
+        clamp_f64(best, min_clear_mm, 200.0)
+    } else {
+        std.num.max(min_clear_mm, 25.0)
+    }
+}
+
+pub fn tapping_vc_for_material(mat: cad_core.materials.MaterialKind) -> f64 {
+    match mat {
+        cad_core.materials.MaterialKind.Aluminum6061 => 18.0,
+        cad_core.materials.MaterialKind.BrassCuZn39Pb3 => 20.0,
+        cad_core.materials.MaterialKind.PomDelrin => 24.0,
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4 => 10.0,
+        cad_core.materials.MaterialKind.Stainless304 => 6.0,
+        cad_core.materials.MaterialKind.TitaniumTi6Al4V => 4.0,
+        cad_core.materials.MaterialKind.CarbonFiberCFRP => 8.0,
+        cad_core.materials.MaterialKind.Inconel718 => 2.5,
+        cad_core.materials.MaterialKind.MagnesiumAZ91D => 22.0,
+        cad_core.materials.MaterialKind.CarbonCeramicCCMR => 2.0,
+        cad_core.materials.MaterialKind.RubberMotorsport => 12.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full Multi-OP CNC CAM Program Generator & Postprocessor
+// ---------------------------------------------------------------------------
+
+struct CamEmitter {
+    gcode: std.bytes.Bytes,
+    segments: Vec<ToolpathSegment>,
+    moves_3d: Vec<cad_core.cam.CamMove3D>,
+    seg_axes_mc: Vec<[f64; 3]>,
+    active_tool_num: u32,
+    active_axis_mc: [f64; 3],
+    cur_cad: [f64; 3],
+    cut_len: f64,
+    rapid_len: f64,
+    cut_time_min: f64,
+}
+
+fn emitter_push_seg(mut em: CamEmitter, from_cad: [f64; 3], to_cad: [f64; 3], rapid: bool, op_index: u8) {
+    em.segments.push(ToolpathSegment { from_cad: from_cad, to_cad: to_cad, rapid: rapid, op_index: op_index })
+    em.moves_3d.push(cad_core.cam.CamMove3D {
+        from_mm: [from_cad[0], -from_cad[2], from_cad[1]],
+        to_mm: [to_cad[0], -to_cad[2], to_cad[1]],
+        rapid: rapid,
+        tool_number: em.active_tool_num,
+    })
+    em.seg_axes_mc.push(em.active_axis_mc)
+}
+
+fn emitter_move_to(mut em: CamEmitter, to_cad: [f64; 3], rapid: bool, feed: f64, op_idx: u8) {
+    let dx = to_cad[0] - em.cur_cad[0]
+    let dy = to_cad[1] - em.cur_cad[1]
+    let dz = to_cad[2] - em.cur_cad[2]
+    let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if d > 1e-4 {
+        emitter_push_seg(mut em, em.cur_cad, to_cad, rapid, op_idx)
+        let xs = cad_core.sha256.fmt_f64_fixed(to_cad[0], 3u64)
+        let ys = cad_core.sha256.fmt_f64_fixed(-to_cad[2], 3u64)
+        let zs = cad_core.sha256.fmt_f64_fixed(to_cad[1], 3u64)
+        if rapid {
+            em.rapid_len += d
+            em.cut_time_min += d / 12000.0
+            em.gcode.push_str("G00 X${xs} Y${ys} Z${zs}\n")
+        } else {
+            em.cut_len += d
+            em.cut_time_min += d / std.num.max(feed, 50.0)
+            let fs = cad_core.sha256.fmt_f64_fixed(feed, 0u64)
+            em.gcode.push_str("G01 X${xs} Y${ys} Z${zs} F${fs}\n")
+        }
+        em.cur_cad = to_cad
+    }
+}
+
+fn emitter_move_tilted(
+    mut em: CamEmitter,
+    to_cad: [f64; 3],
+    local_xyz: [f64; 3],
+    rapid: bool,
+    feed: f64,
+    op_idx: u8,
+) {
+    let dx = to_cad[0] - em.cur_cad[0]
+    let dy = to_cad[1] - em.cur_cad[1]
+    let dz = to_cad[2] - em.cur_cad[2]
+    let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if d > 1e-4 {
+        emitter_push_seg(mut em, em.cur_cad, to_cad, rapid, op_idx)
+        let xs = cad_core.sha256.fmt_f64_fixed(local_xyz[0], 3u64)
+        let ys = cad_core.sha256.fmt_f64_fixed(local_xyz[1], 3u64)
+        let zs = cad_core.sha256.fmt_f64_fixed(local_xyz[2], 3u64)
+        if rapid {
+            em.rapid_len += d
+            em.cut_time_min += d / 12000.0
+            em.gcode.push_str("G00 X${xs} Y${ys} Z${zs}\n")
+        } else {
+            em.cut_len += d
+            em.cut_time_min += d / std.num.max(feed, 50.0)
+            let fs = cad_core.sha256.fmt_f64_fixed(feed, 0u64)
+            em.gcode.push_str("G01 X${xs} Y${ys} Z${zs} F${fs}\n")
+        }
+        em.cur_cad = to_cad
+    }
+}
+
+fn emitter_retract(mut em: CamEmitter, safe_y: f64, feed: f64, op_idx: u8) {
+    let to = [em.cur_cad[0], safe_y, em.cur_cad[2]]
+    emitter_move_to(mut em, to, true, feed, op_idx)
+}
+
+fn postprocess_program(
+    iso_gcode: str,
+    part_name: str,
+    post: cad_core.cam.PostProcessor,
+    moves: [cad_core.cam.CamMove3D],
+    lead_tool: cad_core.cam.CamTool,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+) -> str {
+    match post {
+        cad_core.cam.PostProcessor.IsoFanuc => iso_gcode.clone(),
+        cad_core.cam.PostProcessor.Siemens840D => {
+            cad_core.cam.postprocess_moves_to_nc(
+                part_name,
+                cad_core.cam.PostProcessor.Siemens840D,
+                lead_tool,
+                moves,
+                stock_min,
+                stock_max,
+            )
+        }
+        cad_core.cam.PostProcessor.HeidenhainTnc => {
+            cad_core.cam.postprocess_moves_to_nc(
+                part_name,
+                cad_core.cam.PostProcessor.HeidenhainTnc,
+                lead_tool,
+                moves,
+                stock_min,
+                stock_max,
+            )
+        }
+    }
+}
+
+/// Generates a full multi-operation 2.5D/3-Axis/5-Axis CNC CAM program with gouge, envelope,
+/// Tri-Dexel, NC syntax, and 5-axis kinematics verification.
+pub fn generate_cam_program(
+    part_name: str,
+    material: cad_core.materials.MaterialKind,
+    mesh: CamMeshInput,
+    config: CamConfig,
+) -> CamResult {
+    let tools = cad_core.cam.default_tool_library(material)
+    let detected_holes = detect_vertical_holes(mesh.faces)
+    let drill_holes: Vec<DetectedHole> = Vec.new()
+    let helical_bores: Vec<DetectedHole> = Vec.new()
+    let hi = 0u64
+    while hi < detected_holes.len() {
+        if detected_holes[hi].diameter_mm <= 16.0 {
+            drill_holes.push(detected_holes[hi])
+        } else {
+            helical_bores.push(detected_holes[hi])
+        }
+        hi += 1u64
+    }
+    if drill_holes.len() > 0u64 && tools.len() > 3u64 {
+        let d = std.f64.round(drill_holes[0u64].diameter_mm * 10.0) / 10.0
+        let ds = cad_core.sha256.fmt_f64_fixed(d, 1u64)
+        tools[3u64] = cad_core.cam.CamTool.with_material(
+            4u32, "VHM-Spiralbohrer D${ds}", cad_core.cam.ToolType.Drill, d, 2u32, 95.0, 0.08, material
+        )
+    }
+
+    let allow = clamp_f64(config.stock_allowance_mm, 0.0, 15.0)
+    let stock_min = [mesh.bbox_min[0] - allow, mesh.bbox_min[1], mesh.bbox_min[2] - allow]
+    let stock_max = [mesh.bbox_max[0] + allow, mesh.bbox_max[1] + allow, mesh.bbox_max[2] + allow]
+    let safe_y = stock_max[1] + std.num.max(config.safe_z_mm, 5.0)
+
+    let em = CamEmitter {
+        gcode: std.bytes.Bytes.with_capacity(8192u64),
+        segments: Vec.new(),
+        moves_3d: Vec.new(),
+        seg_axes_mc: Vec.new(),
+        active_tool_num: 1u32,
+        active_axis_mc: [0.0, 0.0, 1.0],
+        cur_cad: [stock_min[0], safe_y, stock_min[2]],
+        cut_len: 0.0,
+        rapid_len: 0.0,
+        cut_time_min: 0.0,
+    }
+    let safe_y_s = cad_core.sha256.fmt_f64_fixed(safe_y, 3u64)
+    em.gcode.push_str("%\nO1001 (${part_name} - HAINBUCH CAM)\n")
+    em.gcode.push_str("(*** ENTWURF / NICHT MASCHINENGEPRUEFT ***)\n")
+    em.gcode.push_str("(WERKSTOFF: ${cad_core.materials.MaterialKind.name(material)})\n")
+    em.gcode.push_str("G90 G17 G40 G49 G80 G21 G54\n")
+
+    // OP 1: 2.5D Facing
+    if config.enable_facing && mesh.volume_mm3 > 1.0 && tools.len() > 0u64 {
+        let t1 = tools[0u64].clone()
+        em.active_tool_num = t1.number
+        em.gcode.push_str("\n(OP1: 2.5D PLANFRAESEN - ${t1.name})\n")
+        em.gcode.push_str("T0${t1.number} M06\nG43 H0${t1.number} Z${safe_y_s}\nS${t1.rpm} M03\nM08\n")
+        let step = std.num.max(t1.diameter_mm * clamp_f64(config.stepover_ratio, 0.2, 0.85), 8.0)
+        let over = t1.diameter_mm * 0.55
+        let z_y = mesh.bbox_max[1]
+        let z = stock_min[2]
+        let dir: f64 = 1.0
+        let x0 = stock_min[0] - over
+        let x1 = stock_max[0] + over
+        emitter_move_to(mut em, [x0, safe_y, z], true, t1.feed_mm_min, 1u8)
+        emitter_move_to(mut em, [x0, z_y, z], false, t1.feed_mm_min * 0.6, 1u8)
+        let guard = 0u64
+        while guard < 256u64 {
+            let x_end = if dir > 0.0 { x1 } else { x0 }
+            emitter_move_to(mut em, [x_end, z_y, z], false, t1.feed_mm_min, 1u8)
+            dir = -dir
+            if z >= stock_max[2] - 1e-6 { break }
+            z = std.num.min(z + step, stock_max[2])
+            emitter_move_to(mut em, [x_end, z_y, z], false, t1.feed_mm_min, 1u8)
+            guard += 1u64
+        }
+        emitter_retract(mut em, safe_y, t1.feed_mm_min, 1u8)
+    }
+
+    // OP 2: 2.5D Contour Roughing
+    if config.enable_contour_25d && mesh.volume_mm3 > 1.0 && tools.len() > 1u64 {
+        let t2 = tools[1u64].clone()
+        em.active_tool_num = t2.number
+        em.gcode.push_str("\n(OP2: 2.5D KONTUR-SCHRUPPEN - ${t2.name})\n")
+        em.gcode.push_str("T0${t2.number} M06\nG43 H0${t2.number} Z${safe_y_s}\nS${t2.rpm} M03\n")
+        let r = t2.diameter_mm * 0.5 + 0.4
+        let x_lo = mesh.bbox_min[0] - r
+        let x_hi = mesh.bbox_max[0] + r
+        let z_lo = mesh.bbox_min[2] - r
+        let z_hi = mesh.bbox_max[2] + r
+        let stepdown = clamp_f64(config.stepdown_mm, 1.0, 25.0)
+        let y = std.num.max(mesh.bbox_max[1] - stepdown, mesh.bbox_min[1])
+        let layer = 0u64
+        while layer < 128u64 {
+            emitter_move_to(mut em, [x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [x_lo, y, z_lo], false, t2.feed_mm_min * 0.5, 2u8)
+            emitter_move_to(mut em, [x_hi, y, z_lo], false, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [x_hi, y, z_hi], false, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [x_lo, y, z_hi], false, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [x_lo, y, z_lo], false, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [x_lo, safe_y, z_lo], true, t2.feed_mm_min, 2u8)
+            if y <= mesh.bbox_min[1] + 0.05 { break }
+            y = std.num.max(y - stepdown, mesh.bbox_min[1])
+            layer += 1u64
+        }
+    }
+
+    // OP 2B: Optional Adaptive Trochoidal Clearing + Tri-Dexel Verification
+    let tridexel_rep: Option<cad_core.cam_advanced.TriDexelVerificationReport> = Option.None
+    if config.enable_adaptive_trochoidal && tools.len() > 2u64 {
+        let t_rough = tools[1u64].clone()
+        let clear_p = cad_core.cam_advanced.AdaptiveClearingParams {
+            pocket_min_x: stock_min[0],
+            pocket_max_x: stock_max[0],
+            pocket_min_y: -stock_max[2],
+            pocket_max_y: -stock_min[2],
+            top_z_mm: std.num.max(stock_max[1], mesh.bbox_max[1] + 0.5),
+            bottom_z_mm: mesh.bbox_max[1],
+            cutter_dia_mm: t_rough.diameter_mm,
+            max_engagement_deg: 50.0,
+            axial_stepdown_mm: clamp_f64(config.stepdown_mm, 1.0, 20.0),
+            helix_ramp_deg: 3.0,
+            feed_mm_min: t_rough.feed_mm_min,
+            safe_z_mm: safe_y,
+        }
+        let rough_opt = try {
+            Option.Some(cad_core.cam_advanced.generate_adaptive_trochoidal_pocket(clear_p)?)
+        } catch {
+            err => {
+                let _ = err.message
+                Option<Vec<cad_core.cam_advanced.ToolpathMove5Ax>>.None
+            }
+        }
+        match rough_opt {
+            Option.Some(rough_moves) => {
+                em.active_tool_num = t_rough.number
+                em.gcode.push_str("\n(OP2B: ADAPTIVES TROCHOIDAL-TASCHENFRAESEN)\n")
+                let mi = 0u64
+                while mi < rough_moves.len() {
+                    let mv = rough_moves[mi]
+                    emitter_move_to(mut em, [mv.x, mv.z, -mv.y], mv.rapid, mv.feed_mm_min, 2u8)
+                    mi += 1u64
+                }
+                let span_max = std.num.max(
+                    max3(stock_max[0] - stock_min[0], stock_max[2] - stock_min[2], stock_max[1] - stock_min[1]),
+                    10.0,
+                )
+                let pitch = clamp_f64(span_max / 40.0, 0.5, 4.0)
+                let stock = cad_core.cam_advanced.TriDexelStock.new_box(
+                    [stock_min[0], -stock_max[2], stock_min[1]],
+                    [stock_max[0], -stock_min[2], stock_max[1]],
+                    pitch,
+                )
+                let env_r = cad_core.cam_advanced.ToolAssemblyEnvelope {
+                    cutter_radius_mm: 0.5 * t_rough.diameter_mm,
+                    flute_length_mm: t_rough.flute_length_mm,
+                    shank_radius_mm: 0.5 * t_rough.diameter_mm,
+                    shank_length_mm: std.num.max(t_rough.stickout_mm - t_rough.flute_length_mm, 8.0),
+                    holder_radius_mm: 0.5 * t_rough.holder_diameter_mm,
+                    holder_length_mm: 40.0,
+                }
+                let keepout = cad_core.cam_advanced.KeepoutBox {
+                    min: [mesh.bbox_min[0], -mesh.bbox_max[2], mesh.bbox_min[1]],
+                    max: [mesh.bbox_max[0], -mesh.bbox_min[2], mesh.bbox_max[1] - 0.15],
+                }
+                let rep = cad_core.cam_advanced.TriDexelStock.simulate_toolpath(mut stock, rough_moves, env_r, Option.Some(keepout))
+                tridexel_rep = Option.Some(rep)
+            }
+            Option.None => {}
+        }
+    }
+
+    // OP 3: G83 Peck Drilling
+    if config.enable_drilling && drill_holes.len() > 0u64 && tools.len() > 3u64 {
+        let td = tools[3u64].clone()
+        em.active_tool_num = td.number
+        em.gcode.push_str("\n(OP3: BOHRZYKLUS G83 - ${drill_holes.len()} BOHRUNGEN)\n")
+        em.gcode.push_str("T0${td.number} M06\nG43 H0${td.number} Z${safe_y_s}\nS${td.rpm} M03\n")
+        let di = 0u64
+        while di < drill_holes.len() {
+            let h = drill_holes[di]
+            let y_bot = h.top_y - h.depth_mm
+            emitter_move_to(mut em, [h.cx, safe_y, h.cz], true, td.feed_mm_min, 3u8)
+            let xs = cad_core.sha256.fmt_f64_fixed(h.cx, 3u64)
+            let ys = cad_core.sha256.fmt_f64_fixed(-h.cz, 3u64)
+            let zs = cad_core.sha256.fmt_f64_fixed(y_bot, 3u64)
+            let rs = cad_core.sha256.fmt_f64_fixed(h.top_y + 2.0, 3u64)
+            let fs = cad_core.sha256.fmt_f64_fixed(td.feed_mm_min * 0.7, 0u64)
+            em.gcode.push_str("G83 X${xs} Y${ys} Z${zs} R${rs} Q4.0 F${fs}\n")
+            emitter_push_seg(mut em, [h.cx, h.top_y + 2.0, h.cz], [h.cx, y_bot, h.cz], false, 3u8)
+            emitter_push_seg(mut em, [h.cx, y_bot, h.cz], [h.cx, safe_y, h.cz], true, 3u8)
+            em.cut_len += h.depth_mm
+            em.cut_time_min += h.depth_mm / std.num.max(td.feed_mm_min * 0.7, 40.0)
+            em.cur_cad = [h.cx, safe_y, h.cz]
+            di += 1u64
+        }
+        em.gcode.push_str("G80\n")
+    }
+
+    // OP 3B: Helical Circular Interpolation for Large Internal Bores (> 16 mm)
+    if config.enable_drilling && helical_bores.len() > 0u64 && tools.len() > 1u64 {
+        let t2 = tools[1u64].clone()
+        em.active_tool_num = t2.number
+        em.gcode.push_str("\n(OP3B: HELIX-ZIRKULARFRAESEN - ${helical_bores.len()} BOHRUNGEN)\n")
+        let pitch = clamp_f64(config.stepdown_mm * 0.5, 1.5, 3.5)
+        let bi = 0u64
+        while bi < helical_bores.len() {
+            let h = helical_bores[bi]
+            let r_helix = std.num.max(h.diameter_mm * 0.5 - t2.diameter_mm * 0.5, 0.5)
+            let y_top = h.top_y + 1.0
+            let y_bot = h.top_y - h.depth_mm
+            let revs = clamp_f64(std.f64.ceil((y_top - y_bot) / pitch), 1.0, 40.0)
+            let total_steps = (revs * 16.0).to_u64()
+            emitter_move_to(mut em, [h.cx + r_helix, safe_y, h.cz], true, t2.feed_mm_min, 2u8)
+            emitter_move_to(mut em, [h.cx + r_helix, y_top, h.cz], false, t2.feed_mm_min * 0.5, 2u8)
+            let s = 1u64
+            while s <= total_steps {
+                let frac = s.to_f64() / total_steps.to_f64()
+                let ang = 2.0 * PI * revs * frac
+                emitter_move_to(
+                    mut em,
+                    [h.cx + r_helix * std.f64.cos(ang), y_top - (y_top - y_bot) * frac, h.cz + r_helix * std.f64.sin(ang)],
+                    false,
+                    t2.feed_mm_min * 0.75,
+                    2u8,
+                )
+                s += 1u64
+            }
+            emitter_move_to(mut em, [h.cx, y_bot, h.cz], false, t2.feed_mm_min * 0.8, 2u8)
+            emitter_retract(mut em, safe_y, t2.feed_mm_min, 2u8)
+            bi += 1u64
+        }
+    }
+
+    // OP 3C: Synchronized Rigid Tapping (G84 RH / G74 LH)
+    let vc_tap = tapping_vc_for_material(material)
+    if config.enable_drilling && mesh.threads.len() > 0u64 {
+        let ti = 0u64
+        while ti < mesh.threads.len() {
+            let th = mesh.threads[ti].clone()
+            if th.is_internal && th.pitch_mm > 0.1 && th.nominal_dia_mm > 1.0 {
+                let rpm = clamp_f64(std.f64.round((1000.0 * vc_tap) / (PI * th.nominal_dia_mm)), 150.0, 2500.0).to_u32()
+                let feed = rpm.to_f64() * th.pitch_mm
+                let tap_code = if th.left_hand { "G74" } else { "G84" }
+                let cx = th.axis_origin[0]
+                let cz = th.axis_origin[2]
+                let top_y = std.num.min(th.axis_origin[1] + 0.5 * th.length_mm, mesh.bbox_max[1])
+                let y_bot = top_y - clamp_f64(th.length_mm, 2.0, 150.0)
+                emitter_move_to(mut em, [cx, safe_y, cz], true, feed, 3u8)
+                let xs = cad_core.sha256.fmt_f64_fixed(cx, 3u64)
+                let ys = cad_core.sha256.fmt_f64_fixed(-cz, 3u64)
+                let zs = cad_core.sha256.fmt_f64_fixed(y_bot, 3u64)
+                let rs = cad_core.sha256.fmt_f64_fixed(top_y + 2.0, 3u64)
+                let fs = cad_core.sha256.fmt_f64_fixed(feed, 2u64)
+                em.gcode.push_str("M29 S${rpm}\n${tap_code} X${xs} Y${ys} Z${zs} R${rs} F${fs} (${th.designation})\nG80\n")
+                emitter_push_seg(mut em, [cx, top_y + 2.0, cz], [cx, y_bot, cz], false, 3u8)
+                emitter_push_seg(mut em, [cx, y_bot, cz], [cx, safe_y, cz], true, 3u8)
+                em.cut_len += th.length_mm * 2.0
+                em.cur_cad = [cx, safe_y, cz]
+            }
+            ti += 1u64
+        }
+    }
+
+    // OP 4: 3-Axis Ball-Mill Surface Finishing with Drop-Cutter Gouge Protection
+    if config.enable_3axis_surface && mesh.positions.len() > 0u64 && tools.len() > 2u64 {
+        let t3 = tools[2u64].clone()
+        em.active_tool_num = t3.number
+        em.gcode.push_str("\n(OP4: 3-ACHS SCHLICHT-ABZEILEN - ${t3.name})\n")
+        em.gcode.push_str("T0${t3.number} M06\nG43 H0${t3.number} Z${safe_y_s}\nS${t3.rpm} M03\n")
+        let lines = 8u64
+        let samples = 16u64
+        let dx = std.num.max(mesh.bbox_max[0] - mesh.bbox_min[0], 1.0)
+        let dz = std.num.max(mesh.bbox_max[2] - mesh.bbox_min[2], 1.0)
+        let y_hi = mesh.bbox_max[1] + 5.0
+        let r_ball = t3.diameter_mm * 0.5
+
+        let iz = 0u64
+        while iz <= lines {
+            let z = mesh.bbox_min[2] + dz * iz.to_f64() / lines.to_f64()
+            let rev = (iz % 2u64) == 1u64
+            let engaged = false
+            let has_prev = false
+            let prev_pt: [f64; 3] = [0.0, 0.0, 0.0]
+            let step = 0u64
+            while step <= samples {
+                let ix = if rev { samples - step } else { step }
+                let x = mesh.bbox_min[0] + dx * ix.to_f64() / samples.to_f64()
+                match ball_mill_safe_tip_y(mesh.positions, mesh.indices, x, z, r_ball, y_hi) {
+                    Option.Some(tip_y) => {
+                        let pt = [x, tip_y, z]
+                        if !engaged {
+                            emitter_move_to(mut em, [x, safe_y, z], true, t3.feed_mm_min, 4u8)
+                            emitter_move_to(mut em, pt, false, t3.feed_mm_min * 0.6, 4u8)
+                            engaged = true
+                        } else if has_prev {
+                            let mid_x = 0.5 * (prev_pt[0] + pt[0])
+                            let mid_safe = match ball_mill_safe_tip_y(mesh.positions, mesh.indices, mid_x, z, r_ball, y_hi) {
+                                Option.Some(my) => my,
+                                Option.None => std.num.max(prev_pt[1], pt[1]),
+                            }
+                            if pt[1] > prev_pt[1] + 0.4 {
+                                let climb_y = std.num.max(pt[1], mid_safe)
+                                emitter_move_to(mut em, [prev_pt[0], climb_y, z], false, t3.feed_mm_min * 0.7, 4u8)
+                                emitter_move_to(mut em, [pt[0], climb_y, z], false, t3.feed_mm_min, 4u8)
+                                if std.f64.abs(climb_y - pt[1]) > 0.05 {
+                                    emitter_move_to(mut em, pt, false, t3.feed_mm_min * 0.7, 4u8)
+                                }
+                            } else if pt[1] < prev_pt[1] - 0.4 {
+                                let clear_y = std.num.max(prev_pt[1], mid_safe)
+                                if clear_y > prev_pt[1] + 0.05 {
+                                    emitter_move_to(mut em, [prev_pt[0], clear_y, z], false, t3.feed_mm_min * 0.7, 4u8)
+                                }
+                                emitter_move_to(mut em, [pt[0], clear_y, z], false, t3.feed_mm_min, 4u8)
+                                emitter_move_to(mut em, pt, false, t3.feed_mm_min * 0.6, 4u8)
+                            } else if mid_safe > 0.5 * (prev_pt[1] + pt[1]) + 0.05 {
+                                emitter_move_to(mut em, [mid_x, mid_safe, z], false, t3.feed_mm_min, 4u8)
+                                emitter_move_to(mut em, pt, false, t3.feed_mm_min, 4u8)
+                            } else {
+                                emitter_move_to(mut em, pt, false, t3.feed_mm_min, 4u8)
+                            }
+                        } else {
+                            emitter_move_to(mut em, pt, false, t3.feed_mm_min, 4u8)
+                        }
+                        prev_pt = pt
+                        has_prev = true
+                    }
+                    Option.None => {
+                        if engaged {
+                            emitter_retract(mut em, safe_y, t3.feed_mm_min, 4u8)
+                            engaged = false
+                            has_prev = false
+                        }
+                    }
+                }
+                step += 1u64
+            }
+            if engaged {
+                emitter_retract(mut em, safe_y, t3.feed_mm_min, 4u8)
+            }
+            iz += 1u64
+        }
+    }
+
+    // OP 5: 5-Axis Indexed 3+2 Tilted Planar Faces
+    let tilted_count = 0u64
+    if config.enable_5axis_indexed && tools.len() > 4u64 {
+        let t5 = tools[4u64].clone()
+        let fi = 0u64
+        while fi < mesh.faces.len() && tilted_count < 4u64 {
+            let f = mesh.faces[fi]
+            if f.is_planar && f.normal[1] > 0.08 && f.normal[1] < 0.97 && f.area_mm2 > 20.0 {
+                if tilted_count == 0u64 {
+                    em.active_tool_num = t5.number
+                    em.gcode.push_str("\n(OP5: 5-ACHS ANSTELLUNG 3+2)\n")
+                    em.gcode.push_str("T0${t5.number} M06\nG43 H0${t5.number} Z${safe_y_s}\nS${t5.rpm} M03\n")
+                }
+                tilted_count += 1u64
+                let nlen = std.num.max(vec3_norm(f.normal), 1e-9)
+                let nx = f.normal[0] / nlen
+                let ny = f.normal[1] / nlen
+                let nz = f.normal[2] / nlen
+                let mn = [nx, -nz, ny]
+                let ref_v: [f64; 3] = if std.f64.abs(ny) < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+                let u_raw = vec3_cross(ref_v, [nx, ny, nz])
+                let u_len = std.num.max(vec3_norm(u_raw), 1e-9)
+                let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len]
+                let v = vec3_cross([nx, ny, nz], u)
+                let euler = compute_3plus2_euler_angles(mn, Option.Some([u[0], -u[2], u[1]]))
+                let cx = f.centroid[0]
+                let cy = f.centroid[1]
+                let cz = f.centroid[2]
+                let span = clamp_f64(std.f64.sqrt(f.area_mm2) * 0.35, 4.0, 25.0)
+                let hu = 0.5 * span
+                let sv = 0.25 * span
+                let p1 = [cx - u[0] * hu - v[0] * sv, cy - u[1] * hu - v[1] * sv, cz - u[2] * hu - v[2] * sv]
+                let p2 = [cx + u[0] * hu - v[0] * sv, cy + u[1] * hu - v[1] * sv, cz + u[2] * hu - v[2] * sv]
+                let p3 = [cx + u[0] * hu + v[0] * sv, cy + u[1] * hu + v[1] * sv, cz + u[2] * hu + v[2] * sv]
+                let p4 = [cx - u[0] * hu + v[0] * sv, cy - u[1] * hu + v[1] * sv, cz - u[2] * hu + v[2] * sv]
+                let margin = 0.5 * t5.diameter_mm + allow + 5.0
+                let ln_clear = tilted_axis_stock_clearance_mm(p1, [nx, ny, nz], stock_min, stock_max, safe_y, 25.0, margin)
+                let entry_c = [p1[0] + nx * ln_clear, p1[1] + ny * ln_clear, p1[2] + nz * ln_clear]
+                let exit_c = [p4[0] + nx * ln_clear, p4[1] + ny * ln_clear, p4[2] + nz * ln_clear]
+                let top_sy = max3(safe_y, entry_c[1], exit_c[1])
+                emitter_retract(mut em, top_sy, t5.feed_mm_min, 5u8)
+                emitter_move_to(mut em, [entry_c[0], top_sy, entry_c[2]], true, t5.feed_mm_min, 5u8)
+                let mxs = cad_core.sha256.fmt_f64_fixed(cx, 3u64)
+                let mys = cad_core.sha256.fmt_f64_fixed(-cz, 3u64)
+                let mzs = cad_core.sha256.fmt_f64_fixed(cy, 3u64)
+                let is_ = cad_core.sha256.fmt_f64_fixed(euler.fanuc_i_deg, 3u64)
+                let js_ = cad_core.sha256.fmt_f64_fixed(euler.fanuc_j_deg, 3u64)
+                let ks_ = cad_core.sha256.fmt_f64_fixed(euler.fanuc_k_deg, 3u64)
+                em.gcode.push_str("G68.2 X${mxs} Y${mys} Z${mzs} I${is_} J${js_} K${ks_}\nG53.1\n")
+                em.active_axis_mc = mn
+                emitter_move_tilted(mut em, entry_c, [-hu, -sv, ln_clear], true, t5.feed_mm_min, 5u8)
+                emitter_move_tilted(mut em, p1, [-hu, -sv, 0.0], false, t5.feed_mm_min * 0.6, 5u8)
+                emitter_move_tilted(mut em, p2, [hu, -sv, 0.0], false, t5.feed_mm_min * 0.75, 5u8)
+                emitter_move_tilted(mut em, p3, [hu, sv, 0.0], false, t5.feed_mm_min * 0.75, 5u8)
+                emitter_move_tilted(mut em, p4, [-hu, sv, 0.0], false, t5.feed_mm_min * 0.75, 5u8)
+                emitter_move_tilted(mut em, exit_c, [-hu, sv, ln_clear], true, t5.feed_mm_min, 5u8)
+                em.gcode.push_str("G69\n")
+                em.active_axis_mc = [0.0, 0.0, 1.0]
+                emitter_retract(mut em, top_sy, t5.feed_mm_min, 5u8)
+                em.gcode.push_str("G00 A0.0 B0.0 C0.0\n")
+            }
+            fi += 1u64
+        }
+    }
+
+    let end_z = cad_core.sha256.fmt_f64_fixed(safe_y + 20.0, 3u64)
+    em.gcode.push_str("\nM09\nM05\nG00 Z${end_z}\nG00 X0.000 Y0.000\nM30\n%\n")
+    let iso_str = em.gcode.into_str_lossy()
+    let lead_tool = if tools.len() > 0u64 { tools[0u64].clone() } else {
+        cad_core.cam.CamTool.with_material(1u32, "Planfraeser", cad_core.cam.ToolType.FaceMill, 40.0, 4u32, 120.0, 0.1, material)
+    }
+    let final_gcode = postprocess_program(iso_str, part_name, config.post_processor, em.moves_3d, lead_tool, stock_min, stock_max)
+    let safety = cad_core.cam.validate_cam_program_safety(
+        final_gcode,
+        config.post_processor,
+        em.moves_3d,
+        tools,
+        config.machine_envelope,
+        config.fixtures,
+    )
+    let r_ball_chk = if tools.len() > 2u64 { tools[2u64].diameter_mm * 0.5 } else { 4.0 }
+    let gouges = check_ball_mill_gouges(em.segments, mesh.positions, mesh.indices, r_ball_chk, 0.25)
+    if gouges.len() > 0u64 { safety.envelope_checks_passed = false }
+
+    // 5-Axis Kinematics Validation
+    let kin_opt: Option<cad_core.cam_advanced.KinematicsCheckReport> = if em.segments.len() > 0u64 {
+        let rtcp = match config.post_processor {
+            cad_core.cam.PostProcessor.IsoFanuc => cad_core.cam_advanced.RtcpController.FanucG434,
+            cad_core.cam.PostProcessor.Siemens840D => cad_core.cam_advanced.RtcpController.SiemensTraori,
+            cad_core.cam.PostProcessor.HeidenhainTnc => cad_core.cam_advanced.RtcpController.HeidenhainM128,
+        }
+        let km = cad_core.cam_advanced.MachineKinematicsModel {
+            name: "Hainbuch 5-Achs Kinematik",
+            kind: cad_core.cam_advanced.MachineKinematicsKind.TableTableBC,
+            controller: rtcp,
+            x_limits_mm: [config.machine_envelope.x_min, config.machine_envelope.x_max],
+            y_limits_mm: [config.machine_envelope.y_min, config.machine_envelope.y_max],
+            z_limits_mm: [config.machine_envelope.z_min, config.machine_envelope.z_max],
+            tilt_limits_deg: [-120.0, 120.0],
+            rotary_limits_deg: [-360.0, 360.0],
+        }
+        let kin_moves: Vec<cad_core.cam_advanced.ToolpathMove5Ax> = Vec.with_capacity(em.segments.len() + 1u64)
+        let si = 0u64
+        while si < em.segments.len() {
+            let sg = em.segments[si]
+            let ax: [f64; 3] = if si < em.seg_axes_mc.len() { em.seg_axes_mc[si] } else { [0.0, 0.0, 1.0] }
+            if si == 0u64 {
+                kin_moves.push(cad_core.cam_advanced.ToolpathMove5Ax {
+                    rapid: sg.rapid, x: sg.from_cad[0], y: -sg.from_cad[2], z: sg.from_cad[1], axis: ax, feed_mm_min: 1000.0,
+                })
+            }
+            kin_moves.push(cad_core.cam_advanced.ToolpathMove5Ax {
+                rapid: sg.rapid, x: sg.to_cad[0], y: -sg.to_cad[2], z: sg.to_cad[1], axis: ax, feed_mm_min: 1000.0,
+            })
+            si += 1u64
+        }
+        let krep = cad_core.cam_advanced.validate_5axis_kinematics(km, kin_moves)
+        if !krep.passed { safety.envelope_checks_passed = false }
+        Option.Some(krep)
+    } else {
+        Option.None
+    }
+
+    CamResult {
+        tools: tools,
+        segments: em.segments,
+        gcode: final_gcode,
+        estimated_time_min: em.cut_time_min + 0.5,
+        total_cut_length_mm: em.cut_len,
+        total_rapid_length_mm: em.rapid_len,
+        detected_holes: detected_holes,
+        detected_tilted_faces: tilted_count,
+        stock_min: stock_min,
+        stock_max: stock_max,
+        post_processor: config.post_processor,
+        safety: safety,
+        gouge_warnings: gouges,
+        kinematics_5axis: kin_opt,
+        tridexel_verification: tridexel_rep,
+    }
+}
