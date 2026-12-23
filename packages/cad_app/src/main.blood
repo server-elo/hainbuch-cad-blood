@@ -17,10 +17,11 @@ fn write_out(text: str) needs { std.sys.Stdio } {
 
 fn help_text() -> str {
     let b = std.bytes.Bytes.with_capacity(768u64)
-    b.push_str("hainbuch-cad-app v3.0.0 (Pure Blood Desktop CAD Architecture)\n")
-    b.push_str("Usage: hainbuch-cad-app <demo|web [port]|--help>\n\n")
+    b.push_str("hainbuch-cad-app v4.0.0 (Pure Blood Native Metal Desktop + Live OpenCASCADE 7.9.3)\n")
+    b.push_str("Usage: hainbuch-cad-app [gui|demo|web [port]|--help]\n\n")
     b.push_str("Modes:\n")
-    b.push_str("  demo        Run full end-to-end Desktop CAD workflow (Viewport, Pick, Gestures, Tx Undo/Redo, PDM Diff, PNG)\n")
+    b.push_str("  gui         (default) Open native macOS/Linux/Windows Metal-accelerated Desktop CAD window\n")
+    b.push_str("  demo        Run full end-to-end headless Desktop CAD workflow (Viewport, Pick, Gestures, Tx Undo/Redo, PDM Diff, PNG)\n")
     b.push_str("  web [port]  Launch the embedded Interactive 3D CAD Web Workbench on 127.0.0.1:<port> (default 8088)\n")
     b.push_str("  --help      Show this help message\n")
     b.into_str_lossy()
@@ -88,7 +89,7 @@ pub fn run_desktop_demo() -> str needs { std.sys.Fs, cad_kernel_ffi.occt_abi.Occ
 }
 
 pub fn main() {
-    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena, ui.WindowHost } {
         let raw_args = std.os.args()
         let cmd_args = Vec.new<str>()
         let start_idx: u64 = 0u64
@@ -103,11 +104,11 @@ pub fn main() {
             cmd_args.push(raw_args[i].clone())
             i += 1u64
         }
-        if cmd_args.is_empty() || cmd_args[0u64] == "--help" || cmd_args[0u64] == "-h" {
+        if !cmd_args.is_empty() && (cmd_args[0u64] == "--help" || cmd_args[0u64] == "-h") {
             write_out(help_text())
-        } else if cmd_args[0u64] == "demo" {
+        } else if !cmd_args.is_empty() && cmd_args[0u64] == "demo" {
             write_out(run_desktop_demo())
-        } else if cmd_args[0u64] == "web" {
+        } else if !cmd_args.is_empty() && cmd_args[0u64] == "web" {
             let port: u16 = if cmd_args.len() >= 2u64 {
                 let p64 = try { std.num.parse_u64(cmd_args[1u64])? } catch {
                     std.Malformed { .. } => 8088u64
@@ -118,6 +119,8 @@ pub fn main() {
                 8088u16
             }
             cad_web.server.serve_loopback_http(port)
+        } else if cmd_args.is_empty() || cmd_args[0u64] == "gui" {
+            let _ = cad_app.desktop_gui.launch_native_desktop_gui()
         } else {
             write_out(help_text())
         }

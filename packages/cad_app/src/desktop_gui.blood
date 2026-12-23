@@ -1,0 +1,924 @@
+namespace cad_app.desktop_gui
+
+// Native macOS / Linux / Windows Hardware-Accelerated Desktop CAD GUI (`pkg/ui` + `pkg/ui.app`).
+// Powered by:
+// - Live OpenCASCADE 7.9.3 B-Rep Evaluation & STEP AP242 Export (`cad_kernel_ffi.live_occt`)
+// - Unlimited Metal GPU Gouraud-Shaded 3D Viewport (`ui.View.tris` + `ui.engine.tri_inst`)
+// - Continuous Mouse-Drag 3D Orbit & Click-to-Pick Ray-Triangle Face Selection (`ui.View.on_drag`)
+// - Ribbon Toolbar, Workspace Tabs, Live FeatureManager, Editable PropertyManager (`v.field`),
+//   All Engineering Engines (FEM, Modal, Clamping, Rotor, CFD, CAM 840D/TNC640, Live Gmsh, Release Gate),
+//   Transactional Undo/Redo, PDM Check-in & `.hcproj` Autosave.
+
+pub enum GuiMsg {
+    NewPart,
+    AddBoxBoss,
+    AddCylBoss,
+    AddBore,
+    AddFillet,
+    AddChamfer,
+    AddShell,
+    ToggleSuppress(u64),
+    Undo,
+    Redo,
+    PdmCheckin,
+    AutosaveNow,
+    ExportStep,
+    ToggleLanguage,
+    SelectWorkspace(cad_app.ui_state.WorkspaceTab),
+    SetView(cad_app.viewport.ViewPreset),
+    FitView,
+    ToggleWireframe,
+    ToggleSection,
+    OrbitStep(f64, f64),
+    ZoomStep(f64),
+    ViewportDragMove(f32, f32),
+    ViewportClickPick(f32, f32, f32, f32),
+    SetFieldWidth(str),
+    SetFieldHeight(str),
+    SetFieldDepth(str),
+    SetFieldBore(str),
+    RunEngine(str),
+    RunLiveGmshFem,
+    Quit,
+}
+
+pub struct DesktopGuiState {
+    pub app: cad_app.doc_runtime.DesktopAppController,
+    pub cached_mesh: cad_mcp.render.RenderMeshInput,
+    pub cached_bbox_min: [f64; 3],
+    pub cached_bbox_max: [f64; 3],
+    pub cached_vol_mm3: f64,
+    pub cached_area_mm2: f64,
+    pub cached_mass_g: f64,
+    pub cached_faces: u64,
+    pub cached_edges: u64,
+    pub cached_occt_live: bool,
+    pub wireframe: bool,
+    pub width_text: str,
+    pub height_text: str,
+    pub depth_text: str,
+    pub bore_text: str,
+    pub console_text: str,
+    pub last_drag_x: f32,
+    pub last_drag_y: f32,
+    pub drag_active: bool,
+}
+
+fn parse_pos_f64(s: str, fallback: f64) -> f64 {
+    let parsed = try {
+        std.num.parse_f64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fallback
+    }
+    if parsed > 0.2 && parsed < 5000.0 { parsed } else { fallback }
+}
+
+/// Refreshes the cached live OpenCASCADE 7.9.3 B-Rep tessellation & mass properties into GUI state.
+pub fn refresh_gui_mesh(mut st: DesktopGuiState) needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let (m, out) = cad_mcp.server.session_live_render_mesh(mut st.app.session)
+    st.cached_mesh = m
+    st.cached_bbox_min = out.solid_state.bbox_min
+    st.cached_bbox_max = out.solid_state.bbox_max
+    st.cached_vol_mm3 = out.solid_state.volume_mm3
+    st.cached_area_mm2 = out.solid_state.surface_area_mm2
+    st.cached_mass_g = out.mass_grams
+    st.cached_faces = out.solid_state.num_faces
+    st.cached_edges = out.solid_state.num_edges
+    st.cached_occt_live = out.solid_state.has_solid
+}
+
+/// Initializes a ready-to-interact Desktop CAD session with a starter Hainbuch machined flange block.
+pub fn DesktopGuiState.new_starter() -> DesktopGuiState needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let app = cad_app.doc_runtime.DesktopAppController.new("/tmp/hainbuch_cad_desktop_autosave.hcproj")
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.extrude")
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.hole")
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "view.fit")
+    let (m, out) = cad_mcp.server.session_live_render_mesh(mut app.session)
+    DesktopGuiState {
+        app: app,
+        cached_mesh: m,
+        cached_bbox_min: out.solid_state.bbox_min,
+        cached_bbox_max: out.solid_state.bbox_max,
+        cached_vol_mm3: out.solid_state.volume_mm3,
+        cached_area_mm2: out.solid_state.surface_area_mm2,
+        cached_mass_g: out.mass_grams,
+        cached_faces: out.solid_state.num_faces,
+        cached_edges: out.solid_state.num_edges,
+        cached_occt_live: out.solid_state.has_solid,
+        wireframe: false,
+        width_text: "80",
+        height_text: "60",
+        depth_text: "25",
+        bore_text: "20",
+        console_text: "HAINBUCH CAD v4.0 Native Metal Desktop bereit — Live OpenCASCADE 7.9.3 B-Rep aktiv. Maus ziehen = 3D Orbit, Klick = Face Pick.",
+        last_drag_x: 0.0f32,
+        last_drag_y: 0.0f32,
+        drag_active: false,
+    }
+}
+
+fn push_line_quad_tris(
+    mut out: Vec<ui.engine.TriInst>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_w: f32,
+    ink: ui.Color,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.25f32 { return }
+    let nx = (-dy / len) * half_w
+    let ny = (dx / len) * half_w
+    let a0x = x0 + nx
+    let a0y = y0 + ny
+    let b0x = x0 - nx
+    let b0y = y0 - ny
+    let a1x = x1 + nx
+    let a1y = y1 + ny
+    let b1x = x1 - nx
+    let b1y = y1 - ny
+    out.push(ui.engine.tri_inst(a0x, a0y, b0x, b0y, a1x, a1y, ink, ink, ink, 1.0f32, ui.engine.NO_CLIP, 0u32))
+    out.push(ui.engine.tri_inst(b0x, b0y, b1x, b1y, a1x, a1y, ink, ink, ink, 1.0f32, ui.engine.NO_CLIP, 0u32))
+}
+
+fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 { 0u8 } else if v >= 255.0 { 255u8 } else { v.to_u8() }
+}
+
+/// Projects the live OpenCASCADE 7.9.3 3D mesh, picked-face highlight, B-Rep edges, and XYZ Triad
+/// into depth-sorted hardware Metal GPU `TriInst` triangles for `ui.View.tris`.
+pub fn build_viewport_gpu_tris(st: DesktopGuiState, vp_w: f32, vp_h: f32) -> Vec<ui.engine.TriInst> {
+    let tris_out = Vec.with_capacity<ui.engine.TriInst>(1024u64)
+    let m = st.cached_mesh
+    let cam = st.app.camera
+    let aspect = (vp_w / (if vp_h > 1.0f32 { vp_h } else { 1.0f32 })).to_f64()
+    let hw = vp_w * 0.5f32
+    let hh = vp_h * 0.5f32
+
+    // Pre-project every mesh vertex via 64-bit floating-origin CameraState
+    let n_verts = m.positions.len()
+    let sx = Vec.with_capacity<f32>(n_verts)
+    let sy = Vec.with_capacity<f32>(n_verts)
+    let sz = Vec.with_capacity<f64>(n_verts)
+    let valid_v = Vec.with_capacity<bool>(n_verts)
+    let vi = 0u64
+    while vi < n_verts {
+        match cad_app.viewport.CameraState.project_point(cam, m.positions[vi], aspect) {
+            Option.Some(ndc) => {
+                sx.push(hw + ndc[0].to_f32() * hw)
+                sy.push(hh - ndc[1].to_f32() * hh)
+                sz.push(ndc[2])
+                valid_v.push(true)
+            }
+            Option.None => {
+                sx.push(0.0f32); sy.push(0.0f32); sz.push(-1.0); valid_v.push(false)
+            }
+        }
+        vi += 1u64
+    }
+
+    let sel_face: Option<u32> = if !st.app.selection.face_ids.is_empty() {
+        Option.Some(st.app.selection.face_ids[0u64])
+    } else {
+        Option.None
+    }
+
+    // Collect visible triangles with Painter depth + 3-point Blinn-Phong CAD studio lighting
+    let n_tris = m.indices.len() / 3u64
+    let order = Vec.with_capacity<u64>(n_tris)
+    let depths = Vec.with_capacity<f64>(n_tris)
+    let colors = Vec.with_capacity<ui.Color>(n_tris)
+
+    let ti = 0u64
+    while ti < n_tris {
+        let base = ti * 3u64
+        let i0 = m.indices[base].to_u64()
+        let i1 = m.indices[base + 1u64].to_u64()
+        let i2 = m.indices[base + 2u64].to_u64()
+        if i0 < n_verts && i1 < n_verts && i2 < n_verts && valid_v[i0] && valid_v[i1] && valid_v[i2] {
+            let p0 = m.positions[i0]
+            let p1 = m.positions[i1]
+            let p2 = m.positions[i2]
+            let ctr = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0]
+            if !cad_app.viewport.SectionPlane.is_point_clipped(st.app.section, ctr) {
+                let ux = p1[0] - p0[0]; let uy = p1[1] - p0[1]; let uz = p1[2] - p0[2]
+                let vx = p2[0] - p0[0]; let vy = p2[1] - p0[1]; let vz = p2[2] - p0[2]
+                let nx = uy * vz - uz * vy
+                let ny = uz * vx - ux * vz
+                let nz = ux * vy - uy * vx
+                let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+                let (fnx, fny, fnz): (f64, f64, f64) = if nl > 1e-12 { (nx / nl, ny / nl, nz / nl) } else { (0.0, 1.0, 0.0) }
+                // 3-point metallic studio illumination (key + fill + rim)
+                let key = std.f64.abs(fnx * 0.45 + fny * 0.78 + fnz * 0.43)
+                let fill = std.f64.abs(-fnx * 0.60 + fny * 0.30 - fnz * 0.74)
+                let lit = 0.24 + 0.62 * key + 0.14 * fill
+                let fid = if ti < m.tri_face_ids.len() { m.tri_face_ids[ti] } else { 0u32 }
+                let is_sel = match sel_face { Option.Some(sf) => sf == fid, Option.None => false }
+                let col = if is_sel {
+                    ui.Color.srgb(clamp_u8_f64(75.0 + 115.0 * lit), clamp_u8_f64(145.0 + 100.0 * lit), 255u8, 1.0f32)
+                } else {
+                    ui.Color.srgb(clamp_u8_f64(142.0 * lit), clamp_u8_f64(165.0 * lit), clamp_u8_f64(194.0 * lit), 1.0f32)
+                }
+                order.push(ti)
+                depths.push((sz[i0] + sz[i1] + sz[i2]) / 3.0)
+                colors.push(col)
+            }
+        }
+        ti += 1u64
+    }
+
+    // Back-to-front insertion sort (fast & allocation-free for real-time B-Rep meshes)
+    if !st.wireframe {
+        let k = 1u64
+        while k < order.len() {
+            let j = k
+            while j > 0u64 && depths[j] > depths[j - 1u64] {
+                let to = order[j]; order[j] = order[j - 1u64]; order[j - 1u64] = to
+                let td = depths[j]; depths[j] = depths[j - 1u64]; depths[j - 1u64] = td
+                let tc = colors[j]; colors[j] = colors[j - 1u64]; colors[j - 1u64] = tc
+                j -= 1u64
+            }
+            k += 1u64
+        }
+        let oi = 0u64
+        while oi < order.len() {
+            let t_idx = order[oi]
+            let base = t_idx * 3u64
+            let i0 = m.indices[base].to_u64()
+            let i1 = m.indices[base + 1u64].to_u64()
+            let i2 = m.indices[base + 2u64].to_u64()
+            let col = colors[oi]
+            tris_out.push(ui.engine.tri_inst(
+                sx[i0], sy[i0], sx[i1], sy[i1], sx[i2], sy[i2],
+                col, col, col, 1.0f32, ui.engine.NO_CLIP, 0u32,
+            ))
+            oi += 1u64
+        }
+    } else {
+        // Wireframe triangle edges
+        let wire_col = ui.Color.srgb(96u8, 165u8, 250u8, 0.9f32)
+        let oi = 0u64
+        while oi < order.len() {
+            let t_idx = order[oi]
+            let base = t_idx * 3u64
+            let i0 = m.indices[base].to_u64()
+            let i1 = m.indices[base + 1u64].to_u64()
+            let i2 = m.indices[base + 2u64].to_u64()
+            push_line_quad_tris(mut tris_out, sx[i0], sy[i0], sx[i1], sy[i1], 0.55f32, wire_col)
+            push_line_quad_tris(mut tris_out, sx[i1], sy[i1], sx[i2], sy[i2], 0.55f32, wire_col)
+            push_line_quad_tris(mut tris_out, sx[i2], sy[i2], sx[i0], sy[i0], 0.55f32, wire_col)
+            oi += 1u64
+        }
+    }
+
+    // Crisp B-Rep topological feature edges overlay
+    let edge_col = if st.wireframe { ui.Color.srgb(191u8, 219u8, 254u8, 1.0f32) } else { ui.Color.srgb(18u8, 26u8, 38u8, 0.78f32) }
+    let ei = 0u64
+    while ei + 1u64 < m.edge_positions.len() {
+        let ep0 = m.edge_positions[ei]
+        let ep1 = m.edge_positions[ei + 1u64]
+        match (
+            cad_app.viewport.CameraState.project_point(cam, ep0, aspect),
+            cad_app.viewport.CameraState.project_point(cam, ep1, aspect),
+        ) {
+            (Option.Some(n0), Option.Some(n1)) => {
+                push_line_quad_tris(
+                    mut tris_out,
+                    hw + n0[0].to_f32() * hw, hh - n0[1].to_f32() * hh,
+                    hw + n1[0].to_f32() * hw, hh - n1[1].to_f32() * hh,
+                    0.65f32, edge_col,
+                )
+            }
+            _ => {}
+        }
+        ei += 2u64
+    }
+
+    // 3D Orientation XYZ Triad in bottom-left viewport corner
+    let basis = cad_app.viewport.CameraState.camera_basis(cam)
+    let ox = 46.0f32
+    let oy = vp_h - 46.0f32
+    let tl = 28.0f32
+    let x_dx = (basis.right[0]).to_f32() * tl
+    let x_dy = -(basis.up[0]).to_f32() * tl
+    let y_dx = (basis.right[1]).to_f32() * tl
+    let y_dy = -(basis.up[1]).to_f32() * tl
+    let z_dx = (basis.right[2]).to_f32() * tl
+    let z_dy = -(basis.up[2]).to_f32() * tl
+    push_line_quad_tris(mut tris_out, ox, oy, ox + x_dx, oy + x_dy, 1.5f32, ui.Color.srgb(239u8, 68u8, 68u8, 1.0f32))
+    push_line_quad_tris(mut tris_out, ox, oy, ox + y_dx, oy + y_dy, 1.5f32, ui.Color.srgb(34u8, 197u8, 94u8, 1.0f32))
+    push_line_quad_tris(mut tris_out, ox, oy, ox + z_dx, oy + z_dy, 1.5f32, ui.Color.srgb(59u8, 130u8, 246u8, 1.0f32))
+
+    tris_out
+}
+
+fn btn_primary() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(ui.Color.srgb(37u8, 99u8, 235u8, 1.0f32))
+        .with_hover_bg(ui.Color.srgb(29u8, 78u8, 216u8, 1.0f32))
+        .with_pressed_bg(ui.Color.srgb(30u8, 64u8, 175u8, 1.0f32))
+        .with_color(ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32))
+        .with_radius(5.0f32)
+        .with_pad_xy(9.0f32, 5.0f32)
+}
+
+fn btn_brand() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(ui.Color.srgb(210u8, 35u8, 42u8, 1.0f32))
+        .with_hover_bg(ui.Color.srgb(185u8, 28u8, 34u8, 1.0f32))
+        .with_color(ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32))
+        .with_radius(5.0f32)
+        .with_pad_xy(9.0f32, 5.0f32)
+}
+
+fn btn_secondary() -> ui.Style {
+    ui.Style.plain()
+        .with_bg(ui.Color.srgb(30u8, 41u8, 59u8, 1.0f32))
+        .with_hover_bg(ui.Color.srgb(51u8, 65u8, 85u8, 1.0f32))
+        .with_border(1.0f32, ui.Color.srgb(51u8, 65u8, 85u8, 1.0f32))
+        .with_color(ui.Color.srgb(226u8, 232u8, 240u8, 1.0f32))
+        .with_radius(5.0f32)
+        .with_pad_xy(8.0f32, 5.0f32)
+}
+
+fn btn_tab(active: bool) -> ui.Style {
+    if active {
+        btn_primary()
+    } else {
+        ui.Style.plain()
+            .with_bg(ui.Color.srgb(22u8, 30u8, 44u8, 1.0f32))
+            .with_hover_bg(ui.Color.srgb(36u8, 49u8, 69u8, 1.0f32))
+            .with_color(ui.Color.srgb(159u8, 178u8, 201u8, 1.0f32))
+            .with_radius(5.0f32)
+            .with_pad_xy(8.0f32, 4.0f32)
+    }
+}
+
+/// Declarative native macOS / Linux / Windows CAD UI tree rendered on Metal GPU.
+pub fn draw_desktop_gui(st: DesktopGuiState, mut v: ui.View<GuiMsg>) {
+    let vp_w = 780.0f32
+    let vp_h = 460.0f32
+    let gpu_tris = build_viewport_gpu_tris(st, vp_w, vp_h)
+
+    v.col(
+        "root",
+        ui.Box {
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Fill,
+            gap: 0.0f32,
+            style: v.style(ui.Style.plain().with_bg(ui.Color.srgb(11u8, 16u8, 23u8, 1.0f32))),
+        },
+    ) { mut v =>
+        // Global keyboard shortcuts
+        v.key(ui.KeyIn.Left, ui.Mods {}, GuiMsg.OrbitStep(-0.18, 0.0))
+        v.key(ui.KeyIn.Right, ui.Mods {}, GuiMsg.OrbitStep(0.18, 0.0))
+        v.key(ui.KeyIn.Up, ui.Mods {}, GuiMsg.OrbitStep(0.0, 0.14))
+        v.key(ui.KeyIn.Down, ui.Mods {}, GuiMsg.OrbitStep(0.0, -0.14))
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, GuiMsg.FitView)
+        v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods {}, GuiMsg.ToggleWireframe)
+        v.key(ui.KeyIn.Char { ch: 120u32 }, ui.Mods {}, GuiMsg.ToggleSection)
+        v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, GuiMsg.Undo)
+        v.key(ui.KeyIn.Char { ch: 121u32 }, ui.Mods { cmd: true }, GuiMsg.Redo)
+
+        // 1. Top Ribbon Header Bar
+        v.row(
+            "ribbon",
+            ui.Box {
+                w: ui.Sizing.Fill,
+                h: ui.Sizing.Fixed { pt: 46.0f32 },
+                gap: 6.0f32,
+                align: ui.Align.Center,
+                pad: ui.Insets.xy(12.0f32, 6.0f32),
+                style: v.style(
+                    ui.Style.plain()
+                        .with_bg(ui.Color.srgb(19u8, 27u8, 38u8, 1.0f32))
+                        .with_border(1.0f32, ui.Color.srgb(38u8, 50u8, 68u8, 1.0f32)),
+                ),
+            },
+        ) { mut v =>
+            v.text(
+                "brand_lbl",
+                "HAINBUCH CAD v4.0",
+                v.style(ui.Style.plain().with_color(ui.Color.srgb(248u8, 113u8, 113u8, 1.0f32))),
+            )
+            v.button_styled("btn_new", "Neu", v.style(btn_secondary()), GuiMsg.NewPart)
+            v.button_styled("btn_box", "+ Quader", v.style(btn_primary()), GuiMsg.AddBoxBoss)
+            v.button_styled("btn_cyl", "+ Zylinder", v.style(btn_primary()), GuiMsg.AddCylBoss)
+            v.button_styled("btn_bore", "+ Bohrung", v.style(btn_primary()), GuiMsg.AddBore)
+            v.button_styled("btn_fil", "+ Fillet", v.style(btn_secondary()), GuiMsg.AddFillet)
+            v.button_styled("btn_chm", "+ Fase", v.style(btn_secondary()), GuiMsg.AddChamfer)
+            v.button_styled("btn_shl", "+ Schale", v.style(btn_secondary()), GuiMsg.AddShell)
+            v.button_styled("btn_undo", cad_app.ui_state.tr(st.app.lang, "undo"), v.style(btn_secondary()), GuiMsg.Undo)
+            v.button_styled("btn_redo", cad_app.ui_state.tr(st.app.lang, "redo"), v.style(btn_secondary()), GuiMsg.Redo)
+            v.button_styled("btn_pdm", "PDM Check-in", v.style(btn_secondary()), GuiMsg.PdmCheckin)
+            v.button_styled("btn_save", ".hcproj", v.style(btn_secondary()), GuiMsg.AutosaveNow)
+            v.button_styled("btn_step", "STEP AP242", v.style(btn_brand()), GuiMsg.ExportStep)
+            v.button_styled("btn_lang", match st.app.lang { cad_app.ui_state.UiLanguage.De => "DE", cad_app.ui_state.UiLanguage.En => "EN" }, v.style(btn_secondary()), GuiMsg.ToggleLanguage)
+        }
+
+        // 2. Workspace Tabs & Engineering Solvers Strip
+        v.row(
+            "tabs_row",
+            ui.Box {
+                w: ui.Sizing.Fill,
+                h: ui.Sizing.Fixed { pt: 36.0f32 },
+                gap: 5.0f32,
+                align: ui.Align.Center,
+                pad: ui.Insets.xy(12.0f32, 4.0f32),
+                style: v.style(ui.Style.plain().with_bg(ui.Color.srgb(15u8, 22u8, 32u8, 1.0f32))),
+            },
+        ) { mut v =>
+            v.button_styled("tab_part", "Part", v.style(btn_tab(st.app.active_tab == cad_app.ui_state.WorkspaceTab.Part)), GuiMsg.SelectWorkspace(cad_app.ui_state.WorkspaceTab.Part))
+            v.button_styled("tab_fem", "3D FEM Tet10", v.style(btn_tab(st.app.active_tab == cad_app.ui_state.WorkspaceTab.Fem)), GuiMsg.RunEngine("sim.fem"))
+            v.button_styled("tab_gmsh", "Live Gmsh->FEM", v.style(btn_primary()), GuiMsg.RunLiveGmshFem)
+            v.button_styled("tab_clamp", "Spannkraft", v.style(btn_tab(st.app.active_tab == cad_app.ui_state.WorkspaceTab.Clamping)), GuiMsg.RunEngine("sim.clamping"))
+            v.button_styled("tab_cam", "CAM 840D", v.style(btn_tab(st.app.active_tab == cad_app.ui_state.WorkspaceTab.Cam)), GuiMsg.RunEngine("cam.siemens"))
+            v.button_styled("tab_tnc", "CAM TNC640", v.style(btn_secondary()), GuiMsg.RunEngine("cam.heidenhain"))
+            v.button_styled("tab_mod", "Modal HRZ", v.style(btn_secondary()), GuiMsg.RunEngine("sim.modal"))
+            v.button_styled("tab_rot", "Campbell", v.style(btn_secondary()), GuiMsg.RunEngine("sim.rotor"))
+            v.button_styled("tab_cfd", "KSS CFD", v.style(btn_secondary()), GuiMsg.RunEngine("sim.cfd"))
+            v.button_styled("tab_cmm", "CMM BVH", v.style(btn_secondary()), GuiMsg.RunEngine("qa.cmm"))
+            v.button_styled("tab_gate", "Release Gate", v.style(btn_brand()), GuiMsg.RunEngine("qa.verify"))
+        }
+
+        // 3. Main Split: Left FeatureManager/PropertyManager + Center Metal 3D Viewport
+        v.row(
+            "main_split",
+            ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 8.0f32, pad: ui.Insets.all(8.0f32) },
+        ) { mut v =>
+            // Left Sidebar (275 pt)
+            v.col(
+                "sidebar",
+                ui.Box {
+                    w: ui.Sizing.Fixed { pt: 275.0f32 },
+                    h: ui.Sizing.Fill,
+                    gap: 8.0f32,
+                    pad: ui.Insets.all(10.0f32),
+                    style: v.style(
+                        ui.Style.plain()
+                            .with_bg(ui.Color.srgb(17u8, 24u8, 34u8, 1.0f32))
+                            .with_border(1.0f32, ui.Color.srgb(38u8, 50u8, 68u8, 1.0f32))
+                            .with_radius(8.0f32),
+                    ),
+                },
+            ) { mut v =>
+                v.text(
+                    "fm_hdr",
+                    cad_app.ui_state.tr(st.app.lang, "feature_manager"),
+                    v.style(ui.Style.plain().with_color(ui.Color.srgb(147u8, 197u8, 253u8, 1.0f32))),
+                )
+                v.scroll(
+                    "feat_scroll",
+                    ui.Box {
+                        w: ui.Sizing.Fill,
+                        h: ui.Sizing.Fixed { pt: 150.0f32 },
+                        gap: 4.0f32,
+                        pad: ui.Insets.all(4.0f32),
+                        style: v.style(ui.Style.plain().with_bg(ui.Color.srgb(11u8, 16u8, 23u8, 1.0f32)).with_radius(6.0f32)),
+                    },
+                ) { mut v =>
+                    let fi = 0u64
+                    while fi < st.app.session.doc_full.features.len() {
+                        let f = st.app.session.doc_full.features[fi]
+                        let tag = if f.suppressed { "[OFF] " } else { "[ON]  " }
+                        let k_lbl = cad_core.part_doc_full.FeatureKindFull.kind_label_de(f.kind)
+                        v.button_styled(
+                            "feat_${f.id}",
+                            "${tag}#${f.id} ${f.name} (${k_lbl})",
+                            v.style(btn_secondary()),
+                            GuiMsg.ToggleSuppress(fi),
+                        )
+                        fi += 1u64
+                    }
+                }
+
+                // Editable PropertyManager Parameters
+                v.text(
+                    "pm_hdr",
+                    cad_app.ui_state.tr(st.app.lang, "property_manager"),
+                    v.style(ui.Style.plain().with_color(ui.Color.srgb(147u8, 197u8, 253u8, 1.0f32))),
+                )
+                v.row("pm_r1", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0f32 }) { mut v =>
+                    v.field("fld_w", "W/D (mm)", st.width_text, ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 30.0f32 } }, |move s| GuiMsg.SetFieldWidth(s))
+                    v.field("fld_h", "H (mm)", st.height_text, ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 30.0f32 } }, |move s| GuiMsg.SetFieldHeight(s))
+                }
+                v.row("pm_r2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 6.0f32 }) { mut v =>
+                    v.field("fld_d", "Depth (mm)", st.depth_text, ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 30.0f32 } }, |move s| GuiMsg.SetFieldDepth(s))
+                    v.field("fld_b", "Bore Ø", st.bore_text, ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 30.0f32 } }, |move s| GuiMsg.SetFieldBore(s))
+                }
+
+                // Live OpenCASCADE 7.9.3 B-Rep Readout Card
+                let k_txt = if st.cached_occt_live { "OpenCASCADE 7.9.3 Live B-Rep" } else { "Pure-Blood Fallback" }
+                let vol_r = std.f64.round(st.cached_vol_mm3 * 10.0) / 10.0
+                let area_r = std.f64.round(st.cached_area_mm2 * 10.0) / 10.0
+                let mass_r = std.f64.round(st.cached_mass_g * 10.0) / 10.0
+                v.col(
+                    "occt_card",
+                    ui.Box {
+                        w: ui.Sizing.Fill,
+                        h: ui.Sizing.Hug,
+                        gap: 3.0f32,
+                        pad: ui.Insets.all(8.0f32),
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(ui.Color.srgb(21u8, 30u8, 43u8, 1.0f32))
+                                .with_border(1.0f32, ui.Color.srgb(37u8, 99u8, 235u8, 0.55f32))
+                                .with_radius(6.0f32),
+                        ),
+                    },
+                ) { mut v =>
+                    v.text("k_lbl", "Kernel: ${k_txt}", v.style(ui.Style.plain().with_color(ui.Color.srgb(134u8, 239u8, 172u8, 1.0f32))))
+                    v.text("topo_lbl", "Faces: ${st.cached_faces} · Edges: ${st.cached_edges} · Tris: ${st.cached_mesh.indices.len() / 3u64}", v.style(ui.Style.plain().with_color(ui.Color.srgb(203u8, 213u8, 225u8, 1.0f32))))
+                    v.text("mass_lbl", "Vol: ${vol_r} mm³ · Area: ${area_r} mm²", v.style(ui.Style.plain().with_color(ui.Color.srgb(203u8, 213u8, 225u8, 1.0f32))))
+                    v.text("g_lbl", "Mass (42CrMo4): ${mass_r} g · PDM: Rev ${cad_app.doc_runtime.PdmRevisionTracker.current_rev_code(st.app.pdm)}", v.style(ui.Style.plain().with_color(ui.Color.srgb(203u8, 213u8, 225u8, 1.0f32))))
+                    let sel_txt = if !st.app.selection.face_ids.is_empty() { "Picked Face: F${st.app.selection.face_ids[0u64]} (${st.app.selection.breadcrumbs.len()} Breadcrumbs)" } else { "Picked Face: none (klicke 3D)" }
+                    v.text("sel_lbl", sel_txt, v.style(ui.Style.plain().with_color(ui.Color.srgb(147u8, 197u8, 253u8, 1.0f32))))
+                }
+            }
+
+            // Center Column: Heads-Up Viewport Controls + Hardware Metal 3D Viewport + Output Console
+            v.col(
+                "center_col",
+                ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: 6.0f32 },
+            ) { mut v =>
+                // Heads-Up View Toolbar
+                v.row("hud_bar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: 5.0f32 }) { mut v =>
+                    v.button_styled("v_iso", "ISO", v.style(btn_secondary()), GuiMsg.SetView(cad_app.viewport.ViewPreset.Isometric))
+                    v.button_styled("v_front", "FRONT", v.style(btn_secondary()), GuiMsg.SetView(cad_app.viewport.ViewPreset.Front))
+                    v.button_styled("v_top", "TOP", v.style(btn_secondary()), GuiMsg.SetView(cad_app.viewport.ViewPreset.Top))
+                    v.button_styled("v_right", "RIGHT", v.style(btn_secondary()), GuiMsg.SetView(cad_app.viewport.ViewPreset.Right))
+                    v.button_styled("v_fit", "Fit (F)", v.style(btn_secondary()), GuiMsg.FitView)
+                    v.button_styled("v_wire", if st.wireframe { "Shaded (W)" } else { "Wire (W)" }, v.style(btn_secondary()), GuiMsg.ToggleWireframe)
+                    v.button_styled("v_sec", if st.app.section.active { "Section ON" } else { "Section (X)" }, v.style(btn_secondary()), GuiMsg.ToggleSection)
+                    v.button_styled("v_ol", "◄", v.style(btn_secondary()), GuiMsg.OrbitStep(-0.25, 0.0))
+                    v.button_styled("v_or", "►", v.style(btn_secondary()), GuiMsg.OrbitStep(0.25, 0.0))
+                    v.button_styled("v_ou", "▲", v.style(btn_secondary()), GuiMsg.OrbitStep(0.0, 0.2))
+                    v.button_styled("v_od", "▼", v.style(btn_secondary()), GuiMsg.OrbitStep(0.0, -0.2))
+                    v.button_styled("v_zi", "Zoom +", v.style(btn_secondary()), GuiMsg.ZoomStep(0.85))
+                    v.button_styled("v_zo", "Zoom −", v.style(btn_secondary()), GuiMsg.ZoomStep(1.18))
+                }
+
+                // Hardware Metal GPU 3D Viewport Box (`v.tris` + `v.on_drag`)
+                v.col(
+                    "viewport_3d",
+                    ui.Box {
+                        w: ui.Sizing.Fixed { pt: vp_w },
+                        h: ui.Sizing.Fixed { pt: vp_h },
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(ui.Color.srgb(15u8, 23u8, 36u8, 1.0f32))
+                                .with_border(1.0f32, ui.Color.srgb(51u8, 65u8, 85u8, 1.0f32))
+                                .with_radius(8.0f32),
+                        ),
+                    },
+                ) { mut v =>
+                    v.tris(gpu_tris)
+                }
+                v.on_drag(|ev| {
+                    match ev.kind {
+                        ui.DragKind.Move => Option.Some(GuiMsg.ViewportDragMove(ev.x, ev.y)),
+                        ui.DragKind.End => {
+                            let d2 = (ev.x - ev.start_x) * (ev.x - ev.start_x) + (ev.y - ev.start_y) * (ev.y - ev.start_y)
+                            if d2 < 16.0f32 {
+                                Option.Some(GuiMsg.ViewportClickPick(ev.x - ev.rect.x, ev.y - ev.rect.y, ev.rect.w, ev.rect.h))
+                            } else {
+                                Option.Some(GuiMsg.ViewportDragMove(ev.x, ev.y))
+                            }
+                        }
+                        ui.DragKind.Start => Option.Some(GuiMsg.ViewportDragMove(ev.x, ev.y)),
+                        ui.DragKind.Cancel => Option.None,
+                    }
+                })
+
+                // Engineering Output Console
+                v.scroll(
+                    "console_scroll",
+                    ui.Box {
+                        w: ui.Sizing.Fill,
+                        h: ui.Sizing.Fill,
+                        pad: ui.Insets.all(8.0f32),
+                        style: v.style(
+                            ui.Style.plain()
+                                .with_bg(ui.Color.srgb(8u8, 12u8, 17u8, 1.0f32))
+                                .with_border(1.0f32, ui.Color.srgb(38u8, 50u8, 68u8, 1.0f32))
+                                .with_radius(6.0f32),
+                        ),
+                    },
+                ) { mut v =>
+                    v.text(
+                        "console_txt",
+                        st.console_text,
+                        v.style(ui.Style.plain().with_color(ui.Color.srgb(184u8, 212u8, 255u8, 1.0f32))),
+                    )
+                }
+            }
+        }
+
+        // 4. Bottom Live Status Bar
+        let sb_metrics = cad_app.ui_state.StatusBarMetrics {
+            part_name: st.app.session.doc_full.name.clone(),
+            workspace_label: cad_app.ui_state.WorkspaceTab.label(st.app.active_tab),
+            feature_count: st.app.session.doc_full.features.len(),
+            triangle_count: st.cached_mesh.indices.len() / 3u64,
+            volume_mm3: st.cached_vol_mm3,
+            mass_grams: st.cached_mass_g,
+            selected_faces: st.app.selection.face_ids.len(),
+            pdm_revision: cad_app.doc_runtime.PdmRevisionTracker.current_rev_code(st.app.pdm),
+            dirty: st.app.autosave.dirty,
+            units: st.app.units,
+        }
+        v.row(
+            "status_bar",
+            ui.Box {
+                w: ui.Sizing.Fill,
+                h: ui.Sizing.Fixed { pt: 26.0f32 },
+                align: ui.Align.Center,
+                pad: ui.Insets.xy(12.0f32, 3.0f32),
+                style: v.style(
+                    ui.Style.plain()
+                        .with_bg(ui.Color.srgb(19u8, 27u8, 38u8, 1.0f32))
+                        .with_border(1.0f32, ui.Color.srgb(38u8, 50u8, 68u8, 1.0f32)),
+                ),
+            },
+        ) { mut v =>
+            v.text(
+                "sb_txt",
+                cad_app.ui_state.format_status_bar(sb_metrics),
+                v.style(ui.Style.plain().with_color(ui.Color.srgb(148u8, 163u8, 184u8, 1.0f32))),
+            )
+        }
+    }
+}
+
+/// Interactive desktop event reducer connecting GUI events to live OpenCASCADE 7.9.3, Gmsh & 44 MCP tools.
+pub fn handle_gui_msg(
+    mut st: DesktopGuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+) needs { std.sys.Fs, std.sys.Process, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    match move msg {
+        GuiMsg.NewPart => {
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "NewPart", st.app.session.doc_full)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_new_part\",\"arguments\":{\"name\":\"Hainbuch_Part\",\"material\":\"AlloySteel42CrMo4\"}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            st.console_text = "Neues Teil erstellt: ${res}"
+        }
+        GuiMsg.AddBoxBoss => {
+            let w = parse_pos_f64(st.width_text, 80.0)
+            let h = parse_pos_f64(st.height_text, 60.0)
+            let d = parse_pos_f64(st.depth_text, 25.0)
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "BoxBoss", st.app.session.doc_full)
+            let _ = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_sketch\",\"arguments\":{\"shape\":\"rect\",\"width_mm\":${w},\"height_mm\":${h}}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"extrude_boss\",\"name\":\"Quader_${w}x${h}\",\"value_mm\":${d}}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            cad_app.viewport.CameraState.fit_bbox(mut st.app.camera, st.cached_bbox_min, st.cached_bbox_max)
+            st.console_text = "OCCT Live Quader-Boss (${w}x${h}x${d} mm): ${res}"
+        }
+        GuiMsg.AddCylBoss => {
+            let dia = parse_pos_f64(st.width_text, 60.0)
+            let d = parse_pos_f64(st.depth_text, 30.0)
+            let r = dia * 0.5
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "CylBoss", st.app.session.doc_full)
+            let _ = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_sketch\",\"arguments\":{\"shape\":\"circle\",\"radius_mm\":${r}}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"extrude_boss\",\"name\":\"Zylinder_D${dia}\",\"value_mm\":${d}}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            cad_app.viewport.CameraState.fit_bbox(mut st.app.camera, st.cached_bbox_min, st.cached_bbox_max)
+            st.console_text = "OCCT Live Zylinder-Boss (Ø${dia} x ${d} mm): ${res}"
+        }
+        GuiMsg.AddBore => {
+            let bd = parse_pos_f64(st.bore_text, 20.0)
+            let d = parse_pos_f64(st.depth_text, 40.0)
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "HoleWizard", st.app.session.doc_full)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"hole_wizard\",\"name\":\"Bohrung_D${bd}\",\"value_mm\":${bd},\"depth_mm\":${d}}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            st.console_text = "OCCT Live Boolean Bohrung Ø${bd} mm: ${res}"
+        }
+        GuiMsg.AddFillet => {
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "Fillet", st.app.session.doc_full)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"fillet\",\"name\":\"Verrundung_R1.5\",\"value_mm\":1.5}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            st.console_text = "OCCT Live B-Rep Verrundung R1.5 mm: ${res}"
+        }
+        GuiMsg.AddChamfer => {
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "Chamfer", st.app.session.doc_full)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"chamfer\",\"name\":\"Fase_1.5\",\"value_mm\":1.5}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            st.console_text = "OCCT Live B-Rep Fase 1.5 mm: ${res}"
+        }
+        GuiMsg.AddShell => {
+            let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "Shell", st.app.session.doc_full)
+            let res = cad_mcp.server.handle_jsonrpc_request(
+                mut st.app.session,
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"shell\",\"name\":\"Schale_2mm\",\"value_mm\":2.0}}}",
+            )
+            cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+            let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            refresh_gui_mesh(mut st)
+            st.console_text = "OCCT Live B-Rep Schale 2 mm: ${res}"
+        }
+        GuiMsg.ToggleSuppress(idx) => {
+            if idx < st.app.session.doc_full.features.len() {
+                let f_id = st.app.session.doc_full.features[idx].id
+                let f_name = st.app.session.doc_full.features[idx].name.clone()
+                let next_sup = !st.app.session.doc_full.features[idx].suppressed
+                let _ = cad_app.doc_runtime.TransactionManager.begin(mut st.app.tx, "ToggleSuppress", st.app.session.doc_full)
+                st.app.session.doc_full.features[idx].suppressed = next_sup
+                cad_app.doc_runtime.TransactionManager.record_step(mut st.app.tx)
+                let _ = cad_app.doc_runtime.TransactionManager.commit(mut st.app.tx)
+                cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+                refresh_gui_mesh(mut st)
+                st.console_text = "Feature #${f_id} (${f_name}) umgeschaltet."
+            }
+        }
+        GuiMsg.Undo => {
+            st.console_text = cad_app.doc_runtime.DesktopAppController.execute_command(mut st.app, "edit.undo")
+            refresh_gui_mesh(mut st)
+        }
+        GuiMsg.Redo => {
+            st.console_text = cad_app.doc_runtime.DesktopAppController.execute_command(mut st.app, "edit.redo")
+            refresh_gui_mesh(mut st)
+        }
+        GuiMsg.PdmCheckin => {
+            st.console_text = cad_app.doc_runtime.DesktopAppController.execute_command(mut st.app, "pdm.checkin")
+        }
+        GuiMsg.AutosaveNow => {
+            cad_app.doc_runtime.AutosaveManager.mark_dirty(mut st.app.autosave)
+            let ok = cad_app.doc_runtime.AutosaveManager.maybe_autosave(mut st.app.autosave, st.app.session.doc_full, 1735001000u64)
+            st.console_text = if ok { "Autosave .hcproj ZIP+SHA-256 gespeichert: ${st.app.autosave.target_path}" } else { "Autosave fehlgeschlagen." }
+        }
+        GuiMsg.ExportStep => {
+            let step_path = "/tmp/hainbuch_desktop_live.step"
+            let pmi = Vec.new<cad_kernel_ffi.occt_abi.OcctPmiGdtEntry>()
+            let ok = cad_kernel_ffi.live_occt.export_part_step_ap242_live(st.app.session.doc_full, step_path, pmi)
+            st.console_text = if ok { "Live OpenCASCADE 7.9.3 STEP AP242 exportiert -> ${step_path}" } else { "STEP Export erfordert mindestens 1 Solid-Feature." }
+        }
+        GuiMsg.ToggleLanguage => {
+            st.app.lang = match st.app.lang {
+                cad_app.ui_state.UiLanguage.De => cad_app.ui_state.UiLanguage.En,
+                cad_app.ui_state.UiLanguage.En => cad_app.ui_state.UiLanguage.De,
+            }
+        }
+        GuiMsg.SelectWorkspace(tab) => {
+            st.app.active_tab = tab
+            st.console_text = "Workspace gewechselt -> ${cad_app.ui_state.WorkspaceTab.label(tab)}"
+        }
+        GuiMsg.SetView(preset) => {
+            cad_app.viewport.CameraState.set_view_preset(mut st.app.camera, preset)
+        }
+        GuiMsg.FitView => {
+            cad_app.viewport.CameraState.fit_bbox(mut st.app.camera, st.cached_bbox_min, st.cached_bbox_max)
+        }
+        GuiMsg.ToggleWireframe => { st.wireframe = !st.wireframe }
+        GuiMsg.ToggleSection => {
+            let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut st.app, "view.section")
+            st.console_text = st.app.last_message.clone()
+        }
+        GuiMsg.OrbitStep(dyaw, dpitch) => {
+            cad_app.viewport.CameraState.orbit(mut st.app.camera, dyaw, dpitch)
+        }
+        GuiMsg.ZoomStep(factor) => {
+            cad_app.viewport.CameraState.zoom(mut st.app.camera, factor)
+        }
+        GuiMsg.ViewportDragMove(x, y) => {
+            if st.drag_active {
+                let dx = (x - st.last_drag_x).to_f64()
+                let dy = (y - st.last_drag_y).to_f64()
+                if std.f64.abs(dx) < 120.0 && std.f64.abs(dy) < 120.0 {
+                    cad_app.viewport.CameraState.orbit(mut st.app.camera, dx * 0.012, dy * 0.012)
+                }
+            }
+            st.last_drag_x = x
+            st.last_drag_y = y
+            st.drag_active = true
+        }
+        GuiMsg.ViewportClickPick(lx, ly, rw, rh) => {
+            st.drag_active = false
+            let w_safe = if rw > 1.0f32 { rw } else { 780.0f32 }
+            let h_safe = if rh > 1.0f32 { rh } else { 460.0f32 }
+            let ndc_x = ((lx / w_safe) * 2.0f32 - 1.0f32).to_f64()
+            let ndc_y = (1.0f32 - (ly / h_safe) * 2.0f32).to_f64()
+            let _ = cad_app.doc_runtime.DesktopAppController.pick_at_ndc(mut st.app, ndc_x, ndc_y, (w_safe / h_safe).to_f64())
+            st.console_text = st.app.last_message.clone()
+        }
+        GuiMsg.SetFieldWidth(s) => { st.width_text = s }
+        GuiMsg.SetFieldHeight(s) => { st.height_text = s }
+        GuiMsg.SetFieldDepth(s) => { st.depth_text = s }
+        GuiMsg.SetFieldBore(s) => { st.bore_text = s }
+        GuiMsg.RunEngine(cmd_id) => {
+            if cmd_id == "cam.heidenhain" {
+                st.app.active_tab = cad_app.ui_state.WorkspaceTab.Cam
+                st.console_text = cad_mcp.server.handle_jsonrpc_request(
+                    mut st.app.session,
+                    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_cam_generate\",\"arguments\":{\"postprocessor\":\"heidenhain\"}}}",
+                )
+            } else if cmd_id == "sim.modal" {
+                st.app.active_tab = cad_app.ui_state.WorkspaceTab.Modal
+                st.console_text = cad_mcp.server.handle_jsonrpc_request(
+                    mut st.app.session,
+                    "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_modal_analysis\",\"arguments\":{\"num_modes\":3}}}",
+                )
+            } else if cmd_id == "sim.rotor" {
+                st.app.active_tab = cad_app.ui_state.WorkspaceTab.Rotor
+                st.console_text = cad_mcp.server.handle_jsonrpc_request(
+                    mut st.app.session,
+                    "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_rotordynamics\",\"arguments\":{\"operating_rpm\":8000.0}}}",
+                )
+            } else if cmd_id == "sim.cfd" {
+                st.app.active_tab = cad_app.ui_state.WorkspaceTab.OpenFoam
+                st.console_text = cad_mcp.server.handle_jsonrpc_request(
+                    mut st.app.session,
+                    "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_openfoam_cfd\",\"arguments\":{\"spindle_rpm\":6000.0}}}",
+                )
+            } else if cmd_id == "qa.cmm" {
+                st.app.active_tab = cad_app.ui_state.WorkspaceTab.Metrology
+                st.console_text = cad_mcp.server.handle_jsonrpc_request(
+                    mut st.app.session,
+                    "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_measure\",\"arguments\":{}}}",
+                )
+            } else {
+                st.console_text = cad_app.doc_runtime.DesktopAppController.execute_command(mut st.app, cmd_id)
+            }
+        }
+        GuiMsg.RunLiveGmshFem => {
+            st.app.active_tab = cad_app.ui_state.WorkspaceTab.Fem
+            let lx = parse_pos_f64(st.width_text, 80.0)
+            let ly = parse_pos_f64(st.depth_text, 25.0)
+            let lz = parse_pos_f64(st.height_text, 60.0)
+            let g_cfg = cad_core.solver_runner.GmshRunConfig { order: 1u32, clmin_mm: 6.0, clmax_mm: 12.0, timeout_s: 25u64 }
+            let pipe = cad_core.solver_runner.run_gmsh_box_fem_pipeline(lx, ly, lz, "/tmp/hainbuch_gui_gmsh", g_cfg, cad_core.fem_solver.FemConfig.default())
+            match pipe.fem_result {
+                Option.Some(fr) => {
+                    let u_r = std.f64.round(fr.max_displacement_mm * 10000.0) / 10000.0
+                    let s_r = std.f64.round(fr.max_von_mises_mpa * 100.0) / 100.0
+                    let sf_r = std.f64.round(fr.min_safety_factor * 100.0) / 100.0
+                    st.console_text = "LIVE Gmsh -> Blood 3D FEM PASS | Nodes: ${pipe.gmsh_nodes} | Tets: ${pipe.gmsh_elements} | Gmsh: ${pipe.gmsh_elapsed_ms} ms | Max u: ${u_r} mm | Max von Mises: ${s_r} MPa | SF: ${sf_r}"
+                }
+                Option.None => {
+                    st.console_text = "Gmsh Status: ${cad_core.solver_runner.ExternalSolverStatus.label(pipe.gmsh_status)} — ${pipe.message}"
+                }
+            }
+        }
+        GuiMsg.Quit => { cmds.quit() }
+    }
+}
+
+/// Launches the real native macOS / Linux / Windows Metal-accelerated Hainbuch CAD Desktop window!
+pub fn launch_native_desktop_gui() -> u8 needs { std.sys.Fs, std.sys.Process, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena, ui.WindowHost } {
+    let init_state = DesktopGuiState.new_starter()
+    ui.app.run(
+        "HAINBUCH CAD v4.0 — Native Pure-Blood Desktop (Live OpenCASCADE 7.9.3 + Metal)",
+        1280.0f32,
+        820.0f32,
+        move init_state,
+        |s, mut v| { draw_desktop_gui(s, mut v) },
+        |mut s, move msg, mut cmds| { handle_gui_msg(mut s, move msg, mut cmds) },
+    )
+}

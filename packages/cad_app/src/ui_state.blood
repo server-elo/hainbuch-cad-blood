@@ -80,7 +80,7 @@ pub fn theme_palette(theme: UiTheme) -> ThemePalette {
     }
 }
 
-@derive(std.Copy)
+@derive(std.Copy, std.Eq)
 pub enum WorkspaceTab {
     Part,
     Sketch,

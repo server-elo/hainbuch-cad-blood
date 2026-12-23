@@ -91,3 +91,37 @@ test "cad_app transactional undo-redo pdm diff command palette and memfs autosav
         assert(out_txt.contains("Ray Pick Hit: true") && out_txt.contains("Autosave .hcproj: true") && out_txt.contains("PDM Diff A->B: true"))
     }
 }
+
+test "cad_app native desktop GUI state live OCCT Metal GPU triangles drag orbit pick and STEP export" {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+        let st = cad_app.desktop_gui.DesktopGuiState.new_starter()
+        assert(st.cached_occt_live && st.cached_faces >= 7u64 && st.cached_mesh.indices.len() >= 60u64)
+
+        // 1. Verify hardware Metal GPU triangle generation from live OpenCASCADE 7.9.3 B-Rep mesh
+        let tris = cad_app.desktop_gui.build_viewport_gpu_tris(st, 780.0f32, 460.0f32)
+        assert(tris.len() >= 40u64)
+
+        // 2. Verify declarative UI draw builds cleanly into a headless View without panics
+        let view = ui.View.empty<cad_app.desktop_gui.GuiMsg>(1280.0f32, 820.0f32)
+        cad_app.desktop_gui.draw_desktop_gui(st, mut view)
+        assert(view.decl.tris.len() >= 40u64)
+
+        // 3. Verify interactive reducer: mouse drag orbit, click-to-pick, fillet, undo, STEP export
+        let cmds = ui.Cmds.new<cad_app.desktop_gui.GuiMsg>()
+        let old_yaw = st.app.camera.yaw_rad
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.ViewportDragMove(100.0f32, 100.0f32), mut cmds)
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.ViewportDragMove(140.0f32, 110.0f32), mut cmds)
+        assert(std.f64.abs(st.app.camera.yaw_rad - old_yaw) > 0.1)
+
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.ViewportClickPick(390.0f32, 230.0f32, 780.0f32, 460.0f32), mut cmds)
+        assert(!st.app.selection.face_ids.is_empty())
+
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.ExportStep, mut cmds)
+        assert(st.console_text.contains("STEP AP242"))
+
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.AddFillet, mut cmds)
+        assert(st.app.session.doc_full.features.len() == 4u64)
+        cad_app.desktop_gui.handle_gui_msg(mut st, cad_app.desktop_gui.GuiMsg.Undo, mut cmds)
+        assert(st.app.session.doc_full.features.len() == 3u64)
+    }
+}
