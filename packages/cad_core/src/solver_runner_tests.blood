@@ -1,0 +1,47 @@
+namespace cad_core.solver_runner_tests
+
+test "external solver runners live gmsh MSH2 FEM pipeline plus calculix and openfoam strict gates" {
+    // 1. Strict OpenFOAM convergence gate: bare `End` MUST be `CompletedNotConverged`, NEVER `Completed`!
+    let bare_end_log = "Time = 1\nTime = 2\nTime = 3\nEnd\n"
+    let v_not_conv = cad_core.solver_runner.classify_openfoam_log(bare_end_log)
+    assert(v_not_conv.status == cad_core.solver_runner.ExternalSolverStatus.CompletedNotConverged)
+    assert(v_not_conv.process_ended_cleanly && !v_not_conv.numerically_converged && v_not_conv.iterations_seen == 3u64)
+
+    let conv_log = "Time = 1\nTime = 2\nSIMPLE solution converged in 2 iterations\nEnd\n"
+    let v_conv = cad_core.solver_runner.classify_openfoam_log(conv_log)
+    assert(v_conv.status == cad_core.solver_runner.ExternalSolverStatus.Completed && v_conv.numerically_converged)
+
+    let fatal_log = "Time = 1\n--> FOAM FATAL ERROR: matrix singular\n"
+    let v_fatal = cad_core.solver_runner.classify_openfoam_log(fatal_log)
+    assert(v_fatal.status == cad_core.solver_runner.ExternalSolverStatus.ProcessFailed)
+
+    // 2. CalculiX output classifier
+    let (c_st1, c_fin1) = cad_core.solver_runner.classify_calculix_output("Job finished\n", "displacements")
+    assert(c_st1 == cad_core.solver_runner.ExternalSolverStatus.Completed && c_fin1)
+    let (c_st2, c_fin2) = cad_core.solver_runner.classify_calculix_output("*ERROR: too many cutbacks\n", "")
+    assert(c_st2 == cad_core.solver_runner.ExternalSolverStatus.CompletedNotConverged && !c_fin2)
+
+    // 3. Live OS host execution: probe solvers + LIVE Gmsh 4.15.2 3D MSH2 meshing + Blood 3D FEM solve!
+    provide { std.sys.Host } {
+        let avail = cad_core.solver_runner.detect_installed_solvers()
+        if avail.gmsh_installed {
+            let g_cfg = cad_core.solver_runner.GmshRunConfig { order: 1u32, clmin_mm: 5.0, clmax_mm: 10.0, timeout_s: 25u64 }
+            let f_cfg = cad_core.fem_solver.FemConfig.default()
+            let pipe = cad_core.solver_runner.run_gmsh_box_fem_pipeline(80.0, 20.0, 20.0, "/tmp/hainbuch_blood_gmsh_test", g_cfg, f_cfg)
+            assert(pipe.gmsh_status == cad_core.solver_runner.ExternalSolverStatus.Completed)
+            assert(pipe.gmsh_nodes >= 20u64 && pipe.gmsh_elements >= 20u64)
+            assert(pipe.fem_result.is_some())
+            match pipe.fem_result {
+                Option.Some(fr) => {
+                    assert(fr.converged && fr.max_displacement_mm > 0.0 && fr.max_von_mises_mpa > 0.0)
+                }
+                Option.None => assert(false),
+            }
+        }
+        // Verify CalculiX & OpenFOAM gracefully report NotInstalled (or run if installed) without panicking
+        let ccx_r = cad_core.solver_runner.run_calculix_ccx("/tmp/hainbuch_blood_ccx_test", "probe", "*HEADING\n*END\n", 5u64)
+        assert(ccx_r.status == cad_core.solver_runner.ExternalSolverStatus.NotInstalled || ccx_r.status == cad_core.solver_runner.ExternalSolverStatus.Completed || ccx_r.status == cad_core.solver_runner.ExternalSolverStatus.ProcessFailed)
+        let of_r = cad_core.solver_runner.run_openfoam_simplefoam("/tmp/hainbuch_blood_of_test", "FoamFile {}", 5u64)
+        assert(of_r.verdict.status == cad_core.solver_runner.ExternalSolverStatus.NotInstalled || of_r.verdict.status == cad_core.solver_runner.ExternalSolverStatus.ProcessFailed || of_r.verdict.status == cad_core.solver_runner.ExternalSolverStatus.Completed)
+    }
+}

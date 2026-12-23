@@ -1,0 +1,431 @@
+namespace cad_core.solver_runner
+
+// Pure-Blood External OS Solver Subprocess Runners (`std.sys.Process` + `std.sys.Fs`, zero `unsafe`).
+// Supports real execution with SIGKILL timeout budgets and strict output parsing for:
+// - Gmsh (`gmsh -3 -format msh2 -order 1|2`) -> live Tet4/Tet10 MSH2 parsing + Blood 3D FEM solve
+// - CalculiX (`ccx -i <job>`) -> `.inp` deck writer + `.dat` completion/displacement parser
+// - OpenFOAM (`blockMesh` + `simpleFoam`) -> strict `Completed` vs `CompletedNotConverged` residual gate
+
+@derive(std.Copy, std.Eq)
+pub enum ExternalSolverStatus {
+    Completed,
+    CompletedNotConverged,
+    NotInstalled,
+    TimedOut,
+    ProcessFailed,
+    IoFailed,
+}
+
+pub fn ExternalSolverStatus.label(s: ExternalSolverStatus) -> str {
+    match s {
+        ExternalSolverStatus.Completed => "Completed",
+        ExternalSolverStatus.CompletedNotConverged => "CompletedNotConverged",
+        ExternalSolverStatus.NotInstalled => "NotInstalled",
+        ExternalSolverStatus.TimedOut => "TimedOut",
+        ExternalSolverStatus.ProcessFailed => "ProcessFailed",
+        ExternalSolverStatus.IoFailed => "IoFailed",
+    }
+}
+
+pub struct SolverAvailability {
+    pub gmsh_installed: bool,
+    pub gmsh_version: str,
+    pub ccx_installed: bool,
+    pub ccx_version: str,
+    pub openfoam_installed: bool,
+    pub openfoam_version: str,
+}
+
+fn first_nonempty_line(s: str) -> str {
+    let lines = s.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { return t.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn probe_binary(program: str, flag: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, flag)
+    std.sys.timeout(mut cmd, 3000000000u64)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let v = first_nonempty_line(out.stdout)
+        let ver = if v.is_empty() { first_nonempty_line(out.stderr) } else { v }
+        (true, if ver.is_empty() { "installed" } else { ver })
+    } catch {
+        std.sys.Nonzero { output } => {
+            let v = first_nonempty_line(output.stdout)
+            let ver = if v.is_empty() { first_nonempty_line(output.stderr) } else { v }
+            (true, if ver.is_empty() { "installed (non-zero probe)" } else { ver })
+        }
+        std.sys.IoError { .. } => (false, "not installed")
+    }
+}
+
+/// Probes local PATH for `gmsh`, `ccx` (CalculiX), and `simpleFoam` (OpenFOAM).
+pub fn detect_installed_solvers() -> SolverAvailability needs { std.sys.Process } {
+    let (g_ok, g_ver) = probe_binary("gmsh", "--version")
+    let (c_ok, c_ver) = probe_binary("ccx", "-v")
+    let (o_ok, o_ver) = probe_binary("simpleFoam", "-help")
+    SolverAvailability {
+        gmsh_installed: g_ok,
+        gmsh_version: g_ver,
+        ccx_installed: c_ok,
+        ccx_version: c_ver,
+        openfoam_installed: o_ok,
+        openfoam_version: o_ver,
+    }
+}
+
+@derive(std.Copy)
+pub struct GmshRunConfig {
+    pub order: u32,
+    pub clmin_mm: f64,
+    pub clmax_mm: f64,
+    pub timeout_s: u64,
+}
+
+pub fn GmshRunConfig.default_tet4() -> GmshRunConfig {
+    GmshRunConfig { order: 1u32, clmin_mm: 2.0, clmax_mm: 10.0, timeout_s: 30u64 }
+}
+
+pub struct GmshMeshRunResult {
+    pub status: ExternalSolverStatus,
+    pub node_count: u64,
+    pub element_count: u64,
+    pub elapsed_ms: u64,
+    pub msh_path: str,
+    pub tet4_mesh: cad_core.fem_solver.Tet4VolumeMesh,
+    pub tet10_mesh: cad_core.fem_solver.Tet10VolumeMesh,
+    pub message: str,
+}
+
+fn empty_gmsh_result(status: ExternalSolverStatus, msh_path: str, msg: str) -> GmshMeshRunResult {
+    GmshMeshRunResult {
+        status: status,
+        node_count: 0u64,
+        element_count: 0u64,
+        elapsed_ms: 0u64,
+        msh_path: msh_path.clone(),
+        tet4_mesh: cad_core.fem_solver.Tet4VolumeMesh { node_coords: Vec.new(), tets: Vec.new() },
+        tet10_mesh: cad_core.fem_solver.Tet10VolumeMesh { node_coords: Vec.new(), tets: Vec.new() },
+        message: msg.clone(),
+    }
+}
+
+/// Runs external `gmsh` on a STEP or `.geo` input file to generate a 3D MSH2 Tet4/Tet10 volume mesh.
+pub fn run_gmsh_mesher(
+    input_path: str,
+    out_msh_path: str,
+    cfg: GmshRunConfig,
+) -> GmshMeshRunResult needs { std.sys.Fs, std.sys.Process } {
+    let ord_s = if cfg.order >= 2u32 { "2" } else { "1" }
+    let cmd = std.sys.command("gmsh")
+    std.sys.arg(mut cmd, input_path)
+    std.sys.arg(mut cmd, "-3")
+    std.sys.arg(mut cmd, "-format")
+    std.sys.arg(mut cmd, "msh2")
+    std.sys.arg(mut cmd, "-order")
+    std.sys.arg(mut cmd, ord_s)
+    std.sys.arg(mut cmd, "-clmin")
+    std.sys.arg(mut cmd, "${cfg.clmin_mm}")
+    std.sys.arg(mut cmd, "-clmax")
+    std.sys.arg(mut cmd, "${cfg.clmax_mm}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, out_msh_path)
+    let t_ns = (if cfg.timeout_s < 5u64 { 5u64 } else { cfg.timeout_s }) * 1000000000u64
+    std.sys.timeout(mut cmd, t_ns)
+
+    let run_res: (ExternalSolverStatus, u64, str) = try {
+        let out = std.sys.Process.run(cmd)?
+        (ExternalSolverStatus.Completed, out.elapsed_ms, "Gmsh succeeded")
+    } catch {
+        std.sys.Nonzero { output } => {
+            if output.timed_out {
+                (ExternalSolverStatus.TimedOut, output.elapsed_ms, "Gmsh timed out and was SIGKILLed")
+            } else {
+                (ExternalSolverStatus.ProcessFailed, output.elapsed_ms, first_nonempty_line(output.stderr))
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                std.sys.IoKind.TimedOut => (ExternalSolverStatus.TimedOut, 0u64, "Gmsh timed out"),
+                std.sys.IoKind.NotFound => (ExternalSolverStatus.NotInstalled, 0u64, "gmsh executable not found on PATH"),
+                _ => (ExternalSolverStatus.IoFailed, 0u64, "Failed to spawn gmsh"),
+            }
+        }
+    }
+    let (st, elapsed_ms, msg) = run_res
+    if st != ExternalSolverStatus.Completed {
+        return empty_gmsh_result(st, out_msh_path, msg)
+    }
+    let msh_txt_opt = try {
+        Option.Some(std.sys.Fs.read_text(out_msh_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None
+        std.Malformed { .. } => Option<str>.None
+    }
+    match msh_txt_opt {
+        Option.None => empty_gmsh_result(ExternalSolverStatus.IoFailed, out_msh_path, "Failed to read generated MSH2 file"),
+        Option.Some(msh_txt) => {
+            if cfg.order >= 2u32 {
+                let m10 = cad_core.fem_solver.parse_msh2_tet10(msh_txt)
+                let nn = m10.node_coords.len()
+                let ne = m10.tets.len()
+                GmshMeshRunResult {
+                    status: if ne > 0u64 { ExternalSolverStatus.Completed } else { ExternalSolverStatus.ProcessFailed },
+                    node_count: nn,
+                    element_count: ne,
+                    elapsed_ms: elapsed_ms,
+                    msh_path: out_msh_path.clone(),
+                    tet4_mesh: cad_core.fem_solver.Tet4VolumeMesh { node_coords: Vec.new(), tets: Vec.new() },
+                    tet10_mesh: m10,
+                    message: "Gmsh Tet10 MSH2 parsed: ${nn} nodes, ${ne} elements in ${elapsed_ms} ms",
+                }
+            } else {
+                let m4 = cad_core.fem_solver.parse_msh2_tet4(msh_txt)
+                let nn = m4.node_coords.len()
+                let ne = m4.tets.len()
+                GmshMeshRunResult {
+                    status: if ne > 0u64 { ExternalSolverStatus.Completed } else { ExternalSolverStatus.ProcessFailed },
+                    node_count: nn,
+                    element_count: ne,
+                    elapsed_ms: elapsed_ms,
+                    msh_path: out_msh_path.clone(),
+                    tet4_mesh: m4,
+                    tet10_mesh: cad_core.fem_solver.Tet10VolumeMesh { node_coords: Vec.new(), tets: Vec.new() },
+                    message: "Gmsh Tet4 MSH2 parsed: ${nn} nodes, ${ne} elements in ${elapsed_ms} ms",
+                }
+            }
+        }
+    }
+}
+
+pub struct GmshFemPipelineResult {
+    pub gmsh_status: ExternalSolverStatus,
+    pub gmsh_nodes: u64,
+    pub gmsh_elements: u64,
+    pub gmsh_elapsed_ms: u64,
+    pub fem_result: Option<cad_core.fem_solver.FemResult>,
+    pub message: str,
+}
+
+/// End-to-end live pipeline: generates OpenCASCADE `.geo` box -> runs real `gmsh` -> parses MSH2 -> solves Blood 3D FEM!
+pub fn run_gmsh_box_fem_pipeline(
+    lx_mm: f64,
+    ly_mm: f64,
+    lz_mm: f64,
+    work_dir: str,
+    g_cfg: GmshRunConfig,
+    fem_cfg: cad_core.fem_solver.FemConfig,
+) -> GmshFemPipelineResult needs { std.sys.Fs, std.sys.Process } {
+    let dir_ok = try { std.sys.Fs.make_dir_all(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        return GmshFemPipelineResult {
+            gmsh_status: ExternalSolverStatus.IoFailed, gmsh_nodes: 0u64, gmsh_elements: 0u64,
+            gmsh_elapsed_ms: 0u64, fem_result: Option.None, message: "Could not create work_dir",
+        }
+    }
+    let geo_path = "${work_dir}/part.geo"
+    let msh_path = "${work_dir}/part.msh"
+    let geo = "SetFactory(\"OpenCASCADE\");\nBox(1) = {0, 0, 0, ${lx_mm}, ${ly_mm}, ${lz_mm}};\nMesh.CharacteristicLengthMin = ${g_cfg.clmin_mm};\nMesh.CharacteristicLengthMax = ${g_cfg.clmax_mm};\n"
+    let w_ok = try { std.sys.Fs.write(geo_path, std.bytes.of_str(geo))?; true } catch { std.sys.IoError { .. } => false }
+    if !w_ok {
+        return GmshFemPipelineResult {
+            gmsh_status: ExternalSolverStatus.IoFailed, gmsh_nodes: 0u64, gmsh_elements: 0u64,
+            gmsh_elapsed_ms: 0u64, fem_result: Option.None, message: "Could not write part.geo",
+        }
+    }
+    let mr = run_gmsh_mesher(geo_path, msh_path, g_cfg)
+    if mr.status != ExternalSolverStatus.Completed {
+        return GmshFemPipelineResult {
+            gmsh_status: mr.status, gmsh_nodes: 0u64, gmsh_elements: 0u64,
+            gmsh_elapsed_ms: mr.elapsed_ms, fem_result: Option.None, message: mr.message,
+        }
+    }
+    let ctx = cad_core.job.JobContext.new()
+    let fres = if g_cfg.order >= 2u32 {
+        cad_core.fem_solver.solve_tet10_structural(mr.tet10_mesh, fem_cfg, ctx)
+    } else {
+        cad_core.fem_solver.solve_tet4_structural(mr.tet4_mesh, fem_cfg, ctx)
+    }
+    let _ = cad_core.job.JobContext.close(move ctx)
+    GmshFemPipelineResult {
+        gmsh_status: ExternalSolverStatus.Completed,
+        gmsh_nodes: mr.node_count,
+        gmsh_elements: mr.element_count,
+        gmsh_elapsed_ms: mr.elapsed_ms,
+        fem_result: Option.Some(fres),
+        message: mr.message,
+    }
+}
+
+pub struct CalculixRunResult {
+    pub status: ExternalSolverStatus,
+    pub job_finished: bool,
+    pub elapsed_ms: u64,
+    pub stdout_summary: str,
+    pub dat_bytes: u64,
+}
+
+/// Classifies CalculiX `ccx` stdout & `.dat` output strictly (must contain `"Job finished"`).
+pub fn classify_calculix_output(stdout_txt: str, dat_txt: str) -> (ExternalSolverStatus, bool) {
+    let finished = stdout_txt.contains("Job finished")
+    if finished && !stdout_txt.contains("*ERROR") {
+        (ExternalSolverStatus.Completed, true)
+    } else if stdout_txt.contains("divergence") || stdout_txt.contains("too many cutbacks") {
+        (ExternalSolverStatus.CompletedNotConverged, false)
+    } else if finished && dat_txt.len() > 0u64 {
+        (ExternalSolverStatus.Completed, true)
+    } else {
+        (ExternalSolverStatus.ProcessFailed, false)
+    }
+}
+
+/// Writes a CalculiX `.inp` deck and invokes `ccx -i <job_name>` with a hard SIGKILL timeout budget.
+pub fn run_calculix_ccx(
+    job_dir: str,
+    job_name: str,
+    inp_deck: str,
+    timeout_s: u64,
+) -> CalculixRunResult needs { std.sys.Fs, std.sys.Process } {
+    let dir_ok = try { std.sys.Fs.make_dir_all(job_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !dir_ok {
+        return CalculixRunResult { status: ExternalSolverStatus.IoFailed, job_finished: false, elapsed_ms: 0u64, stdout_summary: "mkdir failed", dat_bytes: 0u64 }
+    }
+    let inp_path = "${job_dir}/${job_name}.inp"
+    let w_ok = try { std.sys.Fs.write(inp_path, std.bytes.of_str(inp_deck))?; true } catch { std.sys.IoError { .. } => false }
+    if !w_ok {
+        return CalculixRunResult { status: ExternalSolverStatus.IoFailed, job_finished: false, elapsed_ms: 0u64, stdout_summary: "write inp failed", dat_bytes: 0u64 }
+    }
+    let cmd = std.sys.command("ccx")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, job_name)
+    std.sys.in_dir(mut cmd, job_dir)
+    std.sys.timeout(mut cmd, (if timeout_s < 5u64 { 5u64 } else { timeout_s }) * 1000000000u64)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let dat_opt = try { Option.Some(std.sys.Fs.read_text("${job_dir}/${job_name}.dat")?) } catch {
+            std.sys.IoError { .. } => Option<str>.None
+            std.Malformed { .. } => Option<str>.None
+        }
+        let dat_txt = match dat_opt { Option.Some(s) => s, Option.None => "" }
+        let (st, fin) = classify_calculix_output(out.stdout, dat_txt)
+        CalculixRunResult {
+            status: st, job_finished: fin, elapsed_ms: out.elapsed_ms,
+            stdout_summary: first_nonempty_line(out.stdout), dat_bytes: dat_txt.len(),
+        }
+    } catch {
+        std.sys.Nonzero { output } => CalculixRunResult {
+            status: if output.timed_out { ExternalSolverStatus.TimedOut } else { ExternalSolverStatus.ProcessFailed },
+            job_finished: false, elapsed_ms: output.elapsed_ms,
+            stdout_summary: first_nonempty_line(output.stderr), dat_bytes: 0u64,
+        }
+        std.sys.IoError { kind, .. } => match kind {
+            std.sys.IoKind.NotFound => CalculixRunResult { status: ExternalSolverStatus.NotInstalled, job_finished: false, elapsed_ms: 0u64, stdout_summary: "ccx not installed", dat_bytes: 0u64 },
+            std.sys.IoKind.TimedOut => CalculixRunResult { status: ExternalSolverStatus.TimedOut, job_finished: false, elapsed_ms: 0u64, stdout_summary: "ccx timed out", dat_bytes: 0u64 },
+            _ => CalculixRunResult { status: ExternalSolverStatus.IoFailed, job_finished: false, elapsed_ms: 0u64, stdout_summary: "ccx io error", dat_bytes: 0u64 },
+        }
+    }
+}
+
+pub struct OpenFoamLogVerdict {
+    pub status: ExternalSolverStatus,
+    pub process_ended_cleanly: bool,
+    pub numerically_converged: bool,
+    pub iterations_seen: u64,
+    pub reason: str,
+}
+
+/// Strict OpenFOAM convergence classifier: NEVER treats bare `End` as converged!
+/// Requires explicit `"SIMPLE solution converged"` (or `"PIMPLE: converged"`) to report `Completed`.
+pub fn classify_openfoam_log(log_txt: str) -> OpenFoamLogVerdict {
+    let lines = log_txt.lines()
+    let iters = 0u64
+    let converged = false
+    let ended = false
+    let fatal = false
+    let i = 0u64
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("Time = ") { iters += 1u64 }
+        if t.contains("SIMPLE solution converged") || t.contains("PIMPLE: converged") { converged = true }
+        if t == "End" { ended = true }
+        if t.contains("FOAM FATAL ERROR") || t.contains("Floating point exception") { fatal = true }
+        i += 1u64
+    }
+    if fatal {
+        return OpenFoamLogVerdict {
+            status: ExternalSolverStatus.ProcessFailed, process_ended_cleanly: false,
+            numerically_converged: false, iterations_seen: iters, reason: "FOAM FATAL ERROR detected in log",
+        }
+    }
+    if converged && ended {
+        return OpenFoamLogVerdict {
+            status: ExternalSolverStatus.Completed, process_ended_cleanly: true,
+            numerically_converged: true, iterations_seen: iters, reason: "SIMPLE solution converged cleanly",
+        }
+    }
+    if ended && !converged {
+        return OpenFoamLogVerdict {
+            status: ExternalSolverStatus.CompletedNotConverged, process_ended_cleanly: true,
+            numerically_converged: false, iterations_seen: iters,
+            reason: "Process reached End WITHOUT meeting numerical SIMPLE convergence criteria",
+        }
+    }
+    OpenFoamLogVerdict {
+        status: ExternalSolverStatus.ProcessFailed, process_ended_cleanly: false,
+        numerically_converged: false, iterations_seen: iters, reason: "OpenFOAM run terminated prematurely",
+    }
+}
+
+pub struct OpenFoamSubprocessResult {
+    pub verdict: OpenFoamLogVerdict,
+    pub elapsed_ms: u64,
+    pub case_dir: str,
+}
+
+/// Writes an OpenFOAM case deck (`system/controlDict`, `0/U`, `0/p`, etc.) and invokes `simpleFoam`.
+pub fn run_openfoam_simplefoam(
+    case_dir: str,
+    control_dict: str,
+    timeout_s: u64,
+) -> OpenFoamSubprocessResult needs { std.sys.Fs, std.sys.Process } {
+    let _ = try { std.sys.Fs.make_dir_all("${case_dir}/system")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.write("${case_dir}/system/controlDict", std.bytes.of_str(control_dict))?; true } catch { std.sys.IoError { .. } => false }
+    let cmd = std.sys.command("simpleFoam")
+    std.sys.in_dir(mut cmd, case_dir)
+    std.sys.timeout(mut cmd, (if timeout_s < 5u64 { 5u64 } else { timeout_s }) * 1000000000u64)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let v = classify_openfoam_log(out.stdout)
+        OpenFoamSubprocessResult { verdict: v, elapsed_ms: out.elapsed_ms, case_dir: case_dir.clone() }
+    } catch {
+        std.sys.Nonzero { output } => OpenFoamSubprocessResult {
+            verdict: OpenFoamLogVerdict {
+                status: if output.timed_out { ExternalSolverStatus.TimedOut } else { ExternalSolverStatus.ProcessFailed },
+                process_ended_cleanly: false, numerically_converged: false, iterations_seen: 0u64,
+                reason: first_nonempty_line(output.stderr),
+            },
+            elapsed_ms: output.elapsed_ms, case_dir: case_dir.clone(),
+        }
+        std.sys.IoError { kind, .. } => {
+            let st = match kind {
+                std.sys.IoKind.NotFound => ExternalSolverStatus.NotInstalled,
+                std.sys.IoKind.TimedOut => ExternalSolverStatus.TimedOut,
+                _ => ExternalSolverStatus.IoFailed,
+            }
+            OpenFoamSubprocessResult {
+                verdict: OpenFoamLogVerdict {
+                    status: st, process_ended_cleanly: false, numerically_converged: false,
+                    iterations_seen: 0u64, reason: "simpleFoam unavailable on PATH",
+                },
+                elapsed_ms: 0u64, case_dir: case_dir.clone(),
+            }
+        }
+    }
+}

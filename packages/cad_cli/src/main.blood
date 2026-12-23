@@ -36,6 +36,8 @@ fn help_text() -> str {
     b.push_str("  cam-demo <fanuc|siemens|heidenhain>     Generate & cross-dialect verify NC program\n")
     b.push_str("  verify-demo                             Engineering verification gate & SHA-256 cert\n")
     b.push_str("  occt-demo                               Live OpenCASCADE 7.9.3 B-Rep box+bore+STEP AP242 demo\n")
+    b.push_str("  solvers                                 Detect installed external OS solvers (gmsh, ccx, simpleFoam)\n")
+    b.push_str("  gmsh-fem [lx] [ly] [lz]                 Run live external Gmsh MSH2 mesher + Blood 3D Tet4 FEM\n")
     b.push_str("  mcp-call <jsonrpc_request>              Single-shot JSON-RPC 2.0 MCP call\n")
     b.push_str("  mcp-stdio                               Live newline-delimited JSON-RPC 2.0 MCP server (44 tools)\n")
     b.into_str_lossy()
@@ -59,7 +61,7 @@ fn parse_u64_arg(s: str) -> Option<u64> {
 }
 
 /// Deterministic, side-effect-free CLI command dispatcher (unit-testable directly).
-pub fn dispatch_cli(args: [str]) -> CliOutput needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+pub fn dispatch_cli(args: [str]) -> CliOutput needs { std.sys.Fs, std.sys.Process, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     if args.is_empty() {
         return CliOutput { exit_code: 0i32, text: help_text() }
     }
@@ -414,6 +416,48 @@ pub fn dispatch_cli(args: [str]) -> CliOutput needs { cad_kernel_ffi.occt_abi.Oc
             }
             Option.None => return CliOutput { exit_code: 1i32, text: "{\"ok\":false,\"error\":\"OCCT evaluation failed\"}\n" },
         }
+    }
+
+    if cmd == "solvers" {
+        let av = cad_core.solver_runner.detect_installed_solvers()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("gmsh_installed", av.gmsh_installed)
+        w.field_str("gmsh_version", av.gmsh_version)
+        w.field_bool("ccx_installed", av.ccx_installed)
+        w.field_str("ccx_version", av.ccx_version)
+        w.field_bool("openfoam_installed", av.openfoam_installed)
+        w.field_str("openfoam_version", av.openfoam_version)
+        w.end_object()
+        return CliOutput { exit_code: 0i32, text: "${w.finish()}\n" }
+    }
+
+    if cmd == "gmsh-fem" {
+        let lx = if args.len() >= 2u64 { match parse_f64_arg(args[1u64]) { Option.Some(v) => v, Option.None => 80.0 } } else { 80.0 }
+        let ly = if args.len() >= 3u64 { match parse_f64_arg(args[2u64]) { Option.Some(v) => v, Option.None => 20.0 } } else { 20.0 }
+        let lz = if args.len() >= 4u64 { match parse_f64_arg(args[3u64]) { Option.Some(v) => v, Option.None => 20.0 } } else { 20.0 }
+        let g_cfg = cad_core.solver_runner.GmshRunConfig { order: 1u32, clmin_mm: 5.0, clmax_mm: 10.0, timeout_s: 25u64 }
+        let pipe = cad_core.solver_runner.run_gmsh_box_fem_pipeline(lx, ly, lz, "/tmp/hainbuch_cli_gmsh", g_cfg, cad_core.fem_solver.FemConfig.default())
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("gmsh_status", cad_core.solver_runner.ExternalSolverStatus.label(pipe.gmsh_status))
+        w.field_u64("gmsh_nodes", pipe.gmsh_nodes)
+        w.field_u64("gmsh_elements", pipe.gmsh_elements)
+        w.field_u64("gmsh_elapsed_ms", pipe.gmsh_elapsed_ms)
+        match pipe.fem_result {
+            Option.Some(fr) => {
+                w.field_bool("fem_converged", fr.converged)
+                w.field_f64("max_displacement_mm", fr.max_displacement_mm)
+                w.field_f64("max_von_mises_mpa", fr.max_von_mises_mpa)
+                w.field_f64("min_safety_factor", fr.min_safety_factor)
+            }
+            Option.None => {
+                w.field_bool("fem_converged", false)
+                w.field_str("message", pipe.message)
+            }
+        }
+        w.end_object()
+        return CliOutput { exit_code: 0i32, text: "${w.finish()}\n" }
     }
 
     if cmd == "mcp-call" {
