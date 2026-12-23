@@ -1,25 +1,40 @@
 namespace cad_web.security
 
-// HTTP Security Hardening Layer (1:1 port of crates/hainbuch-web/src/security.rs):
+// Complete HTTP Security Hardening Layer (1:1 port of crates/hainbuch-web/src/security.rs):
 // - Constant-time bearer token verification (prevents timing side-channels)
-// - Loopback vs remote bind safety policy (remote binds require non-empty auth token)
-// - Strict request body size limit (8 MiB max)
-// - Path traversal & header injection sanitization
-// - Hardened HTTP response security headers (CSP, X-Frame-Options, X-Content-Type-Options).
+// - Loopback vs remote bind safety policy (remote binds require >= 16-char auth token)
+// - Sliding-window per-IP Rate Limiter (`IpRateLimiter`) preventing DoS bursts
+// - Strict CORS Origin allowlist validation
+// - HTTP header injection (CRLF) sanitization & SHA-256 session nonce derivation
+// - Path traversal guard & hardened HTTP response security headers (CSP, X-Frame-Options).
 
 pub const MAX_HTTP_BODY_BYTES: u64 = 8388608u64 // 8 MiB
+pub const DEFAULT_RATE_LIMIT_MAX_REQ: u64 = 120u64
+pub const DEFAULT_RATE_LIMIT_WINDOW_S: u64 = 60u64
 
 pub struct WebSecurityConfig {
     pub bind_loopback_only: bool,
     pub auth_token: Option<str>,
     pub max_body_bytes: u64,
+    pub allowed_origins: Vec<str>,
+    pub rate_limit_max_requests: u64,
+    pub rate_limit_window_s: u64,
 }
 
 pub fn WebSecurityConfig.default() -> WebSecurityConfig {
+    let origins: Vec<str> = [
+        "http://127.0.0.1:8088",
+        "http://localhost:8088",
+        "http://127.0.0.1",
+        "http://localhost",
+    ]
     WebSecurityConfig {
         bind_loopback_only: true,
         auth_token: Option<str>.None,
         max_body_bytes: MAX_HTTP_BODY_BYTES,
+        allowed_origins: origins,
+        rate_limit_max_requests: DEFAULT_RATE_LIMIT_MAX_REQ,
+        rate_limit_window_s: DEFAULT_RATE_LIMIT_WINDOW_S,
     }
 }
 
@@ -83,6 +98,92 @@ pub fn is_safe_http_path(path: str) -> bool {
         if bs[i] < 32u8 || bs[i] == 127u8 { return false }
         i += 1u64
     }
+    true
+}
+
+/// Strips CR/LF and ASCII control characters to prevent HTTP response splitting / header injection.
+pub fn sanitize_http_header_value(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Validates an incoming `Origin` header against `cfg.allowed_origins` (returning sanitized allowed origin or `None`).
+pub fn check_cors_origin(cfg: WebSecurityConfig, origin_header: Option<str>) -> Option<str> {
+    match origin_header {
+        Option.None => Option<str>.None,
+        Option.Some(orig) => {
+            let clean = sanitize_http_header_value(orig.trim())
+            let i = 0u64
+            while i < cfg.allowed_origins.len() {
+                if cfg.allowed_origins[i] == clean {
+                    return Option.Some(clean)
+                }
+                i += 1u64
+            }
+            Option<str>.None
+        }
+    }
+}
+
+/// Derives a deterministic SHA-256 session nonce token for CSRF / session tracking.
+pub fn derive_session_token(seed: str, seq: u64) -> str {
+    let full = cad_core.sha256.ContentHash.from_str("HAINBUCH_WEB_SESS_V3|${seed}|${seq}").hex
+    full[0u64..32u64].clone()
+}
+
+pub struct RateLimitBucket {
+    pub client_ip: str,
+    pub window_start_s: u64,
+    pub count: u64,
+}
+
+/// Sliding-window per-IP rate limiter enforcing DoS protection across HTTP connections.
+pub struct IpRateLimiter {
+    pub max_requests: u64,
+    pub window_s: u64,
+    pub buckets: Vec<RateLimitBucket>,
+}
+
+pub fn IpRateLimiter.new(max_requests: u64, window_s: u64) -> IpRateLimiter {
+    IpRateLimiter {
+        max_requests: if max_requests == 0u64 { 1u64 } else { max_requests },
+        window_s: if window_s == 0u64 { 1u64 } else { window_s },
+        buckets: Vec.new(),
+    }
+}
+
+/// Returns `true` if `client_ip` is within its rate budget at `now_s`, or `false` (`429 Too Many Requests`).
+pub fn IpRateLimiter.check_and_record(mut lim: IpRateLimiter, client_ip: str, now_s: u64) -> bool {
+    let i = 0u64
+    while i < lim.buckets.len() {
+        if lim.buckets[i].client_ip == client_ip {
+            if now_s >= lim.buckets[i].window_start_s + lim.window_s {
+                lim.buckets[i].window_start_s = now_s
+                lim.buckets[i].count = 1u64
+                return true
+            }
+            if lim.buckets[i].count >= lim.max_requests {
+                return false
+            }
+            lim.buckets[i].count += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    if lim.buckets.len() >= 1024u64 {
+        lim.buckets[0u64] = RateLimitBucket { client_ip: client_ip.clone(), window_start_s: now_s, count: 1u64 }
+        return true
+    }
+    lim.buckets.push(RateLimitBucket { client_ip: client_ip.clone(), window_start_s: now_s, count: 1u64 })
     true
 }
 

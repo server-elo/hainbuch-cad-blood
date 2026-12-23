@@ -4,18 +4,24 @@ namespace cad_web.server
 // Zero external dependencies, zero `unsafe` — built natively on `std.sys.Net`, `cad_mcp`, and `cad_core`.
 //
 // Endpoints:
-//   GET  /                 -> Interactive Hainbuch CAD Web Workbench HTML5 UI
+//   GET  /                 -> Interactive 3D Orbit/Pan/Zoom Hainbuch CAD Web Workbench HTML5 UI
 //   GET  /api/health       -> Health & engine version JSON
 //   GET  /api/state        -> Active PartDocument + SHA-256 fingerprint JSON
+//   GET  /api/features     -> Active FeatureManager feature list JSON
 //   GET  /api/mesh.json    -> Live 3D tessellated mesh (positions, normals, indices, edges, bbox, mass)
 //   GET  /api/render.png   -> Live pure-Blood 3D PNG quad-view software render (`image/png`)
 //   GET  /api/drawing.svg  -> Live pure-Blood 4-view HLR ISO SVG engineering drawing (`image/svg+xml`)
-//   POST /api/mcp          -> Live JSON-RPC 2.0 MCP endpoint dispatching all 44 CAD tools
+//   GET  /api/drawing.dxf  -> Live multi-layer AutoCAD DXF technical drawing (`application/dxf`)
+//   GET  /api/drawing.pdf  -> Live native multi-page `%PDF-1.4` engineering drawing (`application/pdf`)
+//   GET  /api/export.3mf   -> Live 3MF manufacturing archive (`model/3mf`)
+//   GET  /api/export.urdf  -> Live ROS/MuJoCo URDF XML assembly export (`application/xml`)
+//   POST /api/mcp          -> Live JSON-RPC 2.0 MCP endpoint dispatching all 44 typed CAD tools
 
 pub struct HttpRequest {
     pub method: str,
     pub path: str,
     pub auth_header: Option<str>,
+    pub origin_header: Option<str>,
     pub content_length: u64,
     pub body: str,
 }
@@ -24,6 +30,7 @@ pub struct HttpResponse {
     pub status_code: u32,
     pub status_text: str,
     pub content_type: str,
+    pub cors_allow_origin: Option<str>,
     pub body_bytes: Vec<u8>,
 }
 
@@ -32,6 +39,7 @@ fn text_response(code: u32, status: str, content_type: str, text: str) -> HttpRe
         status_code: code,
         status_text: status.clone(),
         content_type: content_type.clone(),
+        cors_allow_origin: Option<str>.None,
         body_bytes: std.bytes.of_str(text),
     }
 }
@@ -77,7 +85,7 @@ pub fn parse_content_length(header_part: str) -> u64 {
     0u64
 }
 
-/// Parses a raw HTTP/1.1 request payload into method, path, optional Authorization header, Content-Length, and body.
+/// Parses a raw HTTP/1.1 request payload into method, path, Authorization/Origin headers, Content-Length, and body.
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     let sep_idx = try { raw.find("\r\n\r\n")? } catch { std.NotFound => raw.len() }
     let header_part = raw[0u64..sep_idx].clone()
@@ -92,6 +100,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     let path = raw_target[0u64..q_idx].clone()
 
     let auth: Option<str> = Option.None
+    let origin: Option<str> = Option.None
     let i = 1u64
     while i < lines.len() {
         let ln = lines[i]
@@ -100,21 +109,33 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
             let key = to_ascii_lower(ln[0u64..colon].trim())
             if key == "authorization" {
                 auth = Option.Some(ln[(colon + 1u64)..ln.len()].trim())
+            } else if key == "origin" {
+                origin = Option.Some(ln[(colon + 1u64)..ln.len()].trim())
             }
         }
         i += 1u64
     }
     let cl = parse_content_length(header_part)
-    Option.Some(HttpRequest { method: method, path: path, auth_header: auth, content_length: cl, body: body })
+    Option.Some(HttpRequest {
+        method: method, path: path, auth_header: auth, origin_header: origin, content_length: cl, body: body,
+    })
 }
 
-/// Formats an `HttpResponse` into exact HTTP/1.1 wire bytes with hardened security headers.
+/// Formats an `HttpResponse` into exact HTTP/1.1 wire bytes with hardened security & optional CORS headers.
 pub fn format_http_response(resp: HttpResponse) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256u64 + resp.body_bytes.len())
+    let out = std.bytes.Bytes.with_capacity(320u64 + resp.body_bytes.len())
     out.push_str("HTTP/1.1 ${resp.status_code} ${resp.status_text}\r\n")
-    out.push_str("Content-Type: ${resp.content_type}\r\n")
+    out.push_str("Content-Type: ${cad_web.security.sanitize_http_header_value(resp.content_type)}\r\n")
     out.push_str("Content-Length: ${resp.body_bytes.len()}\r\n")
     out.push_str("Connection: close\r\n")
+    match resp.cors_allow_origin {
+        Option.Some(orig) => {
+            out.push_str("Access-Control-Allow-Origin: ${orig}\r\n")
+            out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+        }
+        Option.None => {}
+    }
     out.push_str(cad_web.security.security_headers_block())
     out.push_str("\r\n")
     out.push_bytes(resp.body_bytes)
@@ -191,45 +212,41 @@ fn encode_live_mesh_json(
     w.finish()
 }
 
-/// Generates the interactive HTML5 Hainbuch CAD Web Workbench UI page.
-pub fn render_workbench_html(part_name: str, feature_count: u64, doc_hash: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(4096u64)
-    b.push_str("<!DOCTYPE html><html lang=\"de\"><head><meta charset=\"utf-8\">")
-    b.push_str("<title>HAINBUCH CAD v3.0 (Pure Blood Web Workbench)</title>")
-    b.push_str("<style>body{margin:0;font-family:system-ui,sans-serif;background:#0f141c;color:#e6edf3;display:grid;grid-template-columns:280px 1fr;height:100vh}")
-    b.push_str("aside{background:#161d27;padding:16px;border-right:1px solid #2b3648;overflow:auto}")
-    b.push_str("main{padding:16px;display:grid;grid-template-rows:auto 1fr 220px;gap:12px;overflow:auto}")
-    b.push_str(".btn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:8px 12px;margin:4px 4px 4px 0;cursor:pointer;font-size:13px}")
-    b.push_str(".btn:hover{background:#1d4ed8}.card{background:#161d27;border:1px solid #2b3648;border-radius:8px;padding:12px}")
-    b.push_str(".grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}pre{background:#0b0f14;padding:10px;border-radius:6px;overflow:auto;font-size:12px;max-height:180px}")
-    b.push_str("img{max-width:100%;border-radius:6px;border:1px solid #2b3648;background:#fff}</style></head><body>")
-    b.push_str("<aside><h2>HAINBUCH CAD</h2><p><b>Pure Blood v3.0.0</b></p>")
-    b.push_str("<div class=\"card\"><div>Teil: <b>${part_name}</b></div><div>Features: ${feature_count}</div><div>SHA-256: <code>${doc_hash[0u64..12u64]}</code></div></div>")
-    b.push_str("<h3>Engineering Engines</h3>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_run_fem',{element:'hex8',force_n:1000})\">3D FEM Solver</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_modal_analysis',{num_modes:3})\">HRZ Modal</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_clamping',{operating_rpm:6000})\">Spannkraft</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_rotordynamics',{operating_rpm:8000})\">Campbell</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_openfoam_cfd',{spindle_rpm:6000})\">KSS CFD</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_cam_generate',{postprocessor:'fanuc'})\">CAM G-Code</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_optimize_part',{mode:'balance',rpm:6000})\">ISO 1940 Wuchten</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_tolerance_scan',{spindle_rpm:6000})\">Toleranz-Scan</button>")
-    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_verify_engineering',{})\">Release Gate</button>")
-    b.push_str("</aside><main>")
-    b.push_str("<div class=\"card\"><b>Live 3D Software Viewport &amp; ISO 7200 2D HLR Drawing</b> — 44 Typed MCP Tools Active</div>")
-    b.push_str("<div class=\"grid2\"><div class=\"card\"><h4>3D Quad-View (Live Session PNG)</h4><img src=\"/api/render.png\" alt=\"3D CAD View\"/></div>")
-    b.push_str("<div class=\"card\"><h4>2D Technische Zeichnung (ISO HLR SVG)</h4><img src=\"/api/drawing.svg\" alt=\"2D Drawing\"/></div></div>")
-    b.push_str("<div class=\"card\"><h4>Live MCP / Solver Output</h4><pre id=\"out\">Bereit. Waehlen Sie eine Engineering-Engine links.</pre></div>")
-    b.push_str("</main><script>async function runTool(name,args){const r=await fetch('/api/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});document.getElementById('out').textContent=JSON.stringify(await r.json(),null,2);}</script></body></html>")
-    b.into_str_lossy()
+fn encode_features_json(session: cad_mcp.server.McpSession) -> str {
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("part_name", session.doc.name)
+    w.key("features")
+    w.begin_array()
+    let i = 0u64
+    while i < session.doc_full.features.len() {
+        let f = session.doc_full.features[i].clone()
+        w.begin_object()
+        w.field_u64("id", f.id.to_u64())
+        w.field_str("name", f.name)
+        w.field_str("kind", cad_core.part_doc_full.FeatureKindFull.kind_label_de(f.kind))
+        w.field_bool("suppressed", f.suppressed)
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
-/// Deterministic, side-effect-free HTTP request dispatcher (100% unit-testable without sockets).
-pub fn handle_http_request(
+/// Deterministic HTTP request dispatcher with per-IP rate limiting, CORS validation, auth & full CAD routes.
+pub fn handle_http_request_with_limiter(
     mut session: cad_mcp.server.McpSession,
+    mut limiter: cad_web.security.IpRateLimiter,
+    client_ip: str,
+    now_s: u64,
     raw_http: str,
     sec: cad_web.security.WebSecurityConfig,
 ) -> HttpResponse {
+    if !cad_web.security.IpRateLimiter.check_and_record(mut limiter, client_ip, now_s) {
+        return text_response(429u32, "Too Many Requests", "application/json", "{\"error\":\"Rate limit exceeded\"}")
+    }
     let req = match parse_http_request(raw_http) {
         Option.Some(r) => r,
         Option.None => return text_response(400u32, "Bad Request", "application/json", "{\"error\":\"Malformed HTTP request\"}"),
@@ -240,57 +257,88 @@ pub fn handle_http_request(
     if std.bytes.of_str(req.body).len() > sec.max_body_bytes || req.content_length > sec.max_body_bytes {
         return text_response(413u32, "Payload Too Large", "application/json", "{\"error\":\"Body exceeds security limit\"}")
     }
+    let cors_ok = cad_web.security.check_cors_origin(sec, req.origin_header)
+    if req.origin_header.is_some() && cors_ok.is_none() {
+        return text_response(403u32, "Forbidden", "application/json", "{\"error\":\"CORS origin not allowed\"}")
+    }
+    if req.method == "OPTIONS" {
+        let r = text_response(204u32, "No Content", "text/plain", "")
+        r.cors_allow_origin = cors_ok
+        return r
+    }
     if !cad_web.security.check_authorization(sec, req.auth_header) {
         return text_response(401u32, "Unauthorized", "application/json", "{\"error\":\"Missing or invalid bearer token\"}")
     }
 
-    if req.method == "GET" && req.path == "/" {
+    let resp = if req.method == "GET" && req.path == "/" {
         let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
-        let html = render_workbench_html(session.doc.name, session.doc.features.len(), h.hex)
-        return text_response(200u32, "OK", "text/html; charset=utf-8", html)
-    }
-
-    if req.method == "GET" && req.path == "/api/health" {
-        return text_response(200u32, "OK", "application/json", "{\"ok\":true,\"server\":\"hainbuch-cad-web-blood\",\"version\":\"3.0.0\",\"mcp_tools\":44}")
-    }
-
-    if req.method == "GET" && req.path == "/api/state" {
-        let resp = cad_mcp.server.handle_jsonrpc_request(
+        let nonce = cad_web.security.derive_session_token(h.hex, now_s)
+        let html = cad_web.workbench_ui.render_interactive_workbench_html(session.doc.name, session.doc_full.features.len(), h.hex, nonce)
+        text_response(200u32, "OK", "text/html; charset=utf-8", html)
+    } else if req.method == "GET" && req.path == "/api/health" {
+        text_response(200u32, "OK", "application/json", "{\"ok\":true,\"server\":\"hainbuch-cad-web-blood\",\"version\":\"3.0.0\",\"mcp_tools\":44}")
+    } else if req.method == "GET" && req.path == "/api/state" {
+        let out_j = cad_mcp.server.handle_jsonrpc_request(
             mut session,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_get_state\",\"arguments\":{}}}",
         )
-        return text_response(200u32, "OK", "application/json", resp)
-    }
-
-    if req.method == "GET" && req.path == "/api/mesh.json" {
+        text_response(200u32, "OK", "application/json", out_j)
+    } else if req.method == "GET" && req.path == "/api/features" {
+        text_response(200u32, "OK", "application/json", encode_features_json(session))
+    } else if req.method == "GET" && req.path == "/api/mesh.json" {
         let (m, out) = cad_mcp.server.session_live_render_mesh(mut session)
-        let mesh_json = encode_live_mesh_json(m, out)
-        return text_response(200u32, "OK", "application/json", mesh_json)
-    }
-
-    if req.method == "GET" && req.path == "/api/render.png" {
+        text_response(200u32, "OK", "application/json", encode_live_mesh_json(m, out))
+    } else if req.method == "GET" && req.path == "/api/render.png" {
         let (m, _out) = cad_mcp.server.session_live_render_mesh(mut session)
         let rr = cad_mcp.render.render_part_png_detailed(
             m, [0.55, 0.62, 0.70], cad_mcp.render.RenderViewPreset.Quad, 320u32, 240u32,
             cad_mcp.render.RenderOptions { ssaa: false, annotate_ids: false },
         )
-        return HttpResponse { status_code: 200u32, status_text: "OK", content_type: "image/png", body_bytes: rr.png_bytes }
-    }
-
-    if req.method == "GET" && req.path == "/api/drawing.svg" {
+        HttpResponse { status_code: 200u32, status_text: "OK", content_type: "image/png", cors_allow_origin: Option<str>.None, body_bytes: rr.png_bytes }
+    } else if req.method == "GET" && req.path == "/api/drawing.svg" {
         let (m, _out) = cad_mcp.server.session_live_render_mesh(mut session)
         let dm = cad_core.drawing_engine.DrawingMeshInput { positions: m.positions, indices: m.indices }
         let drw = cad_core.drawing_engine.generate_drawing_from_mesh(dm, cad_core.drawing_engine.DrawingGenerateConfig.default(session.doc.name))
-        let svg = cad_core.drawing_engine.render_drawing_svg(drw)
-        return text_response(200u32, "OK", "image/svg+xml; charset=utf-8", svg)
+        text_response(200u32, "OK", "image/svg+xml; charset=utf-8", cad_core.drawing_engine.render_drawing_svg(drw))
+    } else if req.method == "GET" && req.path == "/api/drawing.dxf" {
+        let (m, _out) = cad_mcp.server.session_live_render_mesh(mut session)
+        let dm = cad_core.drawing_engine.DrawingMeshInput { positions: m.positions, indices: m.indices }
+        let drw = cad_core.drawing_engine.generate_drawing_from_mesh(dm, cad_core.drawing_engine.DrawingGenerateConfig.default(session.doc.name))
+        text_response(200u32, "OK", "application/dxf", cad_core.drawing_engine.export_drawing_dxf(drw))
+    } else if req.method == "GET" && req.path == "/api/drawing.pdf" {
+        let (m, _out) = cad_mcp.server.session_live_render_mesh(mut session)
+        let dm = cad_core.drawing_engine.DrawingMeshInput { positions: m.positions, indices: m.indices }
+        let drw = cad_core.drawing_engine.generate_drawing_from_mesh(dm, cad_core.drawing_engine.DrawingGenerateConfig.default(session.doc.name))
+        HttpResponse { status_code: 200u32, status_text: "OK", content_type: "application/pdf", cors_allow_origin: Option<str>.None, body_bytes: cad_core.drawing_engine.export_drawing_pdf(drw) }
+    } else if req.method == "GET" && req.path == "/api/export.3mf" {
+        let (m, _out) = cad_mcp.server.session_live_render_mesh(mut session)
+        let bytes_3mf = try {
+            cad_core.export_3mf_diff.build_mesh_3mf_package(m.positions, m.indices, session.doc.material, session.doc.name)?.archive_bytes
+        } catch {
+            cad_core.export_3mf_diff.Export3mfError { .. } => Vec.new<u8>()
+        }
+        if bytes_3mf.len() > 0u64 {
+            HttpResponse { status_code: 200u32, status_text: "OK", content_type: "model/3mf", cors_allow_origin: Option<str>.None, body_bytes: bytes_3mf }
+        } else {
+            text_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"3MF export failed\"}")
+        }
+    } else if req.method == "GET" && req.path == "/api/export.urdf" {
+        let a_src = if session.assembly.components.len() > 0u64 { session.assembly.clone() } else { cad_core.assembly_doc.AssemblyDocument.sample_hainbuch_chuck_assembly() }
+        let xml = try {
+            cad_core.assembly_doc.export_urdf_xml(a_src)?.xml
+        } catch {
+            cad_core.assembly_doc.AssemblyDocError { .. } => "<!-- urdf error -->"
+        }
+        text_response(200u32, "OK", "application/xml; charset=utf-8", xml)
+    } else if req.method == "POST" && req.path == "/api/mcp" {
+        let out_j = cad_mcp.server.handle_jsonrpc_request(mut session, req.body)
+        text_response(200u32, "OK", "application/json", out_j)
+    } else {
+        text_response(404u32, "Not Found", "application/json", "{\"error\":\"Route not found\"}")
     }
 
-    if req.method == "POST" && req.path == "/api/mcp" {
-        let resp = cad_mcp.server.handle_jsonrpc_request(mut session, req.body)
-        return text_response(200u32, "OK", "application/json", resp)
-    }
-
-    text_response(404u32, "Not Found", "application/json", "{\"error\":\"Route not found\"}")
+    resp.cors_allow_origin = cors_ok
+    resp
 }
 
 /// Reads an HTTP/1.1 request across arbitrary TCP chunks until `\r\n\r\n` + full `Content-Length`
@@ -360,7 +408,9 @@ pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio } {
         Option.None => return,
         Option.Some(listener) => {
             let sess = cad_mcp.server.McpSession.new()
-            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Hainbuch CAD Web (Pure Blood) listening on http://127.0.0.1:${port}/\n"))?; true } catch { std.sys.IoError { .. } => false }
+            let lim = cad_web.security.IpRateLimiter.new(sec.rate_limit_max_requests, sec.rate_limit_window_s)
+            let req_seq = 0u64
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Hainbuch CAD Web v3.0 (Pure Blood Interactive 3D) listening on http://127.0.0.1:${port}/\n"))?; true } catch { std.sys.IoError { .. } => false }
             let running = true
             while running {
                 let conn_opt = try {
@@ -371,8 +421,9 @@ pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio } {
                 match move conn_opt {
                     Option.None => { running = false }
                     Option.Some(conn) => {
+                        req_seq += 1u64
                         let raw_req = read_full_http_request(conn, sec.max_body_bytes)
-                        let resp = handle_http_request(mut sess, raw_req, sec)
+                        let resp = handle_http_request_with_limiter(mut sess, mut lim, "127.0.0.1", req_seq, raw_req, sec)
                         let wire = format_http_response(resp)
                         let _ = try { std.sys.Net.send(conn, wire)?; true } catch { std.sys.IoError { .. } => false }
                         let _ = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }

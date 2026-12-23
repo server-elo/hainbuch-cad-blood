@@ -1,0 +1,103 @@
+namespace cad_web.workbench_ui
+
+// Full Offline-First Interactive 3D CAD Web Workbench UI (Pure HTML5 + 3D Orbit/Pan/Zoom Canvas Engine).
+// Consumes live `/api/mesh.json`, `/api/features`, `/api/render.png`, `/api/drawing.svg`,
+// `/api/drawing.dxf`, `/api/drawing.pdf`, `/api/export.3mf`, `/api/export.urdf`, and `POST /api/mcp`.
+
+pub fn render_interactive_workbench_html(part_name: str, feature_count: u64, doc_hash: str, session_nonce: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(12288u64)
+    let short_h = if doc_hash.len() >= 12u64 { doc_hash[0u64..12u64].clone() } else { doc_hash.clone() }
+    b.push_str("<!DOCTYPE html><html lang=\"de\"><head><meta charset=\"utf-8\">")
+    b.push_str("<title>HAINBUCH CAD v3.0 — Interactive 3D Pure-Blood Workbench</title>")
+    b.push_str("<style>")
+    b.push_str("*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1017;color:#e6edf3;display:grid;grid-template-columns:300px 1fr;grid-template-rows:48px 1fr;height:100vh;overflow:hidden}")
+    b.push_str("header{grid-column:1/-1;background:#131b26;border-bottom:1px solid #263244;display:flex;align-items:center;justify-content:space-between;padding:0 16px}")
+    b.push_str("aside{background:#111822;border-right:1px solid #263244;padding:12px;overflow:auto;display:flex;flex-direction:column;gap:10px}")
+    b.push_str("main{display:grid;grid-template-rows:40px 1fr 190px;overflow:hidden;background:#0b1017}")
+    b.push_str(".tabs{display:flex;gap:6px;padding:6px 12px;background:#131b26;border-bottom:1px solid #263244;align-items:center}")
+    b.push_str(".tab{background:#1c2736;color:#9fb2c9;border:1px solid #2c3b50;border-radius:6px;padding:5px 12px;cursor:pointer;font-size:12px}")
+    b.push_str(".tab.active{background:#2563eb;color:#fff;border-color:#3b82f6}")
+    b.push_str(".pane{display:none;height:100%;overflow:auto;padding:12px}.pane.active{display:block}")
+    b.push_str(".card{background:#151e2b;border:1px solid #263244;border-radius:8px;padding:10px}")
+    b.push_str(".btn{background:#2563eb;color:#fff;border:none;border-radius:6px;padding:6px 10px;margin:2px;cursor:pointer;font-size:12px}.btn:hover{background:#1d4ed8}")
+    b.push_str(".btn-sec{background:#223044;color:#d6e2f0;border:1px solid #334763}.btn-sec:hover{background:#2d3f58}")
+    b.push_str("input,select{background:#0b1017;color:#e6edf3;border:1px solid #334763;border-radius:5px;padding:4px 6px;font-size:12px;width:100%;margin-top:3px}")
+    b.push_str(".row2{display:grid;grid-template-columns:1fr 1fr;gap:6px}canvas{width:100%;height:100%;display:block;border-radius:6px;background:radial-gradient(circle at 50% 30%,#1b2738,#0c1118);cursor:grab}")
+    b.push_str("pre{margin:0;background:#080c11;padding:10px;border-top:1px solid #263244;overflow:auto;font-size:11.5px;color:#b8d4ff;height:100%}")
+    b.push_str(".feat-item{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #1e2a3a;font-size:12px}")
+    b.push_str(".badge{background:#1e3a5f;color:#93c5fd;padding:2px 7px;border-radius:99px;font-size:11px}")
+    b.push_str("img{max-width:100%;max-height:100%;border-radius:6px;border:1px solid #263244;background:#fff}")
+    b.push_str("</style></head><body data-session=\"${session_nonce}\">")
+    b.push_str("<header><div><b>HAINBUCH CAD v3.0</b> <span class=\"badge\">Pure Blood · 44 Typed MCP Tools</span></div>")
+    b.push_str("<div style=\"font-size:12px;color:#9fb2c9\">Teil: <b id=\"hdrPart\">${part_name}</b> · Features: <b id=\"hdrFeats\">${feature_count}</b> · SHA-256: <code id=\"hdrHash\">${short_h}</code></div>")
+    b.push_str("<div><a class=\"btn btn-sec\" href=\"/api/drawing.pdf\" target=\"_blank\">PDF 1.4</a><a class=\"btn btn-sec\" href=\"/api/drawing.dxf\" target=\"_blank\">DXF</a><a class=\"btn btn-sec\" href=\"/api/export.3mf\" target=\"_blank\">3MF</a><a class=\"btn btn-sec\" href=\"/api/export.urdf\" target=\"_blank\">URDF</a></div></header>")
+
+    // Sidebar: FeatureManager + Parametric Modeling + Engineering Solvers
+    b.push_str("<aside>")
+    b.push_str("<div class=\"card\"><b>FeatureManager</b><div id=\"featList\" style=\"margin-top:6px;max-height:130px;overflow:auto\"></div>")
+    b.push_str("<div style=\"margin-top:6px\"><button class=\"btn btn-sec\" onclick=\"doUndoRedo('undo')\">Undo</button><button class=\"btn btn-sec\" onclick=\"doUndoRedo('redo')\">Redo</button><button class=\"btn btn-sec\" onclick=\"refreshAll()\">Rebuild</button></div></div>")
+
+    b.push_str("<div class=\"card\"><b>Parametric Sketch &amp; Feature</b>")
+    b.push_str("<div class=\"row2\"><div><label style=\"font-size:11px\">Shape</label><select id=\"skShape\"><option value=\"rect\">Rectangle</option><option value=\"circle\">Circle</option></select></div>")
+    b.push_str("<div><label style=\"font-size:11px\">W / R (mm)</label><input id=\"skW\" type=\"number\" value=\"80\"></div></div>")
+    b.push_str("<div class=\"row2\" style=\"margin-top:4px\"><div><label style=\"font-size:11px\">H (mm)</label><input id=\"skH\" type=\"number\" value=\"60\"></div>")
+    b.push_str("<div><label style=\"font-size:11px\">Depth (mm)</label><input id=\"featVal\" type=\"number\" value=\"25\"></div></div>")
+    b.push_str("<div style=\"margin-top:6px\"><button class=\"btn\" onclick=\"addSketchAndBoss()\">+ Sketch &amp; Boss</button><button class=\"btn btn-sec\" onclick=\"addHole()\">+ Bore D20</button><button class=\"btn btn-sec\" onclick=\"addFillet()\">+ Fillet R2</button></div></div>")
+
+    b.push_str("<div class=\"card\"><b>Engineering Engines</b><div style=\"margin-top:6px\">")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_run_fem',{element:'tet10',force_n:1000})\">3D FEM Tet10</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_modal_analysis',{num_modes:3})\">HRZ Modal</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_clamping',{operating_rpm:6000})\">Spannkraft</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_rotordynamics',{operating_rpm:8000})\">Campbell</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_openfoam_cfd',{spindle_rpm:6000})\">KSS CFD</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_cam_generate',{postprocessor:'siemens'})\">CAM 840D</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_cam_generate',{postprocessor:'heidenhain'})\">CAM TNC640</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_optimize_part',{mode:'balance',rpm:6000})\">ISO 1940 Wuchten</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_tolerance_scan',{spindle_rpm:6000})\">Toleranz-Scan</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_measure',{})\">CMM BVH</button>")
+    b.push_str("<button class=\"btn\" onclick=\"runTool('cad_verify_engineering',{})\">Release Gate</button>")
+    b.push_str("</div></div></aside>")
+
+    // Main Workspaces
+    b.push_str("<main><div class=\"tabs\">")
+    b.push_str("<button class=\"tab active\" onclick=\"switchTab('vp3d',this)\">3D Orbit Viewport</button>")
+    b.push_str("<button class=\"tab\" onclick=\"switchTab('drw2d',this)\">2D ISO Drawing (HLR SVG)</button>")
+    b.push_str("<button class=\"tab\" onclick=\"switchTab('png3d',this)\">Software Quad-View PNG</button>")
+    b.push_str("<button class=\"tab\" onclick=\"switchTab('mcp',this)\">MCP 44-Tool Console</button>")
+    b.push_str("<span style=\"margin-left:auto;font-size:11px;color:#9fb2c9\" id=\"meshHud\">Loading live 3D mesh...</span></div>")
+
+    b.push_str("<div id=\"pane_vp3d\" class=\"pane active\" style=\"position:relative;padding:8px\">")
+    b.push_str("<div style=\"position:absolute;top:16px;left:16px;z-index:2;display:flex;gap:4px\">")
+    b.push_str("<button class=\"btn btn-sec\" onclick=\"setCam(0.65,0.45)\">ISO</button><button class=\"btn btn-sec\" onclick=\"setCam(0,0)\">FRONT</button><button class=\"btn btn-sec\" onclick=\"setCam(0,1.56)\">TOP</button><button class=\"btn btn-sec\" onclick=\"setCam(1.57,0)\">RIGHT</button><button class=\"btn btn-sec\" onclick=\"toggleWire()\">Wire/Shade</button></div>")
+    b.push_str("<canvas id=\"cv3d\" width=\"960\" height=\"540\"></canvas></div>")
+
+    b.push_str("<div id=\"pane_drw2d\" class=\"pane\"><img id=\"imgSvg\" src=\"/api/drawing.svg\" alt=\"ISO 2D HLR Drawing\"/></div>")
+    b.push_str("<div id=\"pane_png3d\" class=\"pane\"><img id=\"imgPng\" src=\"/api/render.png\" alt=\"3D Quad View PNG\"/></div>")
+    b.push_str("<div id=\"pane_mcp\" class=\"pane\"><div class=\"card\"><b>MCP JSON-RPC 2.0 Tool Explorer</b><p style=\"font-size:12px;color:#9fb2c9\">Inspect all 44 typed JSON schemas via <code>tools/list</code>.</p><button class=\"btn\" onclick=\"listTools()\">Fetch tools/list (44 schemas)</button></div></div>")
+
+    b.push_str("<pre id=\"out\">Hainbuch CAD v3.0 Pure-Blood Workbench bereit. Drag im 3D-Viewport zum Rotieren, Mausrad zum Zoomen.</pre></main>")
+
+    // Inline zero-dependency 3D shaded + wireframe orbit renderer
+    b.push_str("<script>")
+    b.push_str("let meshData=null,yaw=0.65,pitch=0.45,zoom=1.0,wireOnly=false,drag=false,lx=0,ly=0;")
+    b.push_str("const cv=document.getElementById('cv3d'),ctx=cv.getContext('2d');")
+    b.push_str("cv.onmousedown=e=>{drag=true;lx=e.clientX;ly=e.clientY;};window.onmouseup=()=>drag=false;")
+    b.push_str("window.onmousemove=e=>{if(!drag)return;yaw+=(e.clientX-lx)*0.01;pitch=Math.max(-1.55,Math.min(1.55,pitch+(e.clientY-ly)*0.01));lx=e.clientX;ly=e.clientY;draw3D();};")
+    b.push_str("cv.onwheel=e=>{e.preventDefault();zoom=Math.max(0.25,Math.min(5.0,zoom*(e.deltaY>0?0.9:1.1)));draw3D();};")
+    b.push_str("function setCam(a,b){yaw=a;pitch=b;draw3D();}function toggleWire(){wireOnly=!wireOnly;draw3D();}")
+    b.push_str("function switchTab(id,btn){document.querySelectorAll('.pane').forEach(p=>p.classList.remove('active'));document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));document.getElementById('pane_'+id).classList.add('active');btn.classList.add('active');if(id==='vp3d')draw3D();}")
+    b.push_str("function draw3D(){if(!meshData)return;const W=cv.width=cv.clientWidth||960,H=cv.height=cv.clientHeight||540;ctx.clearRect(0,0,W,H);const b0=meshData.bbox_min,b1=meshData.bbox_max;const cx=(b0[0]+b1[0])*0.5,cy=(b0[1]+b1[1])*0.5,cz=(b0[2]+b1[2])*0.5;const span=Math.max(b1[0]-b0[0],b1[1]-b0[1],b1[2]-b0[2],10);const sc=(Math.min(W,H)*0.65*zoom)/span;const cyw=Math.cos(yaw),syw=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);")
+    b.push_str("function proj(x,y,z){const dx=x-cx,dy=y-cy,dz=z-cz;const rx=dx*cyw+dz*syw,rz1=-dx*syw+dz*cyw;const ry=dy*cp-rz1*sp,rz=dy*sp+rz1*cp;return[W*0.5+rx*sc,H*0.5-ry*sc,rz];}")
+    b.push_str("const P=meshData.positions,I=meshData.indices;const tris=[];for(let i=0;i<I.length;i+=3){const i0=I[i]*3,i1=I[i+1]*3,i2=I[i+2]*3;const a=proj(P[i0],P[i0+1],P[i0+2]),b=proj(P[i1],P[i1+1],P[i1+2]),c=proj(P[i2],P[i2+1],P[i2+2]);const ux=P[i1]-P[i0],uy=P[i1+1]-P[i0+1],uz=P[i1+2]-P[i0+2],vx=P[i2]-P[i0],vy=P[i2+1]-P[i0+1],vz=P[i2+2]-P[i0+2];let nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;const nl=Math.hypot(nx,ny,nz)||1;nx/=nl;ny/=nl;nz/=nl;const lit=Math.abs(nx*0.45+ny*0.78+nz*0.42);tris.push({a,b,c,z:(a[2]+b[2]+c[2])/3,lit});}tris.sort((u,v)=>u.z-v.z);")
+    b.push_str("for(const t of tris){ctx.beginPath();ctx.moveTo(t.a[0],t.a[1]);ctx.lineTo(t.b[0],t.b[1]);ctx.lineTo(t.c[0],t.c[1]);ctx.closePath();if(!wireOnly){const g=Math.round(70+145*t.lit);ctx.fillStyle='rgb('+Math.round(g*0.76)+','+Math.round(g*0.86)+','+g+')';ctx.fill();}ctx.strokeStyle=wireOnly?'#60a5fa':'rgba(15,23,42,0.35)';ctx.lineWidth=wireOnly?1.1:0.6;ctx.stroke();}")
+    b.push_str("const E=meshData.edges||[];ctx.strokeStyle='#93c5fd';ctx.lineWidth=1.1;ctx.beginPath();for(let i=0;i<E.length;i+=6){const a=proj(E[i],E[i+1],E[i+2]),b=proj(E[i+3],E[i+4],E[i+5]);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);}ctx.stroke();}")
+    b.push_str("async function refreshAll(){const [mr,fr]=await Promise.all([fetch('/api/mesh.json'),fetch('/api/features')]);meshData=await mr.json();const fd=await fr.json();document.getElementById('hdrPart').textContent=fd.part_name||'Part1';document.getElementById('hdrFeats').textContent=(fd.features||[]).length;document.getElementById('hdrHash').textContent=(meshData.doc_content_hash||'').slice(0,12);document.getElementById('meshHud').textContent='Vol: '+meshData.volume_mm3.toFixed(1)+' mm3 · Mass: '+meshData.mass_grams.toFixed(1)+' g · Tris: '+(meshData.indices.length/3);document.getElementById('featList').innerHTML=(fd.features||[]).map(f=>'<div class=\"feat-item\"><span>#'+f.id+' '+f.name+'</span><span style=\"color:#60a5fa\">'+f.kind+'</span></div>').join('')||'<div style=\"font-size:12px;color:#64748b\">Noch keine Features</div>';const ts=Date.now();document.getElementById('imgSvg').src='/api/drawing.svg?t='+ts;document.getElementById('imgPng').src='/api/render.png?t='+ts;draw3D();}")
+    b.push_str("async function runTool(name,args){const r=await fetch('/api/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});const j=await r.json();document.getElementById('out').textContent=JSON.stringify(j,null,2);await refreshAll();}")
+    b.push_str("async function listTools(){const r=await fetch('/api/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})});document.getElementById('out').textContent=JSON.stringify(await r.json(),null,2);}")
+    b.push_str("async function addSketchAndBoss(){const sh=document.getElementById('skShape').value,w=parseFloat(document.getElementById('skW').value),h=parseFloat(document.getElementById('skH').value),d=parseFloat(document.getElementById('featVal').value);const sargs=sh==='circle'?{shape:'circle',radius_mm:w}:{shape:'rect',width_mm:w,height_mm:h};await runTool('cad_add_sketch',sargs);await runTool('cad_add_feature',{kind:'extrude_boss',name:'ExtrudeBoss',value_mm:d});}")
+    b.push_str("async function addHole(){await runTool('cad_add_feature',{kind:'hole_wizard',name:'Bore_D20',value_mm:20,depth_mm:40});}")
+    b.push_str("async function addFillet(){await runTool('cad_add_feature',{kind:'fillet',name:'Fillet_R2',value_mm:2});}")
+    b.push_str("async function doUndoRedo(act){await runTool('cad_undo_redo',{action:act});}")
+    b.push_str("refreshAll();</script></body></html>")
+    b.into_str_lossy()
+}
