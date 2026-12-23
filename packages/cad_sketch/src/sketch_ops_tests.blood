@@ -91,3 +91,34 @@ test "sketch_trim_extend_spline_and_dxf_roundtrip" {
     assert(re.entities.len() >= 4u64)
     assert(cad_sketch.sketch_ops.validate_inputs(re).is_empty())
 }
+
+test "phase5 sketch dimension helpers toggle_construction and conflict core diagnosis" {
+    let sk = cad_sketch.sketch2d.Sketch2D.new()
+    let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 0.0, 0.0, true)
+    let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 30.0, 0.0, false)
+    let l1 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, false)
+    let c_d1 = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Distance { id: 0u32, a: p0, b: p1, value: 30.0 })
+    let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Horizontal { id: 0u32, a: p0, b: p1 })
+
+    // Toggle construction state twice
+    let t1 = cad_sketch.sketch_ops.toggle_construction(mut sk, l1)
+    assert(t1 == Option.Some(true))
+    let t2 = cad_sketch.sketch_ops.toggle_construction(mut sk, l1)
+    assert(t2 == Option.Some(false))
+
+    // Update dimension atomically via apply_named_dimensions
+    let ups: Vec<cad_sketch.sketch_ops.NamedDimensionUpdate> = [
+        cad_sketch.sketch_ops.NamedDimensionUpdate { constraint_id: c_d1, value: 45.0 },
+    ]
+    let (ok_up, _) = cad_sketch.sketch_ops.apply_named_dimensions(mut sk, ups)
+    assert(ok_up)
+    let p1_xy = cad_sketch.sketch2d.Sketch2D.point_coords(sk, p1) ?? [0.0, 0.0]
+    assert(std.f64.abs(p1_xy[0] - 45.0) < 1e-4)
+
+    // Add contradictory distance constraint -> analyze_conflicts & find_minimal_conflict_core pinpoint the conflict!
+    let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Distance { id: 0u32, a: p0, b: p1, value: 10.0 })
+    let diag = cad_sketch.sketch_ops.analyze_conflicts(sk)
+    assert(diag.has_conflict)
+    assert(diag.culprit_constraint_indices.len() >= 2u64)
+    assert(diag.minimal_core_indices.len() == 2u64)
+}

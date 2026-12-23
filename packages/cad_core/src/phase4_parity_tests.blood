@@ -74,7 +74,7 @@ test "phase4 multi-sheet drawing document approval auxiliary offset section" {
     let em = cad_core.eval_pipeline.EvalMeshGeometry.empty()
     let _ = cad_core.eval_pipeline.append_box_to_eval_mesh(mut em, [-40.0, 0.0, -30.0], [40.0, 20.0, 30.0], 1u32)
     let dm = cad_core.drawing_engine.DrawingMeshInput { positions: em.positions, indices: em.indices }
-    let aux = cad_core.drawing_engine.project_auxiliary_view(dm.clone(), cad_core.drawing_engine.AuxiliaryViewSpec { label: "A", direction: [1.0, 1.0, 1.0] })
+    let aux = cad_core.drawing_engine.project_auxiliary_view(dm, cad_core.drawing_engine.AuxiliaryViewSpec { label: "A", direction: [1.0, 1.0, 1.0] })
     assert(aux.visible.len() > 0u64)
     let sec = cad_core.drawing_engine.generate_offset_section_view(dm, cad_core.drawing_engine.OffsetSectionSpec { label: "A-A", step_offsets_mm: [-10.0, 10.0], axis: "Z" })
     assert(sec.hatch_lines.len() >= 4u64)

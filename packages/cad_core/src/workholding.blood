@@ -801,3 +801,47 @@ pub fn optimize_workholding_system(
         summary_de: summary_de,
     }
 }
+
+/// Synthesizes a complete parametric `PartDocumentFull` for an optimized workholding collet/chuck candidate.
+pub fn build_workholding_part_document(
+    params: WorkholdingCandidateParams,
+    material: cad_core.materials.MaterialKind,
+) -> cad_core.part_doc_full.PartDocumentFull {
+    let doc = cad_core.part_doc_full.PartDocumentFull.new(params.candidate_id, material)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    let r_out = 0.5 * params.outer_diameter_mm
+    let sk_id = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "OuterProfile",
+        cad_core.part_doc_full.FeatureKindFull.Sketch {
+            plane: p_top, plane_feature_id: Option<u32>.None,
+            sketch_json: "{\"shape\":\"circle\",\"radius_mm\":${cad_core.sha256.fmt_f64_fixed(r_out, 3u64)}}",
+        },
+    )
+    let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "ChuckBody",
+        cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss {
+            sketch_id: sk_id, depth_mm: params.body_length_mm, symmetric: false, reverse: false,
+        },
+    )
+    let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "ThroughBore",
+        cad_core.part_doc_full.FeatureKindFull.HoleWizard {
+            plane: p_top, x_mm: 0.0, y_mm: 0.0,
+            diameter_mm: params.bore_diameter_mm, depth_mm: params.body_length_mm,
+            through_all: true, counterbore_dia_mm: 0.0, counterbore_depth_mm: 0.0,
+            thread_designation: Option<str>.None, countersink_dia_mm: 0.0,
+            countersink_angle_deg: 90.0, modeled_thread_3d: false,
+        },
+    )
+    if params.bolt_circle_hole_count > 0u64 && params.bolt_hole_dia_mm > 0.5 {
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc, "BoltCirclePattern",
+            cad_core.part_doc_full.FeatureKindFull.CircularHolePattern {
+                plane: p_top, bolt_circle_dia_mm: params.bolt_circle_dia_mm, hole_dia_mm: params.bolt_hole_dia_mm,
+                count: params.bolt_circle_hole_count.to_u32(), start_angle_deg: 0.0,
+                depth_mm: params.body_length_mm * 0.7, through_all: false,
+            },
+        )
+    }
+    doc
+}

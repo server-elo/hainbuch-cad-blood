@@ -662,7 +662,95 @@ pub fn validate_sandboxed_cad_path(
         }
         pi += 1u64
     }
-    if pb[pb.len() - 1u64] != 47u8 && cb[pb.len()] != 47u8 {
+        if pb[pb.len() - 1u64] != 47u8 && cb[pb.len()] != 47u8 {
         fail SecurityError { message: "Path prefix boundary mismatch (possible sibling dir escape)" }
+    }
+}
+
+// ============================================================================
+// Phase 5 (v3.0): Complete EngineeringDesignPlan (FEM Static/Thermal/Buckling)
+// ============================================================================
+
+@derive(std.Copy, std.Json)
+pub struct FemStaticRequirement {
+    pub load_force_n: f64,
+    pub min_safety_factor: f64,
+    pub max_displacement_mm: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct FemThermalRequirement {
+    pub heat_source_temp_c: f64,
+    pub ambient_temp_c: f64,
+    pub max_allowable_temp_c: f64,
+    pub max_thermal_expansion_um: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct FemBucklingRequirement {
+    pub axial_compression_n: f64,
+    pub min_buckling_load_factor: f64,
+}
+
+pub struct DesignRequirements {
+    pub flange: FlangeDesignRequirements,
+    pub static_fem: Option<FemStaticRequirement>,
+    pub thermal_fem: Option<FemThermalRequirement>,
+    pub buckling_fem: Option<FemBucklingRequirement>,
+}
+
+@derive(std.Json)
+pub struct EngineeringDesignPlan {
+    pub ready: bool,
+    pub base_plan: FlangeDesignPlan,
+    pub simulation_gates: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+/// Synthesizes a unified `EngineeringDesignPlan` combining geometric flange requirements
+/// with structural static FEM, thermal expansion, and buckling verification gates.
+pub fn plan_engineering_design(req: DesignRequirements) -> EngineeringDesignPlan {
+    let base = plan_flange_design(req.flange)
+    let gates: Vec<str> = Vec.new()
+    let warns: Vec<str> = Vec.new()
+    let extra_ok = true
+    match req.static_fem {
+        Option.Some(sf) => {
+            if !sf.load_force_n.is_finite() || sf.load_force_n <= 0.0 || sf.min_safety_factor < 1.0 {
+                warns.push("Ungueltige statische FEM-Anforderung (Kraft > 0, SF >= 1.0 erforderlich)")
+                extra_ok = false
+            } else {
+                gates.push("FEM Static: F=${sf.load_force_n} N, SF>=${sf.min_safety_factor}, u_max<=${sf.max_displacement_mm} mm")
+            }
+        }
+        Option.None => {}
+    }
+    match req.thermal_fem {
+        Option.Some(tf) => {
+            if tf.max_allowable_temp_c <= tf.ambient_temp_c {
+                warns.push("Thermische Obergrenze muss ueber Umgebungstemperatur liegen")
+                extra_ok = false
+            } else {
+                gates.push("FEM Thermal: T_src=${tf.heat_source_temp_c} C, T_max<=${tf.max_allowable_temp_c} C, du<=${tf.max_thermal_expansion_um} um")
+            }
+        }
+        Option.None => {}
+    }
+    match req.buckling_fem {
+        Option.Some(bf) => {
+            if bf.axial_compression_n <= 0.0 || bf.min_buckling_load_factor < 1.0 {
+                warns.push("Ungueltige Knick-Anforderung (F_axial > 0, BLF >= 1.0 erforderlich)")
+                extra_ok = false
+            } else {
+                gates.push("FEM Buckling: F_ax=${bf.axial_compression_n} N, BLF>=${bf.min_buckling_load_factor}")
+            }
+        }
+        Option.None => {}
+    }
+    EngineeringDesignPlan {
+        ready: base.ready && extra_ok,
+        base_plan: base,
+        simulation_gates: gates,
+        warnings: warns,
     }
 }

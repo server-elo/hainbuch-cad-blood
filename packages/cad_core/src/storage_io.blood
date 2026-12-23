@@ -1,0 +1,493 @@
+namespace cad_core.storage_io
+
+// ============================================================================
+// Pure-Blood Filesystem Persistence Layer (`std.sys.Fs`):
+// 1. Content-Addressable Disk Mesh Cache (`disk_cache.rs`): store/load/stats/clear
+// 2. Standard PKWARE ZIP `.hcproj` Archive Writer & Verifying Reader (`project.rs`):
+//    writes real ZIP local file headers, CRC-32, central directory, EOCD + SHA-256 manifest
+// 3. Atomic Live-Sync Envelope Publisher & Reader (`live_sync.rs`): Desktop/Web/MCP/CLI
+//
+// 100% unit-testable with zero disk side effects via `provide { std.sys.MemFs() }`
+// and natively live on disk under `provide { std.sys.Host }`.
+// ============================================================================
+
+@derive(std.Eq, std.Json)
+pub struct StorageIoError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Json)
+pub struct DiskCacheStats {
+    pub entry_count: u64,
+    pub total_bytes: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum LiveSyncSource {
+    Desktop,
+    Web,
+    Mcp,
+    Cli,
+}
+
+pub fn LiveSyncSource.label(s: LiveSyncSource) -> str {
+    match s {
+        LiveSyncSource.Desktop => "desktop",
+        LiveSyncSource.Web => "web",
+        LiveSyncSource.Mcp => "mcp",
+        LiveSyncSource.Cli => "cli",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Content-Addressable Disk Mesh Cache (`disk_cache.rs`)
+// ---------------------------------------------------------------------------
+
+fn cache_entry_path(cache_dir: str, key_hex: str) -> str {
+    "${cache_dir}/${key_hex}.hcmesh"
+}
+
+pub fn store_cached_mesh_entry(
+    cache_dir: str,
+    key_hex: str,
+    payload: Vec<u8>,
+) needs { std.sys.Fs } fails { StorageIoError } {
+    if key_hex.is_empty() || key_hex.contains("/") || key_hex.contains("..") {
+        fail StorageIoError { message: "Ungueltiger Disk-Cache-Schluessel '${key_hex}'" }
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            fail StorageIoError { message: "Cache-Verzeichnis '${cache_dir}' konnte nicht erstellt werden" }
+        }
+    }
+    let path = cache_entry_path(cache_dir, key_hex)
+    try {
+        std.sys.Fs.write(path, payload)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail StorageIoError { message: "Cache-Eintrag '${path}' konnte nicht geschrieben werden" }
+        }
+    }
+}
+
+pub fn load_cached_mesh_entry(
+    cache_dir: str,
+    key_hex: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if key_hex.is_empty() || key_hex.contains("/") || key_hex.contains("..") {
+        return Option<Vec<u8>>.None
+    }
+    let path = cache_entry_path(cache_dir, key_hex)
+    let ex = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !ex { return Option<Vec<u8>>.None }
+    try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<u8>>.None
+    }
+}
+
+pub fn disk_cache_stats(cache_dir: str) -> DiskCacheStats needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => return DiskCacheStats { entry_count: 0u64, total_bytes: 0u64 }
+    }
+    let cnt = 0u64
+    let tot = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".hcmesh") {
+            let full = "${cache_dir}/${name}"
+            let sz = try {
+                std.sys.Fs.read(full)?.len()
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            cnt += 1u64
+            tot += sz
+        }
+        i += 1u64
+    }
+    DiskCacheStats { entry_count: cnt, total_bytes: tot }
+}
+
+pub fn clear_disk_cache(cache_dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64
+    }
+    let removed = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".hcmesh") {
+            let full = "${cache_dir}/${name}"
+            let ok = try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { removed += 1u64 }
+        }
+        i += 1u64
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// 2. Standard PKWARE ZIP `.hcproj` Project Archive Writer & Verifying Reader
+// ---------------------------------------------------------------------------
+
+fn crc32_ieee(data: [u8]) -> u32 {
+    let crc = 4294967295u32
+    let i = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b = 0u64
+        while b < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 3988292384u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u64
+        }
+        i += 1u64
+    }
+    crc ^ 4294967295u32
+}
+
+fn push_le16(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+fn push_le32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+fn read_le16(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)
+}
+
+fn read_le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+pub struct ZipFileEntry {
+    pub path: str,
+    pub data: Vec<u8>,
+}
+
+/// Encodes files into a standard PKWARE ZIP (Method 0 Stored) byte stream with valid CRC-32,
+/// local file headers (`PK\x03\x04`), central directory (`PK\x01\x02`), and EOCD (`PK\x05\x06`).
+pub fn build_zip_archive(files: [ZipFileEntry]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096u64)
+    let offsets: Vec<u32> = Vec.with_capacity(files.len())
+    let crcs: Vec<u32> = Vec.with_capacity(files.len())
+
+    let i = 0u64
+    while i < files.len() {
+        let f = files[i].clone()
+        let name_b = std.bytes.of_str(f.path)
+        let crc = crc32_ieee(f.data)
+        let sz = f.data.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+
+        // Local file header (30 bytes + name + data)
+        push_le32(mut out, 67324752u32) // 0x04034B50
+        push_le16(mut out, 20u32)       // version 2.0
+        push_le16(mut out, 0u32)        // flags
+        push_le16(mut out, 0u32)        // method 0 (Stored)
+        push_le16(mut out, 0u32)        // mtime
+        push_le16(mut out, 0u32)        // mdate
+        push_le32(mut out, crc)
+        push_le32(mut out, sz)
+        push_le32(mut out, sz)
+        push_le16(mut out, name_b.len().to_u32())
+        push_le16(mut out, 0u32)        // extra len
+        let ni = 0u64
+        while ni < name_b.len() { out.push(name_b[ni]); ni += 1u64 }
+        let di = 0u64
+        while di < f.data.len() { out.push(f.data[di]); di += 1u64 }
+        i += 1u64
+    }
+
+    let cd_offset = out.len().to_u32()
+    let ci = 0u64
+    while ci < files.len() {
+        let f = files[ci].clone()
+        let name_b = std.bytes.of_str(f.path)
+        let sz = f.data.len().to_u32()
+        push_le32(mut out, 33639248u32) // 0x02014B50
+        push_le16(mut out, 20u32)
+        push_le16(mut out, 20u32)
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le32(mut out, crcs[ci])
+        push_le32(mut out, sz)
+        push_le32(mut out, sz)
+        push_le16(mut out, name_b.len().to_u32())
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le16(mut out, 0u32)
+        push_le32(mut out, 0u32)
+        push_le32(mut out, offsets[ci])
+        let ni = 0u64
+        while ni < name_b.len() { out.push(name_b[ni]); ni += 1u64 }
+        ci += 1u64
+    }
+
+    let cd_size = out.len().to_u32() - cd_offset
+    let n_ent = files.len().to_u32()
+    push_le32(mut out, 101010256u32) // 0x06054B50 EOCD
+    push_le16(mut out, 0u32)
+    push_le16(mut out, 0u32)
+    push_le16(mut out, n_ent)
+    push_le16(mut out, n_ent)
+    push_le32(mut out, cd_size)
+    push_le32(mut out, cd_offset)
+    push_le16(mut out, 0u32)
+    out
+}
+
+/// Parses and CRC-32-verifies every stored entry inside a PKWARE ZIP archive byte slice.
+pub fn parse_zip_archive(zip_bytes: [u8]) -> Vec<ZipFileEntry> fails { StorageIoError } {
+    let entries: Vec<ZipFileEntry> = Vec.new()
+    let pos = 0u64
+    let n = zip_bytes.len()
+    while pos + 30u64 <= n {
+        let sig = read_le32(zip_bytes, pos)
+        if sig != 67324752u32 { break } // Reached Central Directory (0x02014B50)
+        let method = read_le16(zip_bytes, pos + 8u64)
+        if method != 0u32 {
+            fail StorageIoError { message: "Nicht unterstuetzte ZIP-Kompressionsmethode ${method}" }
+        }
+        let expected_crc = read_le32(zip_bytes, pos + 14u64)
+        let comp_sz = read_le32(zip_bytes, pos + 18u64).to_u64()
+        let name_len = read_le16(zip_bytes, pos + 26u64).to_u64()
+        let extra_len = read_le16(zip_bytes, pos + 28u64).to_u64()
+        let data_off = pos + 30u64 + name_len + extra_len
+        if data_off + comp_sz > n {
+            fail StorageIoError { message: "Beschaedigtes ZIP-Archiv: Eintrag ueberschreitet Dateiende" }
+        }
+        let name_b = std.bytes.Bytes.with_capacity(name_len)
+        let ni = 0u64
+        while ni < name_len { name_b.push_byte(zip_bytes[pos + 30u64 + ni]); ni += 1u64 }
+        let path_s = name_b.into_str_lossy()
+        if path_s.contains("..") {
+            fail StorageIoError { message: "Sicherheitsfehler: ZIP-Pfad-Traversal '${path_s}' blockiert" }
+        }
+        let payload: Vec<u8> = Vec.with_capacity(comp_sz)
+        let di = 0u64
+        while di < comp_sz { payload.push(zip_bytes[data_off + di]); di += 1u64 }
+        let actual_crc = crc32_ieee(payload)
+        if actual_crc != expected_crc {
+            fail StorageIoError { message: "ZIP CRC-32 Pruefsummenfehler bei '${path_s}'" }
+        }
+        entries.push(ZipFileEntry { path: path_s, data: payload })
+        pos = data_off + comp_sz
+    }
+    entries
+}
+
+pub struct OpenedHcproj {
+    pub project_name: str,
+    pub active_part_entry: str,
+    pub entries: Vec<cad_core.part_doc_full.ProjectArchiveEntry>,
+    pub sha256_verified_count: u64,
+}
+
+/// Saves a portable `.hcproj` ZIP archive to disk (with embedded SHA-256 `manifest.json`).
+pub fn save_hcproj(
+    path: str,
+    project_name: str,
+    timestamp_epoch_s: u64,
+    entries: [cad_core.part_doc_full.ProjectArchiveEntry],
+    active_part_entry: str,
+) -> cad_core.part_doc_full.ProjectManifest needs { std.sys.Fs } fails { StorageIoError } {
+    let man = try {
+        cad_core.part_doc_full.build_project_manifest(
+            project_name, timestamp_epoch_s, entries, active_part_entry, Option<str>.None, Option<str>.None,
+        )?
+    } catch {
+        cad_core.document_featureworks.DocumentError { message } => {
+            fail StorageIoError { message: message }
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_name", man.project_name)
+    w.field_str("active_part_entry", man.active_part_entry)
+    w.field_u64("created_utc_epoch_s", man.created_utc_epoch_s)
+    w.key("hashes")
+    w.begin_object()
+    let h_keys = man.sha256_inventory.keys()
+    let hi = 0u64
+    while hi < h_keys.len() {
+        let hk = h_keys[hi].clone()
+        match man.sha256_inventory.lookup_str(hk) {
+            Option.Some(hv) => w.field_str(hk, hv),
+            Option.None => {}
+        }
+        hi += 1u64
+    }
+    w.end_object()
+    w.end_object()
+    let manifest_json = w.finish()
+
+    let zfiles: Vec<ZipFileEntry> = Vec.with_capacity(entries.len() + 1u64)
+    zfiles.push(ZipFileEntry { path: "manifest.json", data: std.bytes.of_str(manifest_json) })
+    let ei = 0u64
+    while ei < entries.len() {
+        zfiles.push(ZipFileEntry { path: entries[ei].path.clone(), data: std.bytes.of_str(entries[ei].payload) })
+        ei += 1u64
+    }
+    let zip_bytes = build_zip_archive(zfiles)
+    let parent_opt: Option<str> = try { Option.Some(std.path.parent(path)?) } catch { std.NotFound => Option<str>.None }
+    match parent_opt {
+        Option.Some(pdir) => {
+            if !pdir.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        Option.None => {}
+    }
+    try {
+        std.sys.Fs.write(path, zip_bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail StorageIoError { message: "Konnte .hcproj '${path}' nicht schreiben" }
+    }
+    man
+}
+
+/// Opens a `.hcproj` ZIP archive from disk and cryptographically verifies BOTH ZIP CRC-32
+/// AND every file's SHA-256 hash against the embedded `manifest.json`.
+pub fn open_hcproj(path: str) -> OpenedHcproj needs { std.sys.Fs } fails { StorageIoError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail StorageIoError { message: "Konnte .hcproj '${path}' nicht lesen" }
+    }
+    let zfiles = parse_zip_archive(raw)?
+    let manifest_txt = ""
+    let doc_entries: Vec<cad_core.part_doc_full.ProjectArchiveEntry> = Vec.new()
+    let i = 0u64
+    while i < zfiles.len() {
+        let zf = zfiles[i].clone()
+        let txt = std.bytes.Bytes.from_vec(zf.data).into_str_lossy()
+        if zf.path == "manifest.json" {
+            manifest_txt = txt
+        } else {
+            doc_entries.push(cad_core.part_doc_full.ProjectArchiveEntry { path: zf.path, payload: txt })
+        }
+        i += 1u64
+    }
+    if manifest_txt.is_empty() {
+        fail StorageIoError { message: ".hcproj Archiv enthaelt kein manifest.json" }
+    }
+    let mb = std.bytes.of_str(manifest_txt)
+    let cur = std.json.Cursor.new(mb)
+    let pname = try { cur.str_or("project_name", "Project")? } catch { std.json.Bad { .. } => "Project" }
+    let active_p = try { cur.str_or("active_part_entry", "parts/main.hcad")? } catch { std.json.Bad { .. } => "parts/main.hcad" }
+    let hashes_opt: Option<std.json.Cursor> = try {
+        cur.opt_field("hashes")?
+    } catch {
+        std.json.Bad { .. } => fail StorageIoError { message: "Ungueltiges manifest.json in .hcproj" }
+    }
+    let hashes_cur = match hashes_opt {
+        Option.Some(hc) => hc,
+        Option.None => fail StorageIoError { message: "manifest.json ohne hashes-Inventar" },
+    }
+
+    let verified = 0u64
+    let ei = 0u64
+    while ei < doc_entries.len() {
+        let e = doc_entries[ei].clone()
+        let expected_sha_opt: Option<str> = try {
+            hashes_cur.opt_str(e.path)?
+        } catch {
+            std.json.Bad { .. } => fail StorageIoError { message: "Ungueltiger Hash-Eintrag fuer '${e.path}'" }
+        }
+        let expected_sha = match expected_sha_opt {
+            Option.Some(s) => s,
+            Option.None => fail StorageIoError { message: "Fehlender SHA-256 Eintrag im Manifest fuer '${e.path}'" },
+        }
+        if expected_sha.is_empty() {
+            fail StorageIoError { message: "Fehlender SHA-256 Eintrag im Manifest fuer '${e.path}'" }
+        }
+        let actual_sha = cad_core.sha256.ContentHash.from_str(e.payload).hex
+        if actual_sha != expected_sha {
+            fail StorageIoError { message: "SHA-256 Manipulationsalarm fuer '${e.path}'" }
+        }
+        verified += 1u64
+        ei += 1u64
+    }
+
+    OpenedHcproj {
+        project_name: pname,
+        active_part_entry: active_p,
+        entries: doc_entries,
+        sha256_verified_count: verified,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Filesystem Live-Sync Publisher & Reader (`live_sync.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn publish_live_sync_to(
+    sync_file_path: str,
+    sequence_no: u64,
+    doc: cad_core.document_featureworks.PartDocument,
+    source: LiveSyncSource,
+    changed_feature_id: Option<u32>,
+) -> cad_core.document_featureworks.LiveSyncEnvelope needs { std.sys.Fs } fails { StorageIoError } {
+    let env = cad_core.document_featureworks.build_live_sync_envelope(
+        sequence_no, doc, LiveSyncSource.label(source), changed_feature_id,
+    )
+    let encoded = std.json.encode(env)
+    let parent_opt: Option<str> = try { Option.Some(std.path.parent(sync_file_path)?) } catch { std.NotFound => Option<str>.None }
+    match parent_opt {
+        Option.Some(pdir) => {
+            if !pdir.is_empty() {
+                let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        Option.None => {}
+    }
+    try {
+        std.sys.Fs.write(sync_file_path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { .. } => fail StorageIoError { message: "Live-Sync Datei '${sync_file_path}' konnte nicht geschrieben werden" }
+    }
+    env
+}
+
+pub fn read_live_sync_from(sync_file_path: str) -> Option<cad_core.document_featureworks.LiveSyncEnvelope> needs { std.sys.Fs } {
+    let ex = try { std.sys.Fs.exists(sync_file_path)? } catch { std.sys.IoError { .. } => false }
+    if !ex { return Option<cad_core.document_featureworks.LiveSyncEnvelope>.None }
+    let text = try {
+        std.sys.Fs.read_text(sync_file_path)?
+    } catch {
+        std.sys.IoError { .. } => return Option<cad_core.document_featureworks.LiveSyncEnvelope>.None
+        std.Malformed { .. } => return Option<cad_core.document_featureworks.LiveSyncEnvelope>.None
+    }
+    try {
+        Option.Some(std.json.decode<cad_core.document_featureworks.LiveSyncEnvelope>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option<cad_core.document_featureworks.LiveSyncEnvelope>.None
+    }
+}

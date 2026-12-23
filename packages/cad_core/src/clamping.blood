@@ -1097,3 +1097,27 @@ pub fn calibrate_clamping_from_measurements(
         summary_de: summary_de,
     }
 }
+
+/// Infers realistic `ClampingSystemConfig` geometry & material defaults directly from an evaluated CAD part.
+pub fn infer_clamping_config_from_part(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    workpiece_bore_dia_mm: f64,
+    operating_rpm: f64,
+    mat: cad_core.materials.MaterialKind,
+) -> ClampingSystemConfig {
+    let cfg = ClampingSystemConfig.default()
+    let dx = std.num.max(bbox_max[0] - bbox_min[0], 10.0)
+    let dy = std.num.max(bbox_max[1] - bbox_min[1], 10.0)
+    let dz = std.num.max(bbox_max[2] - bbox_min[2], 10.0)
+    let outer_d = std.num.max(dx, dz)
+    let wp_od = std.num.min(std.num.max(outer_d * 0.55, 8.0), outer_d * 0.85)
+    let wp_id = if workpiece_bore_dia_mm > 0.0 && workpiece_bore_dia_mm < wp_od - 2.0 { workpiece_bore_dia_mm } else { 0.0 }
+    cfg.workpiece_od_mm = wp_od
+    cfg.workpiece_id_mm = wp_id
+    cfg.clamping_length_mm = std.num.min(std.num.max(dy * 0.45, 10.0), 120.0)
+    cfg.operating_rpm = std.num.min(std.num.max(operating_rpm, 0.0), 18000.0)
+    cfg.workpiece_material = mat
+    cfg.chuck_material = mat
+    cfg
+}

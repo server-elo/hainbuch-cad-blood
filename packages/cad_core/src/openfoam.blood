@@ -1437,3 +1437,25 @@ pub fn parse_forces_dat_drag_torque_y(text: str, is_moment_file: bool) -> Option
     }
     Option<f64>.None
 }
+
+/// Derives `OpenFoamConfig` chuck geometry & KSS flush channel parameters directly from an evaluated CAD part.
+pub fn infer_openfoam_config_from_part(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    kss_channel_count: u32,
+    kss_channel_dia_mm: f64,
+    spindle_rpm: f64,
+) -> OpenFoamConfig {
+    let cfg = OpenFoamConfig.default()
+    let dx = std.num.max(bbox_max[0] - bbox_min[0], 20.0)
+    let dy = std.num.max(bbox_max[1] - bbox_min[1], 20.0)
+    let dz = std.num.max(bbox_max[2] - bbox_min[2], 20.0)
+    let od = std.num.max(dx, dz)
+    cfg.outer_diameter_mm = od
+    cfg.body_length_mm = dy
+    cfg.flush_bore_count = if kss_channel_count > 0u32 { kss_channel_count } else { 6u32 }
+    cfg.flush_bore_dia_mm = if kss_channel_dia_mm > 0.5 { kss_channel_dia_mm } else { 4.0 }
+    cfg.flush_bore_length_mm = clamp_f64(dy * 0.65, 15.0, 200.0)
+    cfg.spindle_rpm = clamp_f64(spindle_rpm, 0.0, 20000.0)
+    cfg
+}

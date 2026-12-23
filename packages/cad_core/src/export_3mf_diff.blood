@@ -426,6 +426,137 @@ pub fn FaceGeoSignature.matches_live_face(
     true
 }
 
+@derive(std.Json)
+pub struct ParamDiffEntry {
+    pub name: str,
+    pub old_value: Option<f64>,
+    pub new_value: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct CadDiffReport {
+    pub doc_a_name: str,
+    pub doc_b_name: str,
+    pub features_added: Vec<str>,
+    pub features_removed: Vec<str>,
+    pub features_modified: Vec<str>,
+    pub param_diffs: Vec<ParamDiffEntry>,
+    pub volume_delta_mm3: f64,
+    pub mass_delta_grams: f64,
+    pub spatially_equivalent: bool,
+    pub identical: bool,
+    pub summary_de: str,
+}
+
+/// Compares two full parametric `PartDocumentFull` revisions across features, parameters,
+/// evaluated volume/mass, and 3rd-order surface mesh moments (`diff_part_documents`).
+pub fn diff_part_documents(
+    doc_a: cad_core.part_doc_full.PartDocumentFull,
+    doc_b: cad_core.part_doc_full.PartDocumentFull,
+) -> CadDiffReport {
+    let added: Vec<str> = Vec.new()
+    let removed: Vec<str> = Vec.new()
+    let modified: Vec<str> = Vec.new()
+
+    let ia = 0u64
+    while ia < doc_a.features.len() {
+        let fa = doc_a.features[ia].clone()
+        let found = false
+        let ib = 0u64
+        while ib < doc_b.features.len() {
+            let fb = doc_b.features[ib].clone()
+            if fb.id == fa.id {
+                found = true
+                let la = cad_core.part_doc_full.FeatureKindFull.kind_label_de(fa.kind)
+                let lb = cad_core.part_doc_full.FeatureKindFull.kind_label_de(fb.kind)
+                let ha = cad_core.eval_pipeline.compute_feature_chain_hash("D", doc_a.material, fa)
+                let hb = cad_core.eval_pipeline.compute_feature_chain_hash("D", doc_b.material, fb)
+                if fa.name != fb.name || fa.suppressed != fb.suppressed || la != lb || ha != hb {
+                    modified.push("#${fa.id} ${fa.name}")
+                }
+                break
+            }
+            ib += 1u64
+        }
+        if !found { removed.push("#${fa.id} ${fa.name}") }
+        ia += 1u64
+    }
+    let jb = 0u64
+    while jb < doc_b.features.len() {
+        let fb = doc_b.features[jb].clone()
+        let found = false
+        let ja = 0u64
+        while ja < doc_a.features.len() {
+            if doc_a.features[ja].id == fb.id { found = true; break }
+            ja += 1u64
+        }
+        if !found { added.push("#${fb.id} ${fb.name}") }
+        jb += 1u64
+    }
+
+    let pdiffs: Vec<ParamDiffEntry> = Vec.new()
+    let ka = doc_a.parameters.keys()
+    let ki = 0u64
+    while ki < ka.len() {
+        let k = ka[ki].clone()
+        let va = doc_a.parameters.lookup_str(k)
+        let vb = doc_b.parameters.lookup_str(k)
+        match (va, vb) {
+            (Option.Some(a_v), Option.Some(b_v)) => {
+                if (a_v - b_v).abs() > 1e-9 {
+                    pdiffs.push(ParamDiffEntry { name: k, old_value: Option.Some(a_v), new_value: Option.Some(b_v) })
+                }
+            }
+            (Option.Some(a_v), Option.None) => {
+                pdiffs.push(ParamDiffEntry { name: k, old_value: Option.Some(a_v), new_value: Option<f64>.None })
+            }
+            _ => {}
+        }
+        ki += 1u64
+    }
+    let kb = doc_b.parameters.keys()
+    let kj = 0u64
+    while kj < kb.len() {
+        let k = kb[kj].clone()
+        if doc_a.parameters.lookup_str(k).is_none() {
+            pdiffs.push(ParamDiffEntry { name: k.clone(), old_value: Option<f64>.None, new_value: doc_b.parameters.lookup_str(k) })
+        }
+        kj += 1u64
+    }
+
+    let ca = cad_core.eval_pipeline.RebuildCache.new()
+    let cb = cad_core.eval_pipeline.RebuildCache.new()
+    let da_mut = doc_a.clone()
+    let db_mut = doc_b.clone()
+    let out_a = cad_core.eval_pipeline.evaluate_part_document_incremental(mut da_mut, mut ca)
+    let out_b = cad_core.eval_pipeline.evaluate_part_document_incremental(mut db_mut, mut cb)
+    let dv = out_b.solid_state.volume_mm3 - out_a.solid_state.volume_mm3
+    let dm = out_b.mass_grams - out_a.mass_grams
+    let sp_eq = if out_a.solid_state.mesh.indices.len() > 0u64 && out_b.solid_state.mesh.indices.len() > 0u64 {
+        meshes_spatially_equivalent(
+            out_a.solid_state.mesh.positions, out_a.solid_state.mesh.indices,
+            out_b.solid_state.mesh.positions, out_b.solid_state.mesh.indices,
+        )
+    } else {
+        dv.abs() < 1e-6
+    }
+    let ident = added.len() == 0u64 && removed.len() == 0u64 && modified.len() == 0u64 && pdiffs.len() == 0u64 && sp_eq
+    let dvs = cad_core.sha256.fmt_f64_fixed(dv, 2u64)
+    CadDiffReport {
+        doc_a_name: doc_a.name.clone(),
+        doc_b_name: doc_b.name.clone(),
+        features_added: added.clone(),
+        features_removed: removed.clone(),
+        features_modified: modified.clone(),
+        param_diffs: pdiffs.clone(),
+        volume_delta_mm3: dv,
+        mass_delta_grams: dm,
+        spatially_equivalent: sp_eq,
+        identical: ident,
+        summary_de: "CAD-Diff: +${added.len()} / -${removed.len()} / ~${modified.len()} Features, ${pdiffs.len()} Parameter, dV=${dvs} mm3",
+    }
+}
+
 /// Extrapolated inner-shell loft profile avoiding end-cap barrel kinks (`surfacing.rs`).
 @derive(std.Json)
 pub struct LoftInnerProfile {

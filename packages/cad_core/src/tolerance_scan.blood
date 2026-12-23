@@ -2457,3 +2457,43 @@ pub fn parse_calculix_frd(frd_text: str) -> CalculixFrdSummary {
         max_gap_opening_um: max_copen_um,
     }
 }
+
+/// Automatically suppresses cosmetic micro-fillets/chamfers below thresholds prior to FEM/CFD meshing (`defeature_for_simulation`).
+pub fn defeature_for_simulation(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    max_fillet_radius_mm: f64,
+    max_chamfer_mm: f64,
+) -> (cad_core.part_doc_full.PartDocumentFull, Vec<u32>) {
+    let out = doc.clone()
+    let suppressed_ids: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < out.features.len() {
+        if !out.features[i].suppressed {
+            let should_sup = match out.features[i].kind {
+                cad_core.part_doc_full.FeatureKindFull.Fillet { radius_mm, .. } => radius_mm <= max_fillet_radius_mm,
+                cad_core.part_doc_full.FeatureKindFull.Chamfer { distance_mm, .. } => distance_mm <= max_chamfer_mm,
+                cad_core.part_doc_full.FeatureKindFull.AsymmetricChamfer { dist1_mm, dist2_mm, .. } => max_f64(dist1_mm, dist2_mm) <= max_chamfer_mm,
+                cad_core.part_doc_full.FeatureKindFull.TextEngrave { .. } => true,
+                cad_core.part_doc_full.FeatureKindFull.Knurl { .. } => true,
+                _ => false,
+            }
+            if should_sup {
+                out.features[i].suppressed = true
+                suppressed_ids.push(out.features[i].id)
+            }
+        }
+        i += 1u64
+    }
+    (out, suppressed_ids)
+}
+
+/// Infers realistic `ScanLoadCase` operating parameters from an `AssemblyDocument`.
+pub fn infer_scan_params_from_assembly(asm: cad_core.assembly_doc.AssemblyDocument, spindle_rpm: f64) -> ScanLoadCase {
+    let lc = ScanLoadCase.default()
+    let mass_rep = cad_core.assembly_doc.compute_assembly_mass_and_inertia(asm)
+    lc.spindle_rpm = if spindle_rpm >= 0.0 { spindle_rpm } else { 6000.0 }
+    if mass_rep.total_mass_kg > 0.5 && lc.segment_count > 0u64 {
+        lc.segment_mass_kg = clamp_f64((mass_rep.total_mass_kg * 0.18) / lc.segment_count.to_f64(), 0.05, 5.0)
+    }
+    lc
+}

@@ -1409,3 +1409,241 @@ pub fn import_sketch_dxf(dxf_text: str) -> cad_sketch.sketch2d.Sketch2D {
     }
     sk
 }
+
+// ============================================================================
+// Phase 5 (v3.0): Remaining 1:1 Convenience & Conflict Diagnosis Helpers
+// (update_dimension_value, set_rectangle_dims, set_ellipse_dims,
+//  apply_named_dimensions, toggle_construction, analyze_conflicts,
+//  find_minimal_conflict_core)
+// ============================================================================
+
+/// Updates a numeric dimension constraint value (Distance / HorizontalDistance / VerticalDistance / Radius / Angle).
+pub fn update_dimension_value(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    constraint_id: u32,
+    new_value: f64,
+) -> bool {
+    if !std.f64.is_finite(new_value) { return false }
+    let i = 0u64
+    while i < sk.constraints.len() {
+        let c = sk.constraints[i]
+        if cad_sketch.sketch2d.SketchConstraint.id(c) == constraint_id {
+            match c {
+                cad_sketch.sketch2d.SketchConstraint.Distance { id, a, b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Distance { id: id, a: a, b: b, value: new_value }
+                    return true
+                }
+                cad_sketch.sketch2d.SketchConstraint.HorizontalDistance { id, a, b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.HorizontalDistance { id: id, a: a, b: b, value: new_value }
+                    return true
+                }
+                cad_sketch.sketch2d.SketchConstraint.VerticalDistance { id, a, b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.VerticalDistance { id: id, a: a, b: b, value: new_value }
+                    return true
+                }
+                cad_sketch.sketch2d.SketchConstraint.Radius { id, circle, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Radius { id: id, circle: circle, value: new_value }
+                    return true
+                }
+                cad_sketch.sketch2d.SketchConstraint.Angle { id, line_a, line_b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Angle { id: id, line_a: line_a, line_b: line_b, angle_deg: new_value }
+                    return true
+                }
+                _ => return false,
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resizes an axis-aligned constrained rectangle's width and height dimensions and solves transactionally.
+pub fn set_rectangle_dims(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    width_constraint_id: u32,
+    height_constraint_id: u32,
+    new_width: f64,
+    new_height: f64,
+) -> (bool, cad_sketch.sketch2d.SolveReport) {
+    let ok1 = update_dimension_value(mut sk, width_constraint_id, new_width)
+    let ok2 = update_dimension_value(mut sk, height_constraint_id, new_height)
+    if !ok1 || !ok2 {
+        let (_, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+        return (false, rep)
+    }
+    cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+}
+
+/// Updates an ellipse entity's semi-major and semi-minor axes `(rx, ry)`.
+pub fn set_ellipse_dims(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    ellipse_id: u32,
+    new_rx: f64,
+    new_ry: f64,
+) -> bool {
+    if !std.f64.is_finite(new_rx) || !std.f64.is_finite(new_ry) || new_rx <= 1e-6 || new_ry <= 1e-6 {
+        return false
+    }
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Ellipse { id, center, rotation_rad, construction, .. } => {
+                if id == ellipse_id {
+                    sk.entities[i] = cad_sketch.sketch2d.SketchEntity.Ellipse {
+                        id: id, center: center, rx: new_rx, ry: new_ry, rotation_rad: rotation_rad, construction: construction,
+                    }
+                    return true
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    false
+}
+
+@derive(std.Copy)
+pub struct NamedDimensionUpdate {
+    pub constraint_id: u32,
+    pub value: f64,
+}
+
+/// Applies a batch of dimension updates atomically and rolls back if the sketch fails to solve.
+pub fn apply_named_dimensions(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    updates: [NamedDimensionUpdate],
+) -> (bool, cad_sketch.sketch2d.SolveReport) {
+    let snapshot = sk.clone()
+    let i = 0u64
+    while i < updates.len() {
+        let _ = update_dimension_value(mut sk, updates[i].constraint_id, updates[i].value)
+        i += 1u64
+    }
+    let (ok, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+    if !ok {
+        sk = snapshot
+    }
+    (ok, rep)
+}
+
+/// Toggles the construction flag on a line, circle, arc, or ellipse entity by ID.
+pub fn toggle_construction(mut sk: cad_sketch.sketch2d.Sketch2D, entity_id: u32) -> Option<bool> {
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Line { id, start, end, construction } => {
+                if id == entity_id {
+                    let nv = !construction
+                    sk.entities[i] = cad_sketch.sketch2d.SketchEntity.Line { id: id, start: start, end: end, construction: nv }
+                    return Option.Some(nv)
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Circle { id, center, radius, construction } => {
+                if id == entity_id {
+                    let nv = !construction
+                    sk.entities[i] = cad_sketch.sketch2d.SketchEntity.Circle { id: id, center: center, radius: radius, construction: nv }
+                    return Option.Some(nv)
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Arc { id, center, start, end, ccw, construction } => {
+                if id == entity_id {
+                    let nv = !construction
+                    sk.entities[i] = cad_sketch.sketch2d.SketchEntity.Arc { id: id, center: center, start: start, end: end, ccw: ccw, construction: nv }
+                    return Option.Some(nv)
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Ellipse { id, center, rx, ry, rotation_rad, construction } => {
+                if id == entity_id {
+                    let nv = !construction
+                    sk.entities[i] = cad_sketch.sketch2d.SketchEntity.Ellipse { id: id, center: center, rx: rx, ry: ry, rotation_rad: rotation_rad, construction: nv }
+                    return Option.Some(nv)
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    Option<bool>.None
+}
+
+@derive(std.Json)
+pub struct ConflictDiagnostic {
+    pub has_conflict: bool,
+    pub max_residual: f64,
+    pub culprit_constraint_indices: Vec<u64>,
+    pub minimal_core_indices: Vec<u64>,
+    pub summary_de: str,
+}
+
+/// Identifies individual constraints whose removal restores sketch consistency (`analyze_conflicts`).
+pub fn analyze_conflicts(sk: cad_sketch.sketch2d.Sketch2D) -> ConflictDiagnostic {
+    let probe = sk.clone()
+    let (ok0, rep0) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut probe)
+    if ok0 && rep0.max_residual < 1e-4 {
+        return ConflictDiagnostic {
+            has_conflict: false,
+            max_residual: rep0.max_residual,
+            culprit_constraint_indices: Vec.new(),
+            minimal_core_indices: Vec.new(),
+            summary_de: "Skizze widerspruchsfrei geloest.",
+        }
+    }
+    let culprits: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < sk.constraints.len() {
+        let test_sk = sk.clone()
+        let next_c: Vec<cad_sketch.sketch2d.SketchConstraint> = Vec.with_capacity(sk.constraints.len())
+        let j = 0u64
+        while j < sk.constraints.len() {
+            if j != i { next_c.push(sk.constraints[j]) }
+            j += 1u64
+        }
+        test_sk.constraints = next_c
+        let (ok_i, rep_i) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut test_sk)
+        if ok_i && rep_i.max_residual < 1e-4 {
+            culprits.push(i)
+        }
+        i += 1u64
+    }
+    let core = find_minimal_conflict_core(sk)
+    ConflictDiagnostic {
+        has_conflict: true,
+        max_residual: rep0.max_residual,
+        culprit_constraint_indices: culprits.clone(),
+        minimal_core_indices: core.clone(),
+        summary_de: "Skizzenkonflikt erkannt (${culprits.len()} Einzel-Ausloeser, Minimal-Kern=${core.len()} Constraints).",
+    }
+}
+
+/// Deletion-based minimal unsatisfiable subset (MUS) extractor returning the minimal conflicting constraint indices.
+pub fn find_minimal_conflict_core(sk: cad_sketch.sketch2d.Sketch2D) -> Vec<u64> {
+    let active: Vec<u64> = Vec.with_capacity(sk.constraints.len())
+    let i = 0u64
+    while i < sk.constraints.len() { active.push(i); i += 1u64 }
+
+    let k = 0u64
+    while k < active.len() {
+        let test_sk = sk.clone()
+        let sub_c: Vec<cad_sketch.sketch2d.SketchConstraint> = Vec.with_capacity(active.len())
+        let m = 0u64
+        while m < active.len() {
+            if m != k { sub_c.push(sk.constraints[active[m]]) }
+            m += 1u64
+        }
+        test_sk.constraints = sub_c
+        let (ok, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut test_sk)
+        if !ok || rep.max_residual >= 1e-4 {
+            // Still conflicting without active[k] -> permanently drop active[k]
+            let next_act: Vec<u64> = Vec.with_capacity(active.len())
+            let r = 0u64
+            while r < active.len() {
+                if r != k { next_act.push(active[r]) }
+                r += 1u64
+            }
+            active = next_act
+        } else {
+            k += 1u64
+        }
+    }
+    active
+}
