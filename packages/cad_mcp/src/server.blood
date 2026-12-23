@@ -2,12 +2,18 @@ namespace cad_mcp.server
 
 // ============================================================================
 // Pure-Blood MCP (Model Context Protocol) JSON-RPC 2.0 Server Engine
-// 1:1 pure-logic port of crates/hainbuch-agent/src/mcp.rs + session.rs
+// 1:1 port of crates/hainbuch-agent/src/mcp.rs + session.rs
+// Features:
+// - 44 tools (all 36 canonical Rust MCP tools + 8 engineering tools) with typed JSON `inputSchema.properties`
+// - Live synchronized `PartDocument` + `PartDocumentFull` + incremental `RebuildCache`
+// - Inline MCP `image` content block (`image/png`, RFC 4648 Base64) for `cad_render_views`
+// - Sandboxed filesystem persistence (`std.sys.Fs` + `validate_sandboxed_cad_path`)
 // ============================================================================
 
 pub struct McpSession {
     pub doc: cad_core.document_featureworks.PartDocument
     pub doc_full: cad_core.part_doc_full.PartDocumentFull
+    pub rebuild_cache: cad_core.eval_pipeline.RebuildCache
     pub history: cad_core.history.UndoHistory<cad_core.document_featureworks.PartDocument>
     pub sketch: cad_sketch.sketch2d.Sketch2D
     pub assembly: cad_core.assembly_doc.AssemblyDocument
@@ -18,11 +24,71 @@ pub fn McpSession.new() -> McpSession {
     McpSession {
         doc: cad_core.document_featureworks.PartDocument.new("Part1", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
         doc_full: cad_core.part_doc_full.PartDocumentFull.new("Part1", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        rebuild_cache: cad_core.eval_pipeline.RebuildCache.new()
         history: cad_core.history.UndoHistory.new<cad_core.document_featureworks.PartDocument>()
         sketch: cad_sketch.sketch2d.Sketch2D.new()
         assembly: cad_core.assembly_doc.AssemblyDocument.empty("Assembly1")
         tool_calls_count: 0u64
     }
+}
+
+/// Evaluates the active session's parametric feature tree and returns the live 3D mesh & rebuild output.
+pub fn session_live_render_mesh(mut session: McpSession) -> (cad_mcp.render.RenderMeshInput, cad_core.eval_pipeline.RebuildOutput) {
+    cad_mcp.tools_ext.rebuild_session_mesh(mut session.doc_full, mut session.rebuild_cache, 80.0, 30.0, 60.0)
+}
+
+/// Persists the active part document JSON safely inside `sandbox_root` using `std.sys.Fs` and
+/// strict lexical path-traversal verification (`validate_sandboxed_cad_path`).
+pub fn save_session_to_sandboxed_file(
+    session: McpSession,
+    sandbox_root: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { cad_core.verify_security.SecurityError, std.sys.IoError } {
+    let full_path = "${sandbox_root}/${rel_path}"
+    let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("format", "hainbuch-cad-hcad-v3")
+    w.field_str("name", session.doc.name)
+    w.field_str("material", cad_core.materials.MaterialKind.name(session.doc.material))
+    w.field_u64("feature_count", session.doc.features.len())
+    w.field_u64("feature_count_full", session.doc_full.features.len())
+    w.field_str("content_hash", h.hex)
+    w.end_object()
+    let json_text = w.finish()
+    let bytes = std.bytes.of_str(json_text)
+    cad_core.verify_security.validate_sandboxed_cad_path(full_path, sandbox_root, bytes.len())?
+    let parent_dir = try {
+        std.path.parent(full_path)?
+    } catch {
+        std.NotFound => sandbox_root.clone()
+    }
+    if !parent_dir.is_empty() {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    std.sys.Fs.write(full_path, bytes)?
+    full_path
+}
+
+/// Loads a saved `.hcad` JSON file safely from inside `sandbox_root` into the active `McpSession`.
+pub fn load_session_from_sandboxed_file(
+    mut session: McpSession,
+    sandbox_root: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { cad_core.verify_security.SecurityError, std.sys.IoError, std.Malformed } {
+    let full_path = "${sandbox_root}/${rel_path}"
+    cad_core.verify_security.validate_sandboxed_cad_path(full_path, sandbox_root, 1024u64)?
+    let text = std.sys.Fs.read_text(full_path)?
+    let bytes = std.bytes.of_str(text)
+    cad_core.verify_security.validate_sandboxed_cad_path(full_path, sandbox_root, bytes.len())?
+    let cur = std.json.Cursor.new(bytes)
+    let loaded_name = c_str_or(cur, "name", "LoadedPart")
+    let mat_s = c_str_or(cur, "material", "AlloySteel42CrMo4")
+    let mat = parse_material_name(mat_s)
+    session.doc = cad_core.document_featureworks.PartDocument.new(loaded_name, mat)
+    session.doc_full = cad_core.part_doc_full.PartDocumentFull.new(loaded_name, mat)
+    session.rebuild_cache = cad_core.eval_pipeline.RebuildCache.new()
+    loaded_name
 }
 
 fn parse_material_name(name: str) -> cad_core.materials.MaterialKind {
@@ -73,17 +139,30 @@ fn build_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
     b.into_str_lossy()
 }
 
-fn wrap_tool_result(payload_json: str, is_error: bool) -> str {
-    let w = std.json.Writer.new()
+fn wrap_tool_result_rich(outcome: cad_mcp.tools_ext.ToolCallOutcome) -> str {
+    let cap = outcome.payload_json.len() + 128u64
+    let w = std.json.Writer.with_capacity(cap)
     w.begin_object()
     w.key("content")
     w.begin_array()
     w.begin_object()
     w.field_str("type", "text")
-    w.field_str("text", payload_json)
+    w.field_str("text", outcome.payload_json)
     w.end_object()
+    match outcome.image_base64_png {
+        Option.Some(b64) => {
+            if !b64.is_empty() {
+                w.begin_object()
+                w.field_str("type", "image")
+                w.field_str("mimeType", "image/png")
+                w.field_str("data", b64)
+                w.end_object()
+            }
+        }
+        Option.None => {}
+    }
     w.end_array()
-    w.field_bool("isError", is_error)
+    w.field_bool("isError", outcome.is_error)
     w.end_object()
     w.finish()
 }
@@ -97,7 +176,23 @@ fn error_payload_json(msg: str) -> str {
     w.finish()
 }
 
-fn push_tool_def(mut w: std.json.Writer, name: str, desc: str) {
+struct SchemaProp {
+    name: str,
+    json_type: str,
+    description: str,
+}
+
+fn sp(name: str, json_type: str, description: str) -> SchemaProp {
+    SchemaProp { name: name.clone(), json_type: json_type.clone(), description: description.clone() }
+}
+
+fn push_tool_schema(
+    mut w: std.json.Writer,
+    name: str,
+    desc: str,
+    props: Vec<SchemaProp>,
+    required: Vec<str>,
+) {
     w.begin_object()
     w.field_str("name", name)
     w.field_str("description", desc)
@@ -106,64 +201,247 @@ fn push_tool_def(mut w: std.json.Writer, name: str, desc: str) {
     w.field_str("type", "object")
     w.key("properties")
     w.begin_object()
+    let i = 0u64
+    while i < props.len() {
+        let p = props[i]
+        w.key(p.name)
+        w.begin_object()
+        w.field_str("type", p.json_type)
+        w.field_str("description", p.description)
+        w.end_object()
+        i += 1u64
+    }
     w.end_object()
+    if required.len() > 0u64 {
+        w.key("required")
+        w.begin_array()
+        let r = 0u64
+        while r < required.len() {
+            w.str(required[r])
+            r += 1u64
+        }
+        w.end_array()
+    }
     w.end_object()
     w.end_object()
 }
 
 /// Returns the complete MCP `tools/list` result payload covering ALL 36 canonical Rust Hainbuch CAD
-/// MCP tools + 8 pure-Blood engineering helper tools (44 total).
+/// MCP tools + 8 pure-Blood engineering helper tools (44 total) with typed JSON `inputSchema.properties`.
 pub fn list_mcp_tools_json() -> str {
-    let w = std.json.Writer.with_capacity(8192u64)
+    let w = std.json.Writer.with_capacity(24576u64)
     w.begin_object()
     w.key("tools")
     w.begin_array()
+    let no_req: Vec<str> = Vec.new()
+
     // 36 canonical Rust MCP tools (100% parity with crates/hainbuch-agent/src/mcp.rs)
-    push_tool_def(mut w, "cad_new_part", "Create a new parametric PartDocument and reset undo history.")
-    push_tool_def(mut w, "cad_open", "Open a parametric part or assembly document into the active session.")
-    push_tool_def(mut w, "cad_save", "Save active part state with SHA-256 .hcproj manifest integrity.")
-    push_tool_def(mut w, "cad_get_state", "Inspect active PartDocument features, parameters, SHA-256 fingerprint, undo depth, and sketch state.")
-    push_tool_def(mut w, "cad_inspect_topology", "Inspect B-Rep solid/face/edge topology, volume, and surface area.")
-    push_tool_def(mut w, "cad_add_ref_plane", "Add an offset reference plane feature.")
-    push_tool_def(mut w, "cad_add_sketch", "Build and transactionally solve a constrained 2D sketch on a plane.")
-    push_tool_def(mut w, "cad_edit_sketch", "Apply 2D sketch operations (slot, polygon, arc, offset, mirror, DXF export).")
-    push_tool_def(mut w, "cad_add_feature", "Add a parametric feature (extrude_boss, extrude_cut, fillet, chamfer, shell) with undo snapshot.")
-    push_tool_def(mut w, "cad_edit_feature", "Edit an existing feature parameter or suppression state with undo snapshot.")
-    push_tool_def(mut w, "cad_set_parameter", "Define/update a global parametric equation and evaluate the parameter DAG.")
-    push_tool_def(mut w, "cad_undo_redo", "Undo or redo the last PartDocument mutation.")
-    push_tool_def(mut w, "cad_measure", "Measure mass properties and run BVH CMM point-cloud deviation inspection.")
-    push_tool_def(mut w, "cad_dfm_check", "Run DFM wall-thickness and 3-state ISO 1101 B-Rep GD&T verification.")
-    push_tool_def(mut w, "cad_render_views", "Render 3D CAD views (Quad/Iso/Front/Top/Right) to pure-Blood PNG + Base64.")
-    push_tool_def(mut w, "cad_run_fem", "Run 3D Tet10/Hex8 structural FEM with 6-DOF equilibrium verification.")
-    push_tool_def(mut w, "cad_assembly_run", "Build/solve 6-DOF assembly mates, Steiner inertia, rigid groups, and URDF XML.")
-    push_tool_def(mut w, "cad_cam_generate", "Generate multi-OP 2.5D/3-Axis/5-Axis CNC CAM program with drop-cutter gouge & kinematics checks.")
-    push_tool_def(mut w, "cad_drawing_annotate", "Add ISO 1101 PMI GD&T callouts and datum references to active drawing/part.")
-    push_tool_def(mut w, "cad_generate_drawing", "Generate 4-view HLR 2D engineering drawing with ISO SVG, multi-layer DXF, and native PDF 1.4.")
-    push_tool_def(mut w, "cad_export", "Export model to 3MF, PDF 1.4, or ROS/MuJoCo URDF XML.")
-    push_tool_def(mut w, "cad_featureworks", "Automatically recognize holes, fillets, and chamfers from B-Rep face descriptors.")
-    push_tool_def(mut w, "cad_design_table", "Import/export parametric CSV configuration design tables.")
-    push_tool_def(mut w, "cad_modal_analysis", "Run 3D HRZ Tet10 Shift-Invert Subspace Iteration natural-frequency modal analysis.")
-    push_tool_def(mut w, "cad_motion_study", "Run multi-step assembly kinematic motion study with BVH interference & minimum clearance.")
-    push_tool_def(mut w, "cad_direct_edit", "Apply direct B-Rep editing features (move_face, delete_face, deep_heal).")
-    push_tool_def(mut w, "cad_sheet_metal", "Compute DIN 6935 bend allowances, flange collision check, flat pattern area, DXF & SVG export.")
-    push_tool_def(mut w, "cad_toolbox", "Query DIN 912/933/934/125/7/625 standard parts and exact analytical volumes.")
-    push_tool_def(mut w, "cad_iso286_fit", "Evaluate ISO 286-1/2 hole/shaft tolerance pair (clearances, interferences, fit class).")
-    push_tool_def(mut w, "cad_diff_models", "Compare two 3D models via surface moments and spatial equivalence.")
-    push_tool_def(mut w, "cad_convert_sheet_metal", "Convert solid sheet parameters into DIN 6935 sheet-metal flat pattern.")
-    push_tool_def(mut w, "cad_plan_engineering_design", "Synthesize precision flange design parameters from outer diameter, bore, bolt count, and material.")
-    push_tool_def(mut w, "cad_verify_engineering", "Run multi-criterion engineering verification gate and emit tamper-evident SHA-256 certificate.")
-    push_tool_def(mut w, "cad_tolerance_scan", "Run Halton quasi-Monte-Carlo 360-deg elastic vs rigid chuck tolerance sensitivity scan.")
-    push_tool_def(mut w, "cad_openfoam_cfd", "Evaluate strict KSS coolant hydraulic losses, conservation error, chip ingress, and windage.")
-    push_tool_def(mut w, "cad_optimize_part", "Run closed-loop 2-plane ISO 1940-1 balance optimization or symmetric KSS channel planning.")
-    // Additional pure-Blood direct domain tools
-    push_tool_def(mut w, "cad_preflight_rebuild", "Run DAG cycle-blocking and parameter-binding preflight rebuild verification.")
-    push_tool_def(mut w, "cad_thread_fit", "Evaluate ISO 965-1 metric thread limits or external/internal mating clearance.")
-    push_tool_def(mut w, "cad_clamping", "Compute nonlinear chuck clamping operating envelope (wedge, Lame, centrifugal, thermal, uncertainty).")
-    push_tool_def(mut w, "cad_rotordynamics", "Compute gyroscopic Campbell diagram, damped forward/backward whirl, and critical speed margins.")
-    push_tool_def(mut w, "cad_pipe_routing", "Compute DIN 2605 3D pipe centerline and CNC YBC bend schedule.")
-    push_tool_def(mut w, "cad_weldment_cut_list", "Compute EN structural profile mitered weldment frame saw cut list.")
-    push_tool_def(mut w, "cad_sketch_solve", "Build and transactionally solve a constrained 2D sketch with Dual-AD LM and branch preservation.")
-    push_tool_def(mut w, "cad_cam_postprocess", "Generate and cross-dialect validate CNC NC code (Fanuc, Siemens 840D, Heidenhain TNC 640).")
+    push_tool_schema(mut w, "cad_new_part", "Create a new parametric PartDocument and reset undo history.", [
+        sp("name", "string", "Part name"),
+        sp("material", "string", "MaterialKind (AlloySteel42CrMo4, Aluminum6061, Stainless304, TitaniumTi6Al4V, BrassCuZn39Pb3, PomDelrin, Inconel718)"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_open", "Open a parametric part or assembly document into the active session.", [
+        sp("path", "string", "Sandboxed relative path to .hcad / .hcproj / .step file"),
+        sp("name", "string", "Override document name"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_save", "Save active part state with SHA-256 .hcproj manifest integrity.", [
+        sp("path", "string", "Sandboxed relative target path (e.g. parts/flange.hcad)"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_get_state", "Inspect active PartDocument features, parameters, SHA-256 fingerprint, undo depth, and sketch state.", Vec.new(), no_req)
+    push_tool_schema(mut w, "cad_inspect_topology", "Inspect live B-Rep solid/face/edge topology, volume, surface area, and bounding box.", [
+        sp("length_mm", "number", "Fallback X length in mm if document has no solid yet"),
+        sp("height_mm", "number", "Fallback Y height in mm if document has no solid yet"),
+        sp("width_mm", "number", "Fallback Z width in mm if document has no solid yet"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_add_ref_plane", "Add an offset reference plane feature.", [
+        sp("name", "string", "Reference plane name"),
+        sp("base", "string", "Base plane: top, front, or right"),
+        sp("offset_mm", "number", "Offset distance in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_add_sketch", "Build and transactionally solve a constrained 2D sketch on a plane.", [
+        sp("name", "string", "Sketch feature name"),
+        sp("shape", "string", "Profile shape: rect or circle"),
+        sp("width_mm", "number", "Rectangle width in mm"),
+        sp("height_mm", "number", "Rectangle height in mm"),
+        sp("radius_mm", "number", "Circle radius in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_edit_sketch", "Apply 2D sketch operations (slot, polygon, offset, mirror, dxf).", [
+        sp("operation", "string", "Operation: slot, polygon, offset, mirror, or dxf"),
+        sp("length_mm", "number", "Slot center-to-center length in mm"),
+        sp("radius_mm", "number", "Slot or polygon radius in mm"),
+        sp("sides", "integer", "Number of polygon sides"),
+        sp("distance_mm", "number", "Offset distance in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_add_feature", "Add a parametric feature (extrude_boss, extrude_cut, hole_wizard, circular_hole_pattern, fillet, chamfer, shell) with undo snapshot.", [
+        sp("kind", "string", "Feature kind: extrude_boss, extrude_cut, hole_wizard, circular_hole_pattern, fillet, chamfer, shell"),
+        sp("name", "string", "Feature name"),
+        sp("value_mm", "number", "Primary dimension (depth_mm, radius_mm, distance_mm, thickness_mm, or diameter_mm)"),
+        sp("depth_mm", "number", "Hole depth in mm for hole_wizard / circular_hole_pattern"),
+        sp("bolt_circle_dia_mm", "number", "Bolt circle diameter in mm for circular_hole_pattern"),
+        sp("count", "integer", "Hole count for circular_hole_pattern"),
+        sp("x_mm", "number", "Hole center X in mm"),
+        sp("y_mm", "number", "Hole center Z/Y in mm"),
+    ], ["kind"])
+    push_tool_schema(mut w, "cad_edit_feature", "Edit an existing feature parameter or suppression state with undo snapshot.", [
+        sp("feature_id", "integer", "Target feature ID"),
+        sp("field", "string", "Field name (depth_mm, radius_mm, distance_mm, thickness_mm, diameter_mm)"),
+        sp("value_mm", "number", "New numeric value in mm"),
+        sp("set_suppressed", "boolean", "Whether to update suppression state"),
+        sp("suppressed", "boolean", "Target suppression boolean"),
+    ], ["feature_id"])
+    push_tool_schema(mut w, "cad_set_parameter", "Define/update a global parametric equation and evaluate the parameter DAG.", [
+        sp("name", "string", "Parameter identifier"),
+        sp("expression", "string", "Mathematical formula expression (e.g. '65.0 * 2.0')"),
+    ], ["name", "expression"])
+    push_tool_schema(mut w, "cad_undo_redo", "Undo or redo the last PartDocument mutation.", [
+        sp("action", "string", "Action: undo or redo"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_measure", "Measure live mass properties and run BVH CMM point-cloud deviation inspection.", [
+        sp("cmm_csv", "string", "Optional x,y,z CSV point cloud to inspect against active part"),
+        sp("tolerance_mm", "number", "Pass/fail tolerance band in mm"),
+        sp("align_icp", "boolean", "Run point-to-plane ICP registration before deviation check"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_dfm_check", "Run DFM wall-thickness and 3-state ISO 1101 B-Rep GD&T verification on live faces.", [
+        sp("min_wall_mm", "number", "Minimum allowable wall thickness threshold in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_render_views", "Render live 3D CAD views (Quad/Iso/Front/Top/Right/Section) to pure-Blood PNG with inline MCP image block.", [
+        sp("preset", "string", "View preset: quad, iso, front, back, top, bottom, right, left, section_z, section_x"),
+        sp("width", "integer", "Output image width in pixels"),
+        sp("height", "integer", "Output image height in pixels"),
+        sp("ssaa", "boolean", "Enable 2x2 supersampling anti-aliasing"),
+        sp("annotate_ids", "boolean", "Draw visible F<id> B-Rep face-ID badges on rendered faces"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_run_fem", "Run 3D Tet10/Hex8 structural FEM with 6-DOF equilibrium verification.", [
+        sp("element", "string", "Finite element type: tet10 or hex8"),
+        sp("force_n", "number", "Applied transverse load in Newtons"),
+        sp("length_mm", "number", "Optional override X dimension in mm"),
+        sp("height_mm", "number", "Optional override Y dimension in mm"),
+        sp("width_mm", "number", "Optional override Z dimension in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_assembly_run", "Build/solve 6-DOF assembly mates, Steiner inertia, rigid groups, and URDF XML.", [
+        sp("load_sample", "boolean", "Load reference Hainbuch TOPlus chuck assembly"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_cam_generate", "Generate multi-OP 2.5D/3-Axis/5-Axis CNC CAM program with drop-cutter gouge & kinematics checks.", [
+        sp("postprocessor", "string", "Controller dialect: fanuc, siemens, or heidenhain"),
+        sp("adaptive_trochoidal", "boolean", "Enable OP2B adaptive trochoidal pocket clearing + Tri-Dexel verification"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_drawing_annotate", "Add ISO 1101 PMI GD&T callouts and datum references to active drawing/part.", [
+        sp("tolerance_mm", "number", "Geometric tolerance zone width in mm"),
+        sp("datum", "string", "Primary datum letter (e.g. A)"),
+        sp("note", "string", "Annotation label"),
+        sp("face_id", "integer", "Optional explicit target B-Rep face ID"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_generate_drawing", "Generate 4-view HLR 2D engineering drawing with ISO SVG, multi-layer DXF, and native PDF 1.4.", [
+        sp("length_mm", "number", "Fallback X length in mm if document is empty"),
+        sp("height_mm", "number", "Fallback Y height in mm if document is empty"),
+        sp("width_mm", "number", "Fallback Z width in mm if document is empty"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_export", "Export live model to 3MF, PDF 1.4, DXF, or ROS/MuJoCo URDF XML.", [
+        sp("format", "string", "Export format: 3mf, pdf, dxf, or urdf"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_featureworks", "Automatically recognize holes, fillets, and chamfers from live evaluated B-Rep face descriptors.", Vec.new(), no_req)
+    push_tool_schema(mut w, "cad_design_table", "Import/export parametric CSV configuration design tables.", [
+        sp("csv", "string", "CSV configuration table with header row"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_modal_analysis", "Run 3D HRZ Tet10 Shift-Invert Subspace Iteration natural-frequency modal analysis.", [
+        sp("num_modes", "integer", "Number of lowest eigenmodes to extract"),
+        sp("length_mm", "number", "Beam X length in mm"),
+        sp("height_mm", "number", "Beam Y height in mm"),
+        sp("width_mm", "number", "Beam Z width in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_motion_study", "Run multi-step assembly kinematic motion study with BVH interference & minimum clearance.", [
+        sp("steps", "integer", "Number of kinematic motion steps"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_direct_edit", "Apply direct B-Rep editing features (move_face, delete_face, deep_heal).", [
+        sp("operation", "string", "Direct edit operation: move_face, delete_face, or deep_heal"),
+        sp("face_id", "integer", "Target B-Rep face ID"),
+        sp("offset_mm", "number", "Face offset distance in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_sheet_metal", "Compute DIN 6935 bend allowances, flange collision check, flat pattern area, DXF & SVG export.", [
+        sp("thickness_mm", "number", "Sheet thickness in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_toolbox", "Query DIN 912/933/934/125/7/625 standard parts and exact analytical volumes.", [
+        sp("family", "string", "Standard family: din912, din933, din934, din125, or din625"),
+        sp("metric_size", "integer", "Nominal metric thread size M (e.g. 8 for M8)"),
+        sp("length_mm", "number", "Screw/bolt nominal length in mm"),
+        sp("bearing_code", "string", "DIN 625 bearing code (e.g. 6204)"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_iso286_fit", "Evaluate ISO 286-1/2 hole/shaft tolerance pair (clearances, interferences, fit class).", [
+        sp("nominal_mm", "number", "Nominal diameter in mm (1..3150)"),
+        sp("hole", "string", "Hole tolerance class (e.g. H7)"),
+        sp("shaft", "string", "Shaft tolerance class (e.g. g6)"),
+    ], ["nominal_mm", "hole", "shaft"])
+    push_tool_schema(mut w, "cad_diff_models", "Compare live part mesh against reference dimensions via surface moments and spatial equivalence.", [
+        sp("lx1_mm", "number", "Fallback model A X length in mm"),
+        sp("lx2_mm", "number", "Comparison model B X length in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_convert_sheet_metal", "Convert solid sheet parameters into DIN 6935 sheet-metal flat pattern.", [
+        sp("thickness_mm", "number", "Sheet thickness in mm"),
+        sp("bend_radius_mm", "number", "Internal bend radius in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_plan_engineering_design", "Synthesize precision flange design parameters from outer diameter, bore, bolt count, and material.", [
+        sp("part_name", "string", "Target part name"),
+        sp("outer_diameter_mm", "number", "Outer diameter in mm"),
+        sp("bore_diameter_mm", "number", "Center bore diameter in mm"),
+        sp("thickness_mm", "number", "Flange thickness in mm"),
+        sp("bolt_count", "integer", "Number of mounting bolts"),
+        sp("bolt_circle_dia_mm", "number", "Bolt circle diameter in mm"),
+        sp("bolt_diameter_mm", "number", "Bolt hole diameter in mm"),
+        sp("target_safety_factor", "number", "Minimum structural safety factor"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_verify_engineering", "Run multi-criterion engineering verification gate on live evaluated solid and emit SHA-256 certificate.", [
+        sp("min_wall_mm", "number", "Measured minimum wall thickness in mm"),
+        sp("mesh_watertight", "boolean", "Watertight mesh assertion"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_tolerance_scan", "Run Halton quasi-Monte-Carlo 360-deg elastic vs rigid chuck tolerance sensitivity scan.", [
+        sp("spindle_rpm", "number", "Spindle operating speed in RPM"),
+        sp("samples", "integer", "Number of Halton QMC samples"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_openfoam_cfd", "Evaluate strict KSS coolant hydraulic losses, conservation error, chip ingress, and windage.", [
+        sp("spindle_rpm", "number", "Spindle speed in RPM"),
+        sp("supply_pressure_bar", "number", "Coolant supply pressure in bar"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_optimize_part", "Run closed-loop 2-plane ISO 1940-1 balance optimization or symmetric KSS channel planning on live part.", [
+        sp("mode", "string", "Optimization mode: balance or kss"),
+        sp("rpm", "number", "Operating speed in RPM for ISO 1940-1 balance grade"),
+        sp("count", "integer", "Number of KSS flush channels"),
+        sp("dia_mm", "number", "KSS channel diameter in mm"),
+        sp("bcd_mm", "number", "KSS bolt circle diameter in mm"),
+        sp("depth_mm", "number", "KSS channel depth in mm"),
+    ], no_req)
+
+    // Additional pure-Blood direct domain tools (8 tools -> 44 total)
+    push_tool_schema(mut w, "cad_preflight_rebuild", "Run DAG cycle-blocking and parameter-binding preflight rebuild verification.", Vec.new(), no_req)
+    push_tool_schema(mut w, "cad_thread_fit", "Evaluate ISO 965-1 metric thread limits or external/internal mating clearance.", [
+        sp("external", "string", "External thread spec (e.g. M10-6g)"),
+        sp("internal", "string", "Internal thread spec (e.g. M10-6H)"),
+    ], ["external", "internal"])
+    push_tool_schema(mut w, "cad_clamping", "Compute nonlinear chuck clamping operating envelope (wedge, Lame, centrifugal, thermal, uncertainty).", [
+        sp("operating_rpm", "number", "Operating spindle speed in RPM"),
+        sp("axial_draw_force_n", "number", "Drawtube axial pull force in Newtons"),
+        sp("workpiece_od_mm", "number", "Workpiece outer diameter in mm"),
+        sp("workpiece_id_mm", "number", "Workpiece inner bore diameter in mm (0 for solid bar)"),
+        sp("cutting_torque_nm", "number", "Cutting torque in Nm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_rotordynamics", "Compute gyroscopic Campbell diagram, damped forward/backward whirl, and critical speed margins.", [
+        sp("operating_rpm", "number", "Operating spindle speed in RPM"),
+        sp("max_rpm", "number", "Maximum sweep speed in RPM"),
+        sp("rotor_od_mm", "number", "Rotor outer diameter in mm"),
+        sp("rotor_length_mm", "number", "Rotor axial length in mm"),
+        sp("density_g_cm3", "number", "Material density in g/cm3"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_pipe_routing", "Compute DIN 2605 3D pipe centerline and CNC YBC bend schedule.", Vec.new(), no_req)
+    push_tool_schema(mut w, "cad_weldment_cut_list", "Compute EN structural profile mitered weldment frame saw cut list.", [
+        sp("density_kg_m3", "number", "Material density in kg/m3"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_sketch_solve", "Build and transactionally solve a constrained 2D sketch with Dual-AD LM and branch preservation.", [
+        sp("width_mm", "number", "Rectangle width in mm"),
+        sp("height_mm", "number", "Rectangle height in mm"),
+    ], no_req)
+    push_tool_schema(mut w, "cad_cam_postprocess", "Generate and cross-dialect validate CNC NC code (Fanuc, Siemens 840D, Heidenhain TNC 640).", [
+        sp("postprocessor", "string", "Controller dialect: fanuc, siemens, or heidenhain"),
+    ], no_req)
+
     w.end_array()
     w.end_object()
     w.finish()
@@ -216,7 +494,20 @@ fn make_cylinder_mass_inertia(dia_mm: f64, len_mm: f64) -> (cad_core.materials.M
     (mp, inertia)
 }
 
-fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cursor) -> (str, bool) {
+fn find_latest_sketch_id(doc_full: cad_core.part_doc_full.PartDocumentFull) -> u32 {
+    let i = doc_full.features.len()
+    while i > 0u64 {
+        i -= 1u64
+        match doc_full.features[i].kind {
+            cad_core.part_doc_full.FeatureKindFull.Sketch { .. } => return doc_full.features[i].id,
+            cad_core.part_doc_full.FeatureKindFull.SketchOnFace { .. } => return doc_full.features[i].id,
+            _ => {}
+        }
+    }
+    0u32
+}
+
+fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cursor) -> cad_mcp.tools_ext.ToolCallOutcome {
     session.tool_calls_count = session.tool_calls_count + 1u64
 
     if tool_name == "cad_new_part" {
@@ -224,6 +515,8 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let mat_str = c_str_or(args, "material", "AlloySteel42CrMo4")
         let mat = parse_material_name(mat_str)
         session.doc = cad_core.document_featureworks.PartDocument.new(name, mat)
+        session.doc_full = cad_core.part_doc_full.PartDocumentFull.new(name, mat)
+        session.rebuild_cache = cad_core.eval_pipeline.RebuildCache.new()
         session.history = cad_core.history.UndoHistory.new<cad_core.document_featureworks.PartDocument>()
         session.sketch = cad_sketch.sketch2d.Sketch2D.new()
         let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
@@ -233,25 +526,29 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_str("part_name", session.doc.name)
         w.field_str("content_hash", h.hex)
         w.end_object()
-        return (w.finish(), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
     }
 
     if tool_name == "cad_get_state" {
         let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let (_rm, out) = session_live_render_mesh(mut session)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("part_name", session.doc.name)
         w.field_u64("feature_count", session.doc.features.len())
+        w.field_u64("feature_count_full", session.doc_full.features.len())
         w.field_u64("parameter_count", session.doc.parameters.len())
         w.field_u64("undo_depth", cad_core.history.UndoHistory.undo_len(session.history))
         w.field_u64("redo_depth", cad_core.history.UndoHistory.redo_len(session.history))
         w.field_u64("sketch_entities", session.sketch.entities.len())
         w.field_u64("sketch_constraints", session.sketch.constraints.len())
+        w.field_f64("live_volume_mm3", out.solid_state.volume_mm3)
+        w.field_f64("live_mass_grams", out.mass_grams)
         w.field_u64("tool_calls_count", session.tool_calls_count)
         w.field_str("content_hash", h.hex)
         w.end_object()
-        return (w.finish(), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
     }
 
     if tool_name == "cad_add_feature" {
@@ -259,9 +556,11 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let name = c_str_or(args, "name", "Feature")
         let val = c_f64_or(args, "value_mm", 10.0)
         if !val.is_finite() || val <= 0.0 {
-            return (error_payload_json("value_mm must be finite and > 0"), true)
+            return cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json("value_mm must be finite and > 0"), true)
         }
         cad_core.history.UndoHistory.push(mut session.history, session.doc.clone())
+        let sk_id = find_latest_sketch_id(session.doc_full)
+        let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
         let kind = if kind_s == "extrude_cut" {
             cad_core.document_featureworks.FeatureKind.ExtrudeCut { depth_mm: val, through_all: false }
         } else if kind_s == "fillet" {
@@ -273,6 +572,31 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         } else {
             cad_core.document_featureworks.FeatureKind.ExtrudeBoss { depth_mm: val, midplane: false }
         }
+        let kind_full = if kind_s == "extrude_cut" {
+            cad_core.part_doc_full.FeatureKindFull.ExtrudeCut { sketch_id: sk_id, depth_mm: val, through_all: false, symmetric: false, reverse: false }
+        } else if kind_s == "fillet" {
+            cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids: [1u32], radius_mm: val, radius_end_mm: Option<f64>.None }
+        } else if kind_s == "chamfer" {
+            cad_core.part_doc_full.FeatureKindFull.Chamfer { edge_ids: [1u32], distance_mm: val }
+        } else if kind_s == "shell" {
+            cad_core.part_doc_full.FeatureKindFull.Shell { remove_face_ids: [1u32], thickness_mm: val, face_thickness_overrides: Vec.new() }
+        } else if kind_s == "hole_wizard" {
+            cad_core.part_doc_full.FeatureKindFull.HoleWizard {
+                plane: p_top, x_mm: c_f64_or(args, "x_mm", 0.0), y_mm: c_f64_or(args, "y_mm", 0.0),
+                diameter_mm: val, depth_mm: c_f64_or(args, "depth_mm", 20.0), through_all: c_bool_or(args, "through_all", true),
+                counterbore_dia_mm: 0.0, counterbore_depth_mm: 0.0, thread_designation: Option<str>.None,
+                countersink_dia_mm: 0.0, countersink_angle_deg: 90.0, modeled_thread_3d: false,
+            }
+        } else if kind_s == "circular_hole_pattern" {
+            cad_core.part_doc_full.FeatureKindFull.CircularHolePattern {
+                plane: p_top, bolt_circle_dia_mm: c_f64_or(args, "bolt_circle_dia_mm", 40.0),
+                hole_dia_mm: val, count: c_u64_or(args, "count", 6u64).to_u32(), start_angle_deg: 0.0,
+                depth_mm: c_f64_or(args, "depth_mm", 20.0), through_all: true,
+            }
+        } else {
+            cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: sk_id, depth_mm: val, symmetric: false, reverse: false }
+        }
+
         let parents = Vec.new<u32>()
         let feats = session.doc.features.clone()
         if !feats.is_empty() {
@@ -282,27 +606,33 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             }
         }
         let fid = cad_core.document_featureworks.PartDocument.add_feature(mut session.doc, name, parents, kind)
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(mut session.doc_full, name, kind_full)
+        let (_rm, out) = session_live_render_mesh(mut session)
         let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_u64("feature_id", fid.to_u64())
         w.field_u64("feature_count", session.doc.features.len())
+        w.field_f64("live_volume_mm3", out.solid_state.volume_mm3)
+        w.field_f64("live_mass_grams", out.mass_grams)
+        w.field_u64("diagnostics", out.diagnostics.len())
         w.field_str("content_hash", h.hex)
         w.end_object()
-        return (w.finish(), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
     }
 
     if tool_name == "cad_set_parameter" {
         let pname = c_str_or(args, "name", "")
         let expr = c_str_or(args, "expression", "")
         if pname.is_empty() || expr.is_empty() {
-            return (error_payload_json("name and expression are required"), true)
+            return cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json("name and expression are required"), true)
         }
         return try {
             let resolved_val = cad_core.params.eval_expression(expr, session.doc.parameters)?
             cad_core.history.UndoHistory.push(mut session.history, session.doc.clone())
             session.doc.parameters.insert(pname.clone(), resolved_val)
+            session.doc_full.parameters.insert(pname.clone(), resolved_val)
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_bool("ok", true)
@@ -310,9 +640,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             w.field_f64("value", resolved_val)
             w.field_u64("parameter_count", session.doc.parameters.len())
             w.end_object()
-            (w.finish(), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
         } catch {
-            e => (error_payload_json("Parameter error: ${e.message_de()}"), true)
+            e => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json("Parameter error: ${e.message_de()}"), true)
         }
     }
 
@@ -343,7 +673,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_bool("changed", changed)
         w.field_u64("feature_count", session.doc.features.len())
         w.end_object()
-        return (w.finish(), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
     }
 
     if tool_name == "cad_preflight_rebuild" {
@@ -356,7 +686,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_u64("topo_order_len", rep.topo_order.len())
         w.field_u64("diagnostic_count", rep.diagnostics.len())
         w.end_object()
-        return (w.finish(), rep.blocked)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), rep.blocked)
     }
 
     if tool_name == "cad_iso286_fit" {
@@ -365,9 +695,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let shaft = c_str_or(args, "shaft", "g6")
         return try {
             let fit = cad_core.iso286.evaluate_fit_pair(nom, hole, shaft)?
-            (std.json.encode(fit), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(fit), false)
         } catch {
-            cad_core.iso286.Iso286Error { message } => (error_payload_json(message), true)
+            cad_core.iso286.Iso286Error { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -376,9 +706,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let int_s = c_str_or(args, "internal", "M10-6H")
         return try {
             let rep = cad_core.threads.check_iso965_thread_fit(ext, int_s)?
-            (std.json.encode(rep), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
         } catch {
-            cad_core.threads.ThreadError { message } => (error_payload_json(message), true)
+            cad_core.threads.ThreadError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -391,9 +721,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         cfg.cutting_torque_nm = c_f64_or(args, "cutting_torque_nm", cfg.cutting_torque_nm)
         return try {
             let rep = cad_core.clamping.analyze_clamping_system(cfg)?
-            (std.json.encode(rep), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
         } catch {
-            cad_core.clamping.ClampingError { message } => (error_payload_json(message), true)
+            cad_core.clamping.ClampingError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -406,7 +736,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let density = c_f64_or(args, "density_g_cm3", 7.85)
         let (mp, inertia) = make_cylinder_mass_inertia(dia, len)
         let rep = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg)
-        return (std.json.encode(rep), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
     }
 
     if tool_name == "cad_openfoam_cfd" {
@@ -415,9 +745,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         cfg.supply_pressure_bar = c_f64_or(args, "supply_pressure_bar", cfg.supply_pressure_bar)
         return try {
             let rep = cad_core.openfoam.compute_kss_windage_analysis_strict(cfg)?
-            (std.json.encode(rep), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
         } catch {
-            cad_core.openfoam.OpenFoamError { message } => (error_payload_json(message), true)
+            cad_core.openfoam.OpenFoamError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -441,9 +771,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             w.field_u64("dxf_bytes", dxf.len())
             w.field_u64("svg_bytes", svg.len())
             w.end_object()
-            (w.finish(), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
         } catch {
-            cad_core.sheet_metal.SheetMetalError { message } => (error_payload_json(message), true)
+            cad_core.sheet_metal.SheetMetalError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -472,9 +802,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             w.field_f64("analytical_volume_mm3", vol)
             w.field_u64("catalog_entries", cad_core.toolbox.list_toolbox_catalog().len())
             w.end_object()
-            (w.finish(), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
         } catch {
-            cad_core.toolbox.ToolboxError { message } => (error_payload_json(message), true)
+            cad_core.toolbox.ToolboxError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -491,9 +821,9 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             w.field_u64("bend_count", res.report.bend_count)
             w.field_u64("segment_count", res.wire_segs.len())
             w.end_object()
-            (w.finish(), false)
+            cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
         } catch {
-            cad_core.routing.RoutingError { message } => (error_payload_json(message), true)
+            cad_core.routing.RoutingError { message } => cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json(message), true)
         }
     }
 
@@ -509,7 +839,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_f64("total_length_mm", rep.total_length_mm)
         w.field_f64("total_mass_kg", rep.total_mass_kg)
         w.end_object()
-        return (w.finish(), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), false)
     }
 
     if tool_name == "cad_tolerance_scan" {
@@ -522,7 +852,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             cad_core.tolerance_scan.default_chuck_tolerance_specs(),
             samples
         )
-        return (std.json.encode(rep), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
     }
 
     if tool_name == "cad_sketch_solve" {
@@ -542,7 +872,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_u64("branch_flips_detected", rep.branch_flips_detected)
         w.field_bool("branch_preserved", rep.branch_preserved)
         w.end_object()
-        return (w.finish(), !committed)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), !committed)
     }
 
     if tool_name == "cad_plan_engineering_design" {
@@ -560,26 +890,43 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
             target_safety_factor: c_f64_or(args, "target_safety_factor", 2.0)
         }
         let plan = cad_core.verify_security.plan_flange_design(req)
-        return (std.json.encode(plan), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(plan), false)
     }
 
     if tool_name == "cad_verify_engineering" {
-        let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let (_rm, out) = session_live_render_mesh(mut session)
+        let err_cnt = 0u64
+        let warn_cnt = 0u64
+        let di = 0u64
+        while di < out.diagnostics.len() {
+            if out.diagnostics[di].severity == cad_core.document_featureworks.DiagnosticSeverity.Error {
+                err_cnt += 1u64
+            } else {
+                warn_cnt += 1u64
+            }
+            di += 1u64
+        }
+        let st = out.solid_state
+        let bsize = [
+            st.bbox_max[0] - st.bbox_min[0],
+            st.bbox_max[1] - st.bbox_min[1],
+            st.bbox_max[2] - st.bbox_min[2],
+        ]
         let inp = cad_core.verify_security.PartMetricsInput {
             part_name: session.doc.name.clone()
-            model_fingerprint_sha256: h.hex
-            rebuild_error_count: c_u64_or(args, "rebuild_error_count", 0u64)
-            rebuild_warning_count: c_u64_or(args, "rebuild_warning_count", 0u64)
-            volume_mm3: c_f64_or(args, "volume_mm3", 25000.0)
-            surface_area_mm2: c_f64_or(args, "surface_area_mm2", 6200.0)
-            density_g_cm3: c_f64_or(args, "density_g_cm3", 7.85)
-            bbox_size_mm: [50.0, 50.0, 10.0]
+            model_fingerprint_sha256: out.doc_content_hash
+            rebuild_error_count: c_u64_or(args, "rebuild_error_count", err_cnt)
+            rebuild_warning_count: c_u64_or(args, "rebuild_warning_count", warn_cnt)
+            volume_mm3: c_f64_or(args, "volume_mm3", st.volume_mm3)
+            surface_area_mm2: c_f64_or(args, "surface_area_mm2", st.surface_area_mm2)
+            density_g_cm3: c_f64_or(args, "density_g_cm3", cad_core.materials.MaterialKind.density_g_cm3(session.doc.material))
+            bbox_size_mm: bsize
             mesh_watertight: c_bool_or(args, "mesh_watertight", true)
             measured_min_wall_mm: Option.Some(c_f64_or(args, "min_wall_mm", 3.5))
         }
         let spec = cad_core.verify_security.EngineeringSpec.default()
         let rep = cad_core.verify_security.verify_part_engineering(inp, spec)
-        return (std.json.encode(rep), false)
+        return cad_mcp.tools_ext.ToolCallOutcome.text(std.json.encode(rep), false)
     }
 
     if tool_name == "cad_cam_postprocess" {
@@ -594,7 +941,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         let tools = cad_core.cam.default_tool_library(cad_core.materials.MaterialKind.AlloySteel42CrMo4)
         let tool = match tools.get_cloned(0u64) {
             Option.Some(t) => t
-            Option.None => { return (error_payload_json("Empty tool library"), true) }
+            Option.None => { return cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json("Empty tool library"), true) }
         }
         let moves = [
             cad_core.cam.CamMove3D { from_mm: [0.0, 0.0, 50.0], to_mm: [10.0, 10.0, 5.0], rapid: true, tool_number: tool.number },
@@ -611,18 +958,19 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         w.field_u64("issue_count", issues.len())
         w.field_str("gcode", nc)
         w.end_object()
-        return (w.finish(), !issues.is_empty())
+        return cad_mcp.tools_ext.ToolCallOutcome.text(w.finish(), !issues.is_empty())
     }
 
     match cad_mcp.tools_ext.dispatch_extended_tool(
-        mut session.doc, mut session.doc_full, mut session.history, mut session.sketch, mut session.assembly,
+        mut session.doc, mut session.doc_full, mut session.rebuild_cache,
+        mut session.history, mut session.sketch, mut session.assembly,
         tool_name, args,
     ) {
         Option.Some(res) => return res,
         Option.None => {}
     }
 
-    (error_payload_json("Unknown MCP tool '${tool_name}'"), true)
+    cad_mcp.tools_ext.ToolCallOutcome.text(error_payload_json("Unknown MCP tool '${tool_name}'"), true)
 }
 
 /// Processes a single JSON-RPC 2.0 MCP message and returns the JSON-RPC response string
@@ -699,7 +1047,7 @@ pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str {
         w.key("serverInfo")
         w.begin_object()
         w.field_str("name", "hainbuch-cad-blood")
-        w.field_str("version", "2.0.0")
+        w.field_str("version", "3.0.0")
         w.end_object()
         w.end_object()
         return build_jsonrpc_ok(id_raw, w.finish())
@@ -738,8 +1086,8 @@ pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str {
         } catch {
             std.json.Bad { .. } => std.json.Cursor.new(empty_obj)
         }
-        let (payload, is_err) = dispatch_tool_call(mut session, tool_name, args_cur)
-        return build_jsonrpc_ok(id_raw, wrap_tool_result(payload, is_err))
+        let outcome = dispatch_tool_call(mut session, tool_name, args_cur)
+        return build_jsonrpc_ok(id_raw, wrap_tool_result_rich(outcome))
     }
 
     build_jsonrpc_error(id_raw, -32601i64, "Method not found: ${method}")

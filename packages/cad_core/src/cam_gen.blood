@@ -961,6 +961,7 @@ pub fn generate_cam_program(
 
     // OP 2B: Optional Adaptive Trochoidal Clearing + Tri-Dexel Verification
     let tridexel_rep: Option<cad_core.cam_advanced.TriDexelVerificationReport> = Option.None
+    let adaptive_warnings: Vec<str> = Vec.new()
     if config.enable_adaptive_trochoidal && tools.len() > 2u64 {
         let t_rough = tools[1u64].clone()
         let clear_p = cad_core.cam_advanced.AdaptiveClearingParams {
@@ -980,8 +981,8 @@ pub fn generate_cam_program(
         let rough_opt = try {
             Option.Some(cad_core.cam_advanced.generate_adaptive_trochoidal_pocket(clear_p)?)
         } catch {
-            err => {
-                let _ = err.message
+            cad_core.cam_advanced.CamError { message } => {
+                adaptive_warnings.push("OP2B Adaptive Trochoidal Clearing nicht generiert: ${message}")
                 Option<Vec<cad_core.cam_advanced.ToolpathMove5Ax>>.None
             }
         }
@@ -1276,6 +1277,11 @@ pub fn generate_cam_program(
         config.machine_envelope,
         config.fixtures,
     )
+    let aw_i = 0u64
+    while aw_i < adaptive_warnings.len() {
+        safety.postprocessor_warnings.push(adaptive_warnings[aw_i].clone())
+        aw_i += 1u64
+    }
     let r_ball_chk = if tools.len() > 2u64 { tools[2u64].diameter_mm * 0.5 } else { 4.0 }
     let gouges = check_ball_mill_gouges(em.segments, mesh.positions, mesh.indices, r_ball_chk, 0.25)
     if gouges.len() > 0u64 { safety.envelope_checks_passed = false }

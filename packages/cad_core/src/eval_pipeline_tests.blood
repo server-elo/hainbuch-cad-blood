@@ -44,3 +44,27 @@ test "eval pipeline incremental rebuild cache tnp and certified failure" {
     assert(out3.diagnostics.len() == 1u64)
     assert(out3.diagnostics[0u64].failure_report.is_some())
 }
+
+test "eval pipeline dynamic sketch bounds cylindrical mesh and sheet metal error diagnostic" {
+    let doc = cad_core.part_doc_full.PartDocumentFull.new("CylChuck", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    let id_sk = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "CircleSketch",
+        cad_core.part_doc_full.FeatureKindFull.Sketch {
+            plane: p_top, plane_feature_id: Option<u32>.None,
+            sketch_json: "{\"shape\":\"circle\",\"radius_mm\":50.0}",
+        }
+    )
+    let _id_boss = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "CylBoss",
+        cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: id_sk, depth_mm: 40.0, symmetric: false, reverse: false }
+    )
+    let cache = cad_core.eval_pipeline.RebuildCache.new()
+    let out = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    assert(out.solid_state.has_solid && out.solid_state.is_cylindrical)
+    // Exact cylinder volume: pi * 50^2 * 40 = 314159.265 mm^3
+    assert(std.f64.abs(out.solid_state.volume_mm3 - 314159.2653589793) < 1.0)
+    assert(out.solid_state.mesh.positions.len() > 48u64 && out.solid_state.mesh.indices.len() > 72u64)
+    assert(out.solid_state.mesh.faces.len() == 3u64)
+    assert(std.f64.abs((out.solid_state.bbox_max[0] - out.solid_state.bbox_min[0]) - 100.0) < 1e-6)
+}

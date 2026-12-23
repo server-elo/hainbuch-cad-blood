@@ -196,4 +196,54 @@ test "mcp_all_36_canonical_tools_and_3d_png_renderer" {
         ci += 1u64
     }
     assert(sess.tool_calls_count == 25u64)
+
+    // Verify typed inputSchema properties are present (no empty `{}` schemas on parameterized tools)
+    assert(r_list.contains("\"nominal_mm\"") && r_list.contains("\"operating_rpm\"") && r_list.contains("\"annotate_ids\""))
+
+    // Verify cad_render_views emits BOTH text JSON and real MCP inline image/png content block
+    let r_img = cad_mcp.server.handle_jsonrpc_request(
+        mut sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":200,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_render_views\",\"arguments\":{\"preset\":\"iso\",\"width\":120,\"height\":90}}}"
+    )
+    assert(r_img.contains("\"type\":\"image\"") && r_img.contains("\"mimeType\":\"image/png\"") && r_img.contains("iVBORw0KGgo"))
+    assert(r_img.contains("from_live_feature_tree\\\":true"))
+
+    // Verify sandboxed path traversal rejection in cad_save
+    let r_bad_save = cad_mcp.server.handle_jsonrpc_request(
+        mut sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_save\",\"arguments\":{\"path\":\"../escape.hcad\"}}}"
+    )
+    assert(r_bad_save.contains("\"isError\":true"))
+
+    // Verify real std.sys.Fs sandboxed save & load roundtrip via in-memory std.sys.MemFs()
+    provide { std.sys.MemFs() } {
+        let save_ok = try {
+            let p = cad_mcp.server.save_session_to_sandboxed_file(sess, "/workspace", "toplus_v3.hcad")?
+            p == "/workspace/toplus_v3.hcad"
+        } catch {
+            cad_core.verify_security.SecurityError { .. } => false
+            std.sys.IoError { .. } => false
+        }
+        assert(save_ok)
+
+        let sess2 = cad_mcp.server.McpSession.new()
+        let load_name = try {
+            cad_mcp.server.load_session_from_sandboxed_file(mut sess2, "/workspace", "toplus_v3.hcad")?
+        } catch {
+            cad_core.verify_security.SecurityError { message } => "SEC:${message}"
+            std.sys.IoError { .. } => "IO_ERR"
+            std.Malformed { .. } => "UTF8_ERR"
+        }
+        assert(load_name == "TOPlus_V2")
+
+        // Traversal must be rejected before hitting Fs
+        let esc_blocked = try {
+            let _ = cad_mcp.server.save_session_to_sandboxed_file(sess, "/workspace", "../evil.hcad")?
+            false
+        } catch {
+            cad_core.verify_security.SecurityError { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert(esc_blocked)
+    }
 }

@@ -1,13 +1,14 @@
 namespace cad_core.eval_pipeline
 
 // Parametric Feature Evaluation Engine, Incremental SHA-256 `RebuildCache`,
+// Dynamic Sketch-Driven 3D Mesh Tessellation (`EvalMeshGeometry`),
 // DAG Branch-Hash Selective Reuse, TNP 3.0 Face Propagation, and Certified Geometry
 // Failure / RepairProvenance Emission.
 // 1:1 port of crates/hainbuch-core/src/eval.rs.
 
 const PI: f64 = 3.14159265358979323846264338327950288
 pub const MAX_CACHE_ENTRIES: u64 = 64u64
-pub const CACHE_FORMAT_TAG: str = "HAINBUCH_REBUILD_CACHE_V19"
+pub const CACHE_FORMAT_TAG: str = "HAINBUCH_REBUILD_CACHE_V19_3"
 
 @derive(std.Copy, std.Eq, std.Json)
 pub enum DiagCode {
@@ -43,6 +44,41 @@ pub struct FeatureTiming {
     pub edge_count: u64,
 }
 
+pub struct EvalFaceMeta {
+    pub face_id: u32,
+    pub surface_kind: cad_core.tnp.SurfaceKind,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub is_internal: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+/// Live 3D tessellated triangle mesh generated directly from the evaluated parametric feature tree.
+pub struct EvalMeshGeometry {
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub edge_positions: Vec<[f64; 3]>,
+    pub tri_face_ids: Vec<u32>,
+    pub faces: Vec<EvalFaceMeta>,
+}
+
+pub fn EvalMeshGeometry.empty() -> EvalMeshGeometry {
+    EvalMeshGeometry {
+        positions: Vec.new(),
+        normals: Vec.new(),
+        indices: Vec.new(),
+        edge_positions: Vec.new(),
+        tri_face_ids: Vec.new(),
+        faces: Vec.new(),
+    }
+}
+
 pub struct SolidEvalState {
     pub has_solid: bool,
     pub volume_mm3: f64,
@@ -52,6 +88,9 @@ pub struct SolidEvalState {
     pub num_faces: u64,
     pub num_edges: u64,
     pub num_solids: u64,
+    pub is_cylindrical: bool,
+    pub outer_radius_mm: f64,
+    pub mesh: EvalMeshGeometry,
 }
 
 pub fn SolidEvalState.empty() -> SolidEvalState {
@@ -64,6 +103,9 @@ pub fn SolidEvalState.empty() -> SolidEvalState {
         num_faces: 0u64,
         num_edges: 0u64,
         num_solids: 0u64,
+        is_cylindrical: false,
+        outer_radius_mm: 0.0,
+        mesh: EvalMeshGeometry.empty(),
     }
 }
 
@@ -136,6 +178,343 @@ pub struct RebuildOutput {
     pub doc_content_hash: str,
 }
 
+// ---------------------------------------------------------------------------
+// 1. Dynamic Sketch Profile Bounds Parser & 3D Analytical Tessellators
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy)
+pub struct SketchProfileBounds {
+    pub width_mm: f64,
+    pub depth_mm: f64,
+    pub cx_mm: f64,
+    pub cz_mm: f64,
+    pub is_circle: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub perimeter_mm: f64,
+}
+
+fn json_f64_or(cur: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { cur.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn json_str_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+/// Extracts real 2D profile bounds and area from a `Sketch` feature's JSON representation.
+/// Supports rectangular bounds (`width_mm`, `height_mm`), circular profiles (`radius_mm` / `diameter_mm`),
+/// and bounding extents (`min_x`, `max_x`, `min_y`, `max_y`). Falls back to canonical 80x60 mm only for empty `{}`.
+pub fn parse_sketch_profile_bounds(sketch_json: str) -> SketchProfileBounds {
+    let trimmed = sketch_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return SketchProfileBounds {
+            width_mm: 80.0, depth_mm: 60.0, cx_mm: 0.0, cz_mm: 0.0,
+            is_circle: false, radius_mm: 0.0, area_mm2: 4800.0, perimeter_mm: 280.0,
+        }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes)
+    let shape = json_str_or(cur, "shape", "")
+    let radius = json_f64_or(cur, "radius_mm", 0.0)
+    let dia = json_f64_or(cur, "diameter_mm", 0.0)
+    let cx = json_f64_or(cur, "cx_mm", 0.0)
+    let cz = json_f64_or(cur, "cz_mm", 0.0)
+    let r_eff = if radius > 0.0 { radius } else if dia > 0.0 { 0.5 * dia } else { 0.0 }
+    if (shape == "circle" || r_eff > 0.0) && r_eff > 0.0 && std.f64.is_finite(r_eff) {
+        return SketchProfileBounds {
+            width_mm: 2.0 * r_eff,
+            depth_mm: 2.0 * r_eff,
+            cx_mm: cx,
+            cz_mm: cz,
+            is_circle: true,
+            radius_mm: r_eff,
+            area_mm2: PI * r_eff * r_eff,
+            perimeter_mm: 2.0 * PI * r_eff,
+        }
+    }
+    let w = json_f64_or(cur, "width_mm", 0.0)
+    let h = json_f64_or(cur, "height_mm", json_f64_or(cur, "depth_mm", 0.0))
+    if w > 0.0 && h > 0.0 && std.f64.is_finite(w) && std.f64.is_finite(h) {
+        return SketchProfileBounds {
+            width_mm: w,
+            depth_mm: h,
+            cx_mm: cx,
+            cz_mm: cz,
+            is_circle: false,
+            radius_mm: 0.0,
+            area_mm2: w * h,
+            perimeter_mm: 2.0 * (w + h),
+        }
+    }
+    let min_x = json_f64_or(cur, "min_x", -40.0)
+    let max_x = json_f64_or(cur, "max_x", 40.0)
+    let min_y = json_f64_or(cur, "min_y", -30.0)
+    let max_y = json_f64_or(cur, "max_y", 30.0)
+    let bw = std.num.max(max_x - min_x, 1.0)
+    let bd = std.num.max(max_y - min_y, 1.0)
+    SketchProfileBounds {
+        width_mm: bw,
+        depth_mm: bd,
+        cx_mm: 0.5 * (min_x + max_x),
+        cz_mm: 0.5 * (min_y + max_y),
+        is_circle: false,
+        radius_mm: 0.0,
+        area_mm2: bw * bd,
+        perimeter_mm: 2.0 * (bw + bd),
+    }
+}
+
+fn find_sketch_bounds_in_doc(doc: cad_core.part_doc_full.PartDocumentFull, sketch_id: u32) -> SketchProfileBounds {
+    let i = 0u64
+    while i < doc.features.len() {
+        if doc.features[i].id == sketch_id {
+            match doc.features[i].kind {
+                cad_core.part_doc_full.FeatureKindFull.Sketch { sketch_json, .. } => {
+                    return parse_sketch_profile_bounds(sketch_json)
+                }
+                cad_core.part_doc_full.FeatureKindFull.SketchOnFace { sketch_json, .. } => {
+                    return parse_sketch_profile_bounds(sketch_json)
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+    // If sketch_id == 0 or not found, use most recent sketch if any exists
+    let j = doc.features.len()
+    while j > 0u64 {
+        j -= 1u64
+        match doc.features[j].kind {
+            cad_core.part_doc_full.FeatureKindFull.Sketch { sketch_json, .. } => {
+                return parse_sketch_profile_bounds(sketch_json)
+            }
+            cad_core.part_doc_full.FeatureKindFull.SketchOnFace { sketch_json, .. } => {
+                return parse_sketch_profile_bounds(sketch_json)
+            }
+            _ => {}
+        }
+    }
+    parse_sketch_profile_bounds("{}")
+}
+
+fn push_quad_face(
+    mut m: EvalMeshGeometry,
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    p3: [f64; 3],
+    n: [f64; 3],
+    face_id: u32,
+) {
+    let base = m.positions.len().to_u32()
+    m.positions.push(p0)
+    m.positions.push(p1)
+    m.positions.push(p2)
+    m.positions.push(p3)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.indices.push(base)
+    m.indices.push(base + 1u32)
+    m.indices.push(base + 2u32)
+    m.indices.push(base)
+    m.indices.push(base + 2u32)
+    m.indices.push(base + 3u32)
+    m.tri_face_ids.push(face_id)
+    m.tri_face_ids.push(face_id)
+}
+
+/// Appends a watertight 6-face axis-aligned prism with per-face flat normals, sharp edges, and `EvalFaceMeta`.
+pub fn append_box_to_eval_mesh(
+    mut m: EvalMeshGeometry,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    base_face_id: u32,
+) -> u32 {
+    let x0 = bmin[0]
+    let y0 = bmin[1]
+    let z0 = bmin[2]
+    let x1 = bmax[0]
+    let y1 = bmax[1]
+    let z1 = bmax[2]
+    let lx = std.num.max(x1 - x0, 1e-6)
+    let ly = std.num.max(y1 - y0, 1e-6)
+    let lz = std.num.max(z1 - z0, 1e-6)
+    let cx = 0.5 * (x0 + x1)
+    let cy = 0.5 * (y0 + y1)
+    let cz = 0.5 * (z0 + z1)
+
+    // Face +0: Top (+Y)
+    push_quad_face(mut m, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0.0, 1.0, 0.0], base_face_id)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: lx * lz, centroid: [cx, y1, cz], normal: [0.0, 1.0, 0.0],
+        bbox_min: [x0, y1, z0], bbox_max: [x1, y1, z1],
+    })
+    // Face +1: Bottom (-Y)
+    push_quad_face(mut m, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0.0, -1.0, 0.0], base_face_id + 1u32)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id + 1u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: lx * lz, centroid: [cx, y0, cz], normal: [0.0, -1.0, 0.0],
+        bbox_min: [x0, y0, z0], bbox_max: [x1, y0, z1],
+    })
+    // Face +2: Front (+Z)
+    push_quad_face(mut m, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0.0, 0.0, 1.0], base_face_id + 2u32)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id + 2u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: lx * ly, centroid: [cx, cy, z1], normal: [0.0, 0.0, 1.0],
+        bbox_min: [x0, y0, z1], bbox_max: [x1, y1, z1],
+    })
+    // Face +3: Back (-Z)
+    push_quad_face(mut m, [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0.0, 0.0, -1.0], base_face_id + 3u32)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id + 3u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: lx * ly, centroid: [cx, cy, z0], normal: [0.0, 0.0, -1.0],
+        bbox_min: [x0, y0, z0], bbox_max: [x1, y1, z0],
+    })
+    // Face +4: Right (+X)
+    push_quad_face(mut m, [x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1.0, 0.0, 0.0], base_face_id + 4u32)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id + 4u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: ly * lz, centroid: [x1, cy, cz], normal: [1.0, 0.0, 0.0],
+        bbox_min: [x1, y0, z0], bbox_max: [x1, y1, z1],
+    })
+    // Face +5: Left (-X)
+    push_quad_face(mut m, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1.0, 0.0, 0.0], base_face_id + 5u32)
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id + 5u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+        area_mm2: ly * lz, centroid: [x0, cy, cz], normal: [-1.0, 0.0, 0.0],
+        bbox_min: [x0, y0, z0], bbox_max: [x0, y1, z1],
+    })
+
+    // 12 wireframe silhouette edges
+    let c000 = [x0, y0, z0]
+    let c100 = [x1, y0, z0]
+    let c110 = [x1, y1, z0]
+    let c010 = [x0, y1, z0]
+    let c001 = [x0, y0, z1]
+    let c101 = [x1, y0, z1]
+    let c111 = [x1, y1, z1]
+    let c011 = [x0, y1, z1]
+    let e_pairs: Vec<[f64; 3]> = [
+        c000, c100, c100, c110, c110, c010, c010, c000,
+        c001, c101, c101, c111, c111, c011, c011, c001,
+        c000, c001, c100, c101, c110, c111, c010, c011,
+    ]
+    let ei = 0u64
+    while ei < e_pairs.len() {
+        m.edge_positions.push(e_pairs[ei])
+        ei += 1u64
+    }
+    base_face_id + 6u32
+}
+
+/// Appends a watertight vertical cylinder (solid boss or internal bore) along Y with `segs` circumferential segments.
+pub fn append_cylinder_to_eval_mesh(
+    mut m: EvalMeshGeometry,
+    cx: f64,
+    cz: f64,
+    y0: f64,
+    y1: f64,
+    radius: f64,
+    segs: u64,
+    is_internal: bool,
+    base_face_id: u32,
+) -> u32 {
+    let n_seg = if segs < 12u64 { 12u64 } else { segs }
+    let r = std.num.max(radius, 0.1)
+    let h = std.num.max(y1 - y0, 0.1)
+    let sign = if is_internal { -1.0 } else { 1.0 }
+
+    let i = 0u64
+    while i < n_seg {
+        let a0 = (2.0 * PI * i.to_f64()) / n_seg.to_f64()
+        let a1 = (2.0 * PI * (i + 1u64).to_f64()) / n_seg.to_f64()
+        let c0 = std.f64.cos(a0)
+        let s0 = std.f64.sin(a0)
+        let c1 = std.f64.cos(a1)
+        let s1 = std.f64.sin(a1)
+        let p00 = [cx + r * c0, y0, cz + r * s0]
+        let p10 = [cx + r * c1, y0, cz + r * s1]
+        let p11 = [cx + r * c1, y1, cz + r * s1]
+        let p01 = [cx + r * c0, y1, cz + r * s0]
+        let nm = [sign * std.f64.cos(0.5 * (a0 + a1)), 0.0, sign * std.f64.sin(0.5 * (a0 + a1))]
+        if is_internal {
+            push_quad_face(mut m, p10, p00, p01, p11, nm, base_face_id)
+        } else {
+            push_quad_face(mut m, p00, p10, p11, p01, nm, base_face_id)
+        }
+        // Top & bottom rim edges
+        m.edge_positions.push(p01)
+        m.edge_positions.push(p11)
+        m.edge_positions.push(p00)
+        m.edge_positions.push(p10)
+        i += 1u64
+    }
+    m.faces.push(EvalFaceMeta {
+        face_id: base_face_id,
+        surface_kind: cad_core.tnp.SurfaceKind.Cylinder,
+        is_planar: false,
+        is_cylindrical: true,
+        is_internal: is_internal,
+        radius_mm: r,
+        area_mm2: 2.0 * PI * r * h,
+        centroid: [cx, 0.5 * (y0 + y1), cz],
+        normal: [0.0, 1.0, 0.0],
+        bbox_min: [cx - r, y0, cz - r],
+        bbox_max: [cx + r, y1, cz + r],
+    })
+
+    if !is_internal {
+        // Add top & bottom planar caps for external solid cylinders
+        let top_c = [cx, y1, cz]
+        let bot_c = [cx, y0, cz]
+        let k = 0u64
+        while k < n_seg {
+            let a0 = (2.0 * PI * k.to_f64()) / n_seg.to_f64()
+            let a1 = (2.0 * PI * (k + 1u64).to_f64()) / n_seg.to_f64()
+            let t0 = [cx + r * std.f64.cos(a0), y1, cz + r * std.f64.sin(a0)]
+            let t1 = [cx + r * std.f64.cos(a1), y1, cz + r * std.f64.sin(a1)]
+            let bt = m.positions.len().to_u32()
+            m.positions.push(top_c); m.positions.push(t1); m.positions.push(t0)
+            m.normals.push([0.0, 1.0, 0.0]); m.normals.push([0.0, 1.0, 0.0]); m.normals.push([0.0, 1.0, 0.0])
+            m.indices.push(bt); m.indices.push(bt + 1u32); m.indices.push(bt + 2u32)
+            m.tri_face_ids.push(base_face_id + 1u32)
+
+            let b0 = [cx + r * std.f64.cos(a0), y0, cz + r * std.f64.sin(a0)]
+            let b1 = [cx + r * std.f64.cos(a1), y0, cz + r * std.f64.sin(a1)]
+            let bb = m.positions.len().to_u32()
+            m.positions.push(bot_c); m.positions.push(b0); m.positions.push(b1)
+            m.normals.push([0.0, -1.0, 0.0]); m.normals.push([0.0, -1.0, 0.0]); m.normals.push([0.0, -1.0, 0.0])
+            m.indices.push(bb); m.indices.push(bb + 1u32); m.indices.push(bb + 2u32)
+            m.tri_face_ids.push(base_face_id + 2u32)
+            k += 1u64
+        }
+        m.faces.push(EvalFaceMeta {
+            face_id: base_face_id + 1u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+            is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+            area_mm2: PI * r * r, centroid: top_c, normal: [0.0, 1.0, 0.0],
+            bbox_min: [cx - r, y1, cz - r], bbox_max: [cx + r, y1, cz + r],
+        })
+        m.faces.push(EvalFaceMeta {
+            face_id: base_face_id + 2u32, surface_kind: cad_core.tnp.SurfaceKind.Plane,
+            is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0,
+            area_mm2: PI * r * r, centroid: bot_c, normal: [0.0, -1.0, 0.0],
+            bbox_min: [cx - r, y0, cz - r], bbox_max: [cx + r, y0, cz + r],
+        })
+        return base_face_id + 3u32
+    }
+    base_face_id + 1u32
+}
+
 /// Computes canonical SHA-256 feature-chain hash combining parent chain hash, material, and feature signature.
 pub fn compute_feature_chain_hash(
     prev_hash: str,
@@ -145,6 +524,9 @@ pub fn compute_feature_chain_hash(
     let lbl = cad_core.part_doc_full.FeatureKindFull.kind_label_de(node.kind)
     let sup = if node.suppressed { "S" } else { "A" }
     let detail = match node.kind {
+        cad_core.part_doc_full.FeatureKindFull.Sketch { sketch_json, .. } => {
+            "SK:${sketch_json}"
+        }
         cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id, depth_mm, symmetric, reverse } => {
             "EB:${sketch_id}:${cad_core.sha256.fmt_f64_fixed(depth_mm, 5u64)}:${symmetric}:${reverse}"
         }
@@ -182,9 +564,15 @@ fn min_box_dim(s: SolidEvalState) -> f64 {
     std.num.min(dx, std.num.min(dy, dz))
 }
 
+fn expand_bbox(bmin: [f64; 3], bmax: [f64; 3], pmin: [f64; 3], pmax: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let nmin = [std.num.min(bmin[0], pmin[0]), std.num.min(bmin[1], pmin[1]), std.num.min(bmin[2], pmin[2])]
+    let nmax = [std.num.max(bmax[0], pmax[0]), std.num.max(bmax[1], pmax[1]), std.num.max(bmax[2], pmax[2])]
+    (nmin, nmax)
+}
+
 /// Evaluates a full parametric `PartDocumentFull` sequentially with DAG cycle blocking,
-/// incremental SHA-256 `RebuildCache` reuse, TNP 3.0 face registration, and certified
-/// `GeometryFailureReport` + `RepairProvenance` emission on invalid geometric dimensions.
+/// dynamic sketch-driven 3D mesh tessellation, incremental SHA-256 `RebuildCache` reuse,
+/// TNP 3.0 face registration, and certified `GeometryFailureReport` + `RepairProvenance` emission.
 pub fn evaluate_part_document_incremental(
     mut doc: cad_core.part_doc_full.PartDocumentFull,
     mut cache: RebuildCache,
@@ -312,7 +700,7 @@ pub fn evaluate_part_document_incremental(
         }
     }
 
-    // 3. Incremental feature-tree evaluation with SHA-256 chain cache + TNP 3.0 propagation
+    // 3. Incremental feature-tree evaluation with SHA-256 chain cache + live mesh + TNP 3.0 propagation
     let limit = match doc.rollback_index {
         Option.Some(rb) => if rb < doc.features.len() { rb } else { doc.features.len() },
         Option.None => doc.features.len(),
@@ -336,6 +724,7 @@ pub fn evaluate_part_document_incremental(
         match RebuildCache.lookup(mut cache, chash) {
             Option.Some(cached_st) => {
                 state = cached_st
+                next_face_id = state.mesh.faces.len().to_u32() + 1u32
                 reused += 1u64
                 timings.push(FeatureTiming {
                     feature_id: node.id, name: node.name, kind_label: lbl, from_cache: true,
@@ -349,7 +738,7 @@ pub fn evaluate_part_document_incremental(
 
         evaluated += 1u64
         match node.kind {
-            cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { depth_mm, .. } => {
+            cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id, depth_mm, symmetric, reverse } => {
                 if depth_mm <= 0.0 || !std.f64.is_finite(depth_mm) {
                     diags.push(EvalDiagnostic {
                         feature_id: node.id, severity: cad_core.document_featureworks.DiagnosticSeverity.Error,
@@ -357,67 +746,142 @@ pub fn evaluate_part_document_incremental(
                         failure_report: Option<cad_core.failure.GeometryFailureReport>.None,
                     })
                 } else {
-                    let w = 80.0
-                    let d = 60.0
-                    let dv = w * d * depth_mm
-                    let da = 2.0 * (w * d + w * depth_mm + d * depth_mm)
-                    if !state.has_solid {
-                        state = SolidEvalState {
-                            has_solid: true, volume_mm3: dv, surface_area_mm2: da,
-                            bbox_min: [-40.0, 0.0, -30.0], bbox_max: [40.0, depth_mm, 30.0],
-                            num_faces: 6u64, num_edges: 12u64, num_solids: 1u64,
+                    let prof = find_sketch_bounds_in_doc(doc, sketch_id)
+                    let dv = prof.area_mm2 * depth_mm
+                    let da = 2.0 * prof.area_mm2 + prof.perimeter_mm * depth_mm
+                    let y0 = if !state.has_solid {
+                        if symmetric { -0.5 * depth_mm } else if reverse { -depth_mm } else { 0.0 }
+                    } else {
+                        state.bbox_max[1]
+                    }
+                    let y1 = y0 + depth_mm
+                    let bmin_f = [prof.cx_mm - 0.5 * prof.width_mm, y0, prof.cz_mm - 0.5 * prof.depth_mm]
+                    let bmax_f = [prof.cx_mm + 0.5 * prof.width_mm, y1, prof.cz_mm + 0.5 * prof.depth_mm]
+
+                    if prof.is_circle {
+                        let mesh_cur = state.mesh
+                        next_face_id = append_cylinder_to_eval_mesh(mut mesh_cur, prof.cx_mm, prof.cz_mm, y0, y1, prof.radius_mm, 24u64, false, next_face_id)
+                        state.mesh = mesh_cur
+                        if !state.has_solid {
+                            state.has_solid = true
+                            state.volume_mm3 = dv
+                            state.surface_area_mm2 = da
+                            state.bbox_min = bmin_f
+                            state.bbox_max = bmax_f
+                            state.num_faces = 3u64
+                            state.num_edges = 2u64
+                            state.num_solids = 1u64
+                            state.is_cylindrical = true
+                            state.outer_radius_mm = prof.radius_mm
+                        } else {
+                            let (nb0, nb1) = expand_bbox(state.bbox_min, state.bbox_max, bmin_f, bmax_f)
+                            state.bbox_min = nb0
+                            state.bbox_max = nb1
+                            state.volume_mm3 += dv
+                            state.surface_area_mm2 += da * 0.70
+                            state.num_faces += 3u64
+                            state.num_edges += 2u64
+                            state.outer_radius_mm = std.num.max(state.outer_radius_mm, prof.radius_mm)
                         }
                     } else {
-                        state.volume_mm3 += dv
-                        state.surface_area_mm2 += da * 0.65
-                        state.bbox_max[1] += depth_mm
-                        state.num_faces += 4u64
-                        state.num_edges += 8u64
+                        let mesh_cur = state.mesh
+                        next_face_id = append_box_to_eval_mesh(mut mesh_cur, bmin_f, bmax_f, next_face_id)
+                        state.mesh = mesh_cur
+                        if !state.has_solid {
+                            state.has_solid = true
+                            state.volume_mm3 = dv
+                            state.surface_area_mm2 = da
+                            state.bbox_min = bmin_f
+                            state.bbox_max = bmax_f
+                            state.num_faces = 6u64
+                            state.num_edges = 12u64
+                            state.num_solids = 1u64
+                        } else {
+                            let (nb0, nb1) = expand_bbox(state.bbox_min, state.bbox_max, bmin_f, bmax_f)
+                            state.bbox_min = nb0
+                            state.bbox_max = nb1
+                            state.volume_mm3 += dv
+                            state.surface_area_mm2 += da * 0.65
+                            state.num_faces += 4u64
+                            state.num_edges += 8u64
+                        }
                     }
-                    // Register TNP 3.0 CapTop, CapBottom, and 4 Side faces
-                    cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 0u32 })
-                    next_face_id += 1u32
-                    cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.CapBottom, local_index: 0u32, split_index: 0u32 })
-                    next_face_id += 1u32
+                    // Register TNP 3.0 CapTop & CapBottom faces
+                    cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id - 2u32, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 0u32 })
+                    cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id - 1u32, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.CapBottom, local_index: 0u32, split_index: 0u32 })
                 }
             }
-            cad_core.part_doc_full.FeatureKindFull.ExtrudeCut { depth_mm, .. } => {
+            cad_core.part_doc_full.FeatureKindFull.ExtrudeCut { sketch_id, depth_mm, through_all, .. } => {
                 if !state.has_solid {
                     diags.push(EvalDiagnostic {
                         feature_id: node.id, severity: cad_core.document_featureworks.DiagnosticSeverity.Error,
                         code: DiagCode.NoBaseBody, message: "ExtrudeCut benoetigt einen Basiskoerper.",
                         failure_report: Option<cad_core.failure.GeometryFailureReport>.None,
                     })
-                } else if depth_mm > 0.0 {
-                    let cut_v = std.num.min(0.25 * state.volume_mm3, 20.0 * 20.0 * depth_mm)
+                } else if depth_mm > 0.0 || through_all {
+                    let prof = find_sketch_bounds_in_doc(doc, sketch_id)
+                    let eff_d = if through_all { std.num.max(state.bbox_max[1] - state.bbox_min[1], 1.0) } else { depth_mm }
+                    let cut_v = std.num.min(0.65 * state.volume_mm3, prof.area_mm2 * eff_d)
                     state.volume_mm3 = std.num.max(state.volume_mm3 - cut_v, 1.0)
+                    state.surface_area_mm2 += prof.perimeter_mm * eff_d
                     state.num_faces += 4u64
                     state.num_edges += 8u64
+                    if prof.is_circle {
+                        let mesh_cur = state.mesh
+                        next_face_id = append_cylinder_to_eval_mesh(
+                            mut mesh_cur, prof.cx_mm, prof.cz_mm,
+                            state.bbox_max[1] - eff_d, state.bbox_max[1], prof.radius_mm, 20u64, true, next_face_id,
+                        )
+                        state.mesh = mesh_cur
+                    }
                 }
             }
-            cad_core.part_doc_full.FeatureKindFull.HoleWizard { diameter_mm, depth_mm, .. } => {
+            cad_core.part_doc_full.FeatureKindFull.HoleWizard { x_mm, y_mm, diameter_mm, depth_mm, through_all, .. } => {
                 if !state.has_solid {
                     diags.push(EvalDiagnostic {
                         feature_id: node.id, severity: cad_core.document_featureworks.DiagnosticSeverity.Error,
                         code: DiagCode.NoBaseBody, message: "Bohrung benoetigt einen Basiskoerper.",
                         failure_report: Option<cad_core.failure.GeometryFailureReport>.None,
                     })
-                } else if diameter_mm > 0.0 && depth_mm > 0.0 {
-                    let hv = 0.25 * PI * diameter_mm * diameter_mm * depth_mm
+                } else if diameter_mm > 0.0 && (depth_mm > 0.0 || through_all) {
+                    let eff_d = if through_all { std.num.max(state.bbox_max[1] - state.bbox_min[1], 1.0) } else { depth_mm }
+                    let hv = 0.25 * PI * diameter_mm * diameter_mm * eff_d
                     state.volume_mm3 = std.num.max(state.volume_mm3 - hv, 1.0)
-                    state.surface_area_mm2 += PI * diameter_mm * depth_mm
+                    state.surface_area_mm2 += PI * diameter_mm * eff_d
                     state.num_faces += 2u64
                     state.num_edges += 2u64
-                    cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.Side, local_index: 0u32, split_index: 0u32 })
-                    next_face_id += 1u32
+                    let bore_fid = next_face_id
+                    let mesh_cur = state.mesh
+                    next_face_id = append_cylinder_to_eval_mesh(
+                        mut mesh_cur, x_mm, y_mm,
+                        state.bbox_max[1] - eff_d, state.bbox_max[1], 0.5 * diameter_mm, 18u64, true, next_face_id,
+                    )
+                    state.mesh = mesh_cur
+                    cad_core.tnp.TnpRegistry.register_face(mut tnp, bore_fid, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.Side, local_index: 0u32, split_index: 0u32 })
                 }
             }
-            cad_core.part_doc_full.FeatureKindFull.CircularHolePattern { hole_dia_mm, count, depth_mm, .. } => {
-                if state.has_solid && count > 0u32 && hole_dia_mm > 0.0 && depth_mm > 0.0 {
-                    let hv = count.to_f64() * 0.25 * PI * hole_dia_mm * hole_dia_mm * depth_mm
+            cad_core.part_doc_full.FeatureKindFull.CircularHolePattern { bolt_circle_dia_mm, hole_dia_mm, count, start_angle_deg, depth_mm, through_all, .. } => {
+                if state.has_solid && count > 0u32 && hole_dia_mm > 0.0 && (depth_mm > 0.0 || through_all) {
+                    let eff_d = if through_all { std.num.max(state.bbox_max[1] - state.bbox_min[1], 1.0) } else { depth_mm }
+                    let hv = count.to_f64() * 0.25 * PI * hole_dia_mm * hole_dia_mm * eff_d
                     state.volume_mm3 = std.num.max(state.volume_mm3 - hv, 1.0)
+                    state.surface_area_mm2 += count.to_f64() * PI * hole_dia_mm * eff_d
                     state.num_faces += count.to_u64() * 2u64
                     state.num_edges += count.to_u64() * 2u64
+                    let r_bcd = 0.5 * bolt_circle_dia_mm
+                    let mesh_cur = state.mesh
+                    let ci = 0u32
+                    while ci < count {
+                        let ang = (start_angle_deg + (360.0 * ci.to_f64()) / count.to_f64()) * (PI / 180.0)
+                        let hx = r_bcd * std.f64.cos(ang)
+                        let hz = r_bcd * std.f64.sin(ang)
+                        next_face_id = append_cylinder_to_eval_mesh(
+                            mut mesh_cur, hx, hz,
+                            state.bbox_max[1] - eff_d, state.bbox_max[1], 0.5 * hole_dia_mm, 14u64, true, next_face_id,
+                        )
+                        ci += 1u32
+                    }
+                    state.mesh = mesh_cur
                 }
             }
             cad_core.part_doc_full.FeatureKindFull.Fillet { radius_mm, .. } => {
@@ -445,12 +909,22 @@ pub fn evaluate_part_document_incremental(
                             failure_report: Option.Some(rep),
                         })
                     } else {
-                        let dv = (1.0 - 0.25 * PI) * radius_mm * radius_mm * 40.0
+                        let dv = (1.0 - 0.25 * PI) * radius_mm * radius_mm * (state.bbox_max[0] - state.bbox_min[0])
                         state.volume_mm3 = std.num.max(state.volume_mm3 - dv, 1.0)
                         state.num_faces += 1u64
                         state.num_edges += 2u64
-                        cad_core.tnp.TnpRegistry.register_face(mut tnp, next_face_id, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.FilletBlend, local_index: 0u32, split_index: 0u32 })
+                        let fid_blend = next_face_id
                         next_face_id += 1u32
+                        state.mesh.faces.push(EvalFaceMeta {
+                            face_id: fid_blend, surface_kind: cad_core.tnp.SurfaceKind.Cylinder,
+                            is_planar: false, is_cylindrical: true, is_internal: false, radius_mm: radius_mm,
+                            area_mm2: 0.5 * PI * radius_mm * (state.bbox_max[0] - state.bbox_min[0]),
+                            centroid: [0.5 * (state.bbox_min[0] + state.bbox_max[0]), state.bbox_max[1], state.bbox_max[2]],
+                            normal: [0.0, 0.70710678, 0.70710678],
+                            bbox_min: [state.bbox_min[0], state.bbox_max[1] - radius_mm, state.bbox_max[2] - radius_mm],
+                            bbox_max: [state.bbox_max[0], state.bbox_max[1], state.bbox_max[2]],
+                        })
+                        cad_core.tnp.TnpRegistry.register_face(mut tnp, fid_blend, cad_core.tnp.TnpFaceKey { feature_id: node.id, role: cad_core.tnp.TnpRole.FilletBlend, local_index: 0u32, split_index: 0u32 })
                     }
                 }
             }
@@ -464,9 +938,20 @@ pub fn evaluate_part_document_incremental(
                             failure_report: Option<cad_core.failure.GeometryFailureReport>.None,
                         })
                     } else {
-                        state.volume_mm3 = std.num.max(state.volume_mm3 - 0.5 * distance_mm * distance_mm * 40.0, 1.0)
+                        state.volume_mm3 = std.num.max(state.volume_mm3 - 0.5 * distance_mm * distance_mm * (state.bbox_max[0] - state.bbox_min[0]), 1.0)
                         state.num_faces += 1u64
                         state.num_edges += 2u64
+                        let fid_ch = next_face_id
+                        next_face_id += 1u32
+                        state.mesh.faces.push(EvalFaceMeta {
+                            face_id: fid_ch, surface_kind: cad_core.tnp.SurfaceKind.Cone,
+                            is_planar: false, is_cylindrical: false, is_internal: false, radius_mm: distance_mm,
+                            area_mm2: 1.41421356 * distance_mm * (state.bbox_max[0] - state.bbox_min[0]),
+                            centroid: [0.5 * (state.bbox_min[0] + state.bbox_max[0]), state.bbox_max[1], state.bbox_max[2]],
+                            normal: [0.0, 0.70710678, 0.70710678],
+                            bbox_min: [state.bbox_min[0], state.bbox_max[1] - distance_mm, state.bbox_max[2] - distance_mm],
+                            bbox_max: [state.bbox_max[0], state.bbox_max[1], state.bbox_max[2]],
+                        })
                     }
                 }
             }
@@ -487,30 +972,72 @@ pub fn evaluate_part_document_incremental(
                 }
             }
             cad_core.part_doc_full.FeatureKindFull.SheetMetal { part } => {
+                let sm_err = ""
                 let fp_opt = try {
                     Option.Some(cad_core.sheet_metal.compute_flat_pattern(part)?)
                 } catch {
-                    cad_core.sheet_metal.SheetMetalError { .. } => Option<cad_core.sheet_metal.FlatPattern2D>.None
+                    cad_core.sheet_metal.SheetMetalError { message } => {
+                        sm_err = message
+                        Option<cad_core.sheet_metal.FlatPattern2D>.None
+                    }
                 }
                 match fp_opt {
                     Option.Some(fp) => {
+                        let mesh_sm = EvalMeshGeometry.empty()
+                        let bmax_sm = [fp.flat_width_mm, part.params.thickness_mm, fp.flat_height_mm]
+                        next_face_id = append_box_to_eval_mesh(mut mesh_sm, [0.0, 0.0, 0.0], bmax_sm, 1u32)
                         state = SolidEvalState {
                             has_solid: true,
                             volume_mm3: fp.blank_area_mm2 * part.params.thickness_mm,
                             surface_area_mm2: fp.blank_area_mm2 * 2.0,
                             bbox_min: [0.0, 0.0, 0.0],
-                            bbox_max: [fp.flat_width_mm, part.params.thickness_mm, fp.flat_height_mm],
+                            bbox_max: bmax_sm,
                             num_faces: 8u64 + fp.bend_lines.len() * 2u64,
                             num_edges: 16u64 + fp.bend_lines.len() * 4u64,
                             num_solids: 1u64,
+                            is_cylindrical: false,
+                            outer_radius_mm: 0.0,
+                            mesh: mesh_sm,
                         }
                     }
-                    Option.None => {}
+                    Option.None => {
+                        diags.push(EvalDiagnostic {
+                            feature_id: node.id,
+                            severity: cad_core.document_featureworks.DiagnosticSeverity.Error,
+                            code: DiagCode.Kernel,
+                            message: "Blechabwicklung fehlgeschlagen: ${sm_err}",
+                            failure_report: Option<cad_core.failure.GeometryFailureReport>.None,
+                        })
+                    }
                 }
             }
             cad_core.part_doc_full.FeatureKindFull.WeldmentFrame { spec } => {
                 let rep = cad_core.weldments.compute_weldment_cut_list(spec, cad_core.materials.MaterialKind.density_g_cm3(doc.material) * 1000.0)
+                let bmin_w: [f64; 3] = [1.0e9, 1.0e9, 1.0e9]
+                let bmax_w: [f64; 3] = [-1.0e9, -1.0e9, -1.0e9]
+                let mi = 0u64
+                while mi < spec.members.len() {
+                    let mem = spec.members[mi]
+                    let (n0, n1) = expand_bbox(bmin_w, bmax_w, mem.start_mm, mem.start_mm)
+                    let (n2, n3) = expand_bbox(n0, n1, mem.end_mm, mem.end_mm)
+                    bmin_w = n2
+                    bmax_w = n3
+                    mi += 1u64
+                }
+                if spec.members.len() == 0u64 {
+                    bmin_w = [0.0, 0.0, 0.0]
+                    bmax_w = [400.0, 300.0, 40.0]
+                } else {
+                    if bmax_w[2] - bmin_w[2] < 20.0 { bmax_w[2] = bmin_w[2] + 40.0 }
+                    if bmax_w[1] - bmin_w[1] < 20.0 { bmax_w[1] = bmin_w[1] + 40.0 }
+                    if bmax_w[0] - bmin_w[0] < 20.0 { bmax_w[0] = bmin_w[0] + 40.0 }
+                }
+                let mesh_cur = state.mesh
+                next_face_id = append_box_to_eval_mesh(mut mesh_cur, bmin_w, bmax_w, next_face_id)
+                state.mesh = mesh_cur
                 state.has_solid = true
+                state.bbox_min = bmin_w
+                state.bbox_max = bmax_w
                 state.volume_mm3 += rep.total_mass_kg * 1.0e6 / std.num.max(cad_core.materials.MaterialKind.density_g_cm3(doc.material), 0.1)
                 state.num_solids = std.num.max(state.num_solids, 1u64)
                 state.num_faces += rep.total_member_count * 6u64

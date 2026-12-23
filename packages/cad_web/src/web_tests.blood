@@ -53,4 +53,18 @@ test "cad_web security hardening and all HTTP workbench routes" {
         sec_remote_ok,
     )
     assert(r_auth.status_code == 200u32)
+
+    // 4. Case-insensitive Content-Length parser & live dynamic /api/mesh.json after feature addition
+    assert(cad_web.server.parse_content_length("POST /api/mcp HTTP/1.1\r\ncontent-length: 4096\r\nHost: localhost") == 4096u64)
+    assert(cad_web.server.parse_content_length("POST /api/mcp HTTP/1.1\r\nContent-Length: 128\r\n") == 128u64)
+
+    let add_sk = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_sketch\",\"arguments\":{\"width_mm\":100.0,\"height_mm\":50.0}}}"
+    let _ = cad_web.server.handle_http_request(mut sess, "POST /api/mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${add_sk.len()}\r\n\r\n${add_sk}", sec)
+    let add_boss = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"extrude_boss\",\"name\":\"Plate\",\"value_mm\":12.0}}}"
+    let _ = cad_web.server.handle_http_request(mut sess, "POST /api/mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${add_boss.len()}\r\n\r\n${add_boss}", sec)
+
+    let r_mesh = cad_web.server.handle_http_request(mut sess, "GET /api/mesh.json HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_mesh.status_code == 200u32 && r_mesh.content_type == "application/json")
+    let mesh_txt = std.bytes.Bytes.from_vec(r_mesh.body_bytes).into_str_lossy()
+    assert(mesh_txt.contains("\"from_live_feature_tree\":true") && mesh_txt.contains("60000"))
 }
