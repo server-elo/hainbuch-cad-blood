@@ -1,6 +1,7 @@
 namespace cad_mcp.mcp_tests
 
 test "mcp_jsonrpc_initialize_list_and_errors" {
+    provide { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let sess = cad_mcp.server.McpSession.new()
 
     let r_init = cad_mcp.server.handle_jsonrpc_request(
@@ -37,9 +38,11 @@ test "mcp_jsonrpc_initialize_list_and_errors" {
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nonexistent/method\"}"
     )
     assert(r_unknown.contains("-32601"))
+    }
 }
 
 test "mcp_stateful_part_and_engineering_tool_calls" {
+    provide { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let sess = cad_mcp.server.McpSession.new()
 
     let r1 = cad_mcp.server.handle_jsonrpc_request(
@@ -127,9 +130,11 @@ test "mcp_stateful_part_and_engineering_tool_calls" {
     assert(r_cam.contains("G710") && r_cam.contains("\"isError\":false"))
 
     assert(sess.tool_calls_count == 14u64)
+    }
 }
 
 test "mcp_all_36_canonical_tools_and_3d_png_renderer" {
+    provide { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let sess = cad_mcp.server.McpSession.new()
     let r_list = cad_mcp.server.handle_jsonrpc_request(
         mut sess,
@@ -255,5 +260,12 @@ test "mcp_all_36_canonical_tools_and_3d_png_renderer" {
             std.sys.IoError { .. } => false
         }
         assert(esc_blocked)
+    }
+    // Verify live OpenCASCADE 7.9.3 STEP AP242 export via cad_export
+    let r_step = cad_mcp.server.handle_jsonrpc_request(
+        mut sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_export\",\"arguments\":{\"format\":\"step\",\"path\":\"/tmp/hainbuch_mcp_live.step\"}}}"
+    )
+    assert(r_step.contains("\"isError\":false") && r_step.contains("occt_live_brep_export\\\":true"))
     }
 }

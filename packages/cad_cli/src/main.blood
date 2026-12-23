@@ -35,6 +35,7 @@ fn help_text() -> str {
     b.push_str("  render [quad|iso|front]                 Render 3D CAD views to pure-Blood PNG\n")
     b.push_str("  cam-demo <fanuc|siemens|heidenhain>     Generate & cross-dialect verify NC program\n")
     b.push_str("  verify-demo                             Engineering verification gate & SHA-256 cert\n")
+    b.push_str("  occt-demo                               Live OpenCASCADE 7.9.3 B-Rep box+bore+STEP AP242 demo\n")
     b.push_str("  mcp-call <jsonrpc_request>              Single-shot JSON-RPC 2.0 MCP call\n")
     b.push_str("  mcp-stdio                               Live newline-delimited JSON-RPC 2.0 MCP server (44 tools)\n")
     b.into_str_lossy()
@@ -58,7 +59,7 @@ fn parse_u64_arg(s: str) -> Option<u64> {
 }
 
 /// Deterministic, side-effect-free CLI command dispatcher (unit-testable directly).
-pub fn dispatch_cli(args: [str]) -> CliOutput {
+pub fn dispatch_cli(args: [str]) -> CliOutput needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     if args.is_empty() {
         return CliOutput { exit_code: 0i32, text: help_text() }
     }
@@ -373,6 +374,48 @@ pub fn dispatch_cli(args: [str]) -> CliOutput {
         return CliOutput { exit_code: 0i32, text: "${resp}\n" }
     }
 
+    if cmd == "occt-demo" {
+        let top_p = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+        let doc = cad_core.part_doc_full.PartDocumentFull.new("Hainbuch_CLI_OCCT", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc, "Sketch1", cad_core.part_doc_full.FeatureKindFull.Sketch {
+                plane: top_p, plane_feature_id: Option.None, sketch_json: "{\"shape\":\"rect\",\"width_mm\":80.0,\"height_mm\":60.0}",
+            },
+        )
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc, "Boss1", cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss {
+                sketch_id: 1u32, depth_mm: 20.0, symmetric: false, reverse: false,
+            },
+        )
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc, "BoreD20", cad_core.part_doc_full.FeatureKindFull.HoleWizard {
+                plane: top_p, x_mm: 0.0, y_mm: 0.0, diameter_mm: 20.0, depth_mm: 25.0,
+                through_all: false, counterbore_dia_mm: 0.0, counterbore_depth_mm: 0.0,
+                thread_designation: Option.None, countersink_dia_mm: 0.0, countersink_angle_deg: 90.0, modeled_thread_3d: false,
+            },
+        )
+        match cad_kernel_ffi.live_occt.evaluate_part_document_live_occt(doc, 0.1) {
+            Option.Some(ev) => {
+                let empty_pmi = Vec.new<cad_kernel_ffi.occt_abi.OcctPmiGdtEntry>()
+                let ok_step = cad_kernel_ffi.live_occt.export_part_step_ap242_live(doc, "/tmp/hainbuch_cli_occt.step", empty_pmi)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("kernel", ev.mesh.kernel_label)
+                w.field_f64("volume_mm3", ev.mesh.volume_mm3)
+                w.field_f64("surface_area_mm2", ev.mesh.surface_area_mm2)
+                w.field_u64("faces", ev.mesh.face_count.to_u64())
+                w.field_u64("edges", ev.mesh.edge_count.to_u64())
+                w.field_u64("triangles", ev.mesh.indices.len() / 3u64)
+                w.field_bool("watertight", ev.mesh.watertight)
+                w.field_bool("step_exported", ok_step)
+                w.end_object()
+                return CliOutput { exit_code: 0i32, text: "${w.finish()}\n" }
+            }
+            Option.None => return CliOutput { exit_code: 1i32, text: "{\"ok\":false,\"error\":\"OCCT evaluation failed\"}\n" },
+        }
+    }
+
     if cmd == "mcp-call" {
         if args.len() < 2u64 {
             return CliOutput { exit_code: 2i32, text: "error: usage: mcp-call <jsonrpc_request>\n" }
@@ -397,7 +440,7 @@ fn write_stdout(s: str) needs { std.sys.Stdio } {
     }
 }
 
-fn run_mcp_stdio() needs { std.sys.Stdio } {
+fn run_mcp_stdio() needs { std.sys.Stdio, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let sess = cad_mcp.server.McpSession.new()
     let pending = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
@@ -462,7 +505,7 @@ fn run_mcp_stdio() needs { std.sys.Stdio } {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
         let raw_args = std.os.args()
         // Strip argv[0] executable path if present (Blood std.os.args passes user args or argv)
         let cmd_args = Vec.new<str>()

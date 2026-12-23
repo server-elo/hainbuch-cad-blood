@@ -1,10 +1,14 @@
 Package {
     name: "cad_web"
-    version: "3.0.0"
+    version: "4.0.0"
     entry: "cad_web.server.main"
     deps: [
         Dep { name: "cad_core" }
         Dep { name: "cad_sketch" }
-        Dep { name: "cad_mcp" }
+        Dep { name: "cad_kernel_ffi", allow_ffi: true }
+        Dep { name: "cad_mcp", allow_ffi: true }
     ]
+    ffi: Ffi {
+        symbols: ["occt_*"]
+    }
 }

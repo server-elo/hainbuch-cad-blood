@@ -287,9 +287,10 @@ uint64_t occt_make_cylinder(double radius, double height, double ox, double oy, 
     } catch (...) { return 0; }
 }
 
-uint64_t occt_extrude_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double depth, uint8_t symmetric) {
-    if (!pts_xy || pts_len < 6 || (pts_len % 2) != 0 || !std::isfinite(depth) || std::fabs(depth) < 1e-9)
+uint64_t occt_extrude_polygon(const OcctPlaneFrame *frame_ptr, size_t frame_len, const double *pts_xy, size_t pts_len, double depth, uint8_t symmetric) {
+    if (!frame_ptr || frame_len < 1 || !pts_xy || pts_len < 6 || (pts_len % 2) != 0 || !std::isfinite(depth) || std::fabs(depth) < 1e-9)
         return 0;
+    const OcctPlaneFrame frame = frame_ptr[0];
     ProfiledLock lock;
     try {
         BRepBuilderAPI_MakePolygon poly;
@@ -309,9 +310,10 @@ uint64_t occt_extrude_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t
     } catch (...) { return 0; }
 }
 
-uint64_t occt_extrude_circle(OcctPlaneFrame frame, double cx, double cy, double radius, double depth, uint8_t symmetric) {
-    if (!std::isfinite(radius) || radius <= 0.0 || !std::isfinite(depth) || std::fabs(depth) < 1e-9)
+uint64_t occt_extrude_circle(const OcctPlaneFrame *frame_ptr, size_t frame_len, double cx, double cy, double radius, double depth, uint8_t symmetric) {
+    if (!frame_ptr || frame_len < 1 || !std::isfinite(radius) || radius <= 0.0 || !std::isfinite(depth) || std::fabs(depth) < 1e-9)
         return 0;
+    const OcctPlaneFrame frame = frame_ptr[0];
     ProfiledLock lock;
     try {
         double start_w = symmetric ? (-0.5 * depth) : 0.0;
@@ -329,9 +331,10 @@ uint64_t occt_extrude_circle(OcctPlaneFrame frame, double cx, double cy, double 
     } catch (...) { return 0; }
 }
 
-uint64_t occt_revolve_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double angle_deg) {
-    if (!pts_xy || pts_len < 6 || (pts_len % 2) != 0 || !std::isfinite(angle_deg) || std::fabs(angle_deg) < 1e-6)
+uint64_t occt_revolve_polygon(const OcctPlaneFrame *frame_ptr, size_t frame_len, const double *pts_xy, size_t pts_len, double angle_deg) {
+    if (!frame_ptr || frame_len < 1 || !pts_xy || pts_len < 6 || (pts_len % 2) != 0 || !std::isfinite(angle_deg) || std::fabs(angle_deg) < 1e-6)
         return 0;
+    const OcctPlaneFrame frame = frame_ptr[0];
     ProfiledLock lock;
     try {
         BRepBuilderAPI_MakePolygon poly;
@@ -627,8 +630,9 @@ uint64_t occt_shell_multi_thickness(
     } catch (...) { return 0; }
 }
 
-uint64_t occt_loft_circles(OcctPlaneFrame frame, double bottom_dia, double mid_dia, double top_dia, double height, uint8_t ruled) {
-    if (!std::isfinite(bottom_dia) || !std::isfinite(mid_dia) || !std::isfinite(top_dia) || !std::isfinite(height)) return 0;
+uint64_t occt_loft_circles(const OcctPlaneFrame *frame_ptr, size_t frame_len, double bottom_dia, double mid_dia, double top_dia, double height, uint8_t ruled) {
+    if (!frame_ptr || frame_len < 1 || !std::isfinite(bottom_dia) || !std::isfinite(mid_dia) || !std::isfinite(top_dia) || !std::isfinite(height)) return 0;
+    const OcctPlaneFrame frame = frame_ptr[0];
     if (bottom_dia <= 0.0 || mid_dia <= 0.0 || top_dia <= 0.0 || height <= 0.0) return 0;
     ProfiledLock lock;
     try {
@@ -688,8 +692,9 @@ uint64_t occt_sweep_pipe(const double *spine_xyz, size_t coords_len, double oute
     } catch (...) { return 0; }
 }
 
-uint64_t occt_draft_faces(uint64_t shape, OcctPlaneFrame neutral_frame, double angle_deg, const uint32_t *face_ids, size_t len) {
-    if (!std::isfinite(angle_deg) || std::fabs(angle_deg) < 1e-4 || std::fabs(angle_deg) >= 85.0) return 0;
+uint64_t occt_draft_faces(uint64_t shape, const OcctPlaneFrame *frame_ptr, size_t frame_len, double angle_deg, const uint32_t *face_ids, size_t len) {
+    if (!frame_ptr || frame_len < 1 || !std::isfinite(angle_deg) || std::fabs(angle_deg) < 1e-4 || std::fabs(angle_deg) >= 85.0) return 0;
+    const OcctPlaneFrame neutral_frame = frame_ptr[0];
     ProfiledLock lock;
     TopoDS_Shape s;
     if (!fetch_shape(shape, s)) return 0;
@@ -729,7 +734,9 @@ uint64_t occt_draft_faces(uint64_t shape, OcctPlaneFrame neutral_frame, double a
     } catch (...) { return 0; }
 }
 
-uint64_t occt_mirror(uint64_t shape, OcctPlaneFrame plane_frame, uint8_t fuse_with_original) {
+uint64_t occt_mirror(uint64_t shape, const OcctPlaneFrame *frame_ptr, size_t frame_len, uint8_t fuse_with_original) {
+    if (!frame_ptr || frame_len < 1) return 0;
+    const OcctPlaneFrame plane_frame = frame_ptr[0];
     ProfiledLock lock;
     TopoDS_Shape s;
     if (!fetch_shape(shape, s)) return 0;
@@ -872,13 +879,13 @@ int32_t occt_inertia_tensor(uint64_t shape, OcctInertiaProps *out_inertia, size_
     } catch (...) { return -2; }
 }
 
-int32_t occt_project_point_brep(uint64_t shape, OcctVec3 pt, OcctBrepProjection *out_proj, size_t len) {
+int32_t occt_project_point_brep(uint64_t shape, double px, double py, double pz, OcctBrepProjection *out_proj, size_t len) {
     if (!out_proj || len < 1) return -1;
     ProfiledLock lock;
     TopoDS_Shape s;
     if (!fetch_shape(shape, s)) return -1;
     try {
-        gp_Pnt q(pt.x, pt.y, pt.z);
+        gp_Pnt q(px, py, pz);
         TopoDS_Shape vtx = BRepBuilderAPI_MakeVertex(q);
         BRepExtrema_DistShapeShape dist(vtx, s);
         dist.Perform();

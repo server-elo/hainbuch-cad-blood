@@ -1,0 +1,693 @@
+namespace cad_kernel_ffi.live_occt
+
+// Live Runtime OpenCASCADE 7.9.3 B-Rep Evaluation, Tessellation, Topology Inspection,
+// Exact B-Rep Projection / Point-in-Solid Classification & STEP AP242 / IGES / STL I/O.
+// Calls the native linked 42-function `OcctBridge` C-ABI directly at runtime while
+// guaranteeing deterministic handle cleanup (`occt_free_shape` / `occt_tessellate_free`).
+
+pub struct LiveOcctMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub tri_face_ids: Vec<u32>,
+    pub edge_positions: Vec<[f64; 3]>,
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub com_mm: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub face_count: u32,
+    pub edge_count: u32,
+    pub solid_count: u32,
+    pub watertight: bool,
+    pub min_edge_length_mm: f64,
+    pub kernel_label: str,
+}
+
+pub struct LiveOcctEvalOutput {
+    pub mesh: LiveOcctMesh,
+    pub faces: Vec<cad_kernel_ffi.occt_abi.OcctFaceInfo>,
+    pub edges: Vec<cad_kernel_ffi.occt_abi.OcctEdgeInfo>,
+    pub boolean_history_count: u32,
+    pub warnings: Vec<str>,
+}
+
+fn default_mass_props() -> cad_kernel_ffi.occt_abi.OcctMassProps {
+    cad_kernel_ffi.occt_abi.OcctMassProps {
+        volume_mm3: 0.0, surface_area_mm2: 0.0,
+        com_x: 0.0, com_y: 0.0, com_z: 0.0,
+        bbox_min_x: 0.0, bbox_min_y: 0.0, bbox_min_z: 0.0,
+        bbox_max_x: 0.0, bbox_max_y: 0.0, bbox_max_z: 0.0,
+        num_faces: 0u32, num_edges: 0u32, num_solids: 0u32,
+    }
+}
+
+fn default_tess_meta() -> cad_kernel_ffi.occt_abi.OcctTessellationMeta {
+    cad_kernel_ffi.occt_abi.OcctTessellationMeta {
+        mesh_handle: 0u64, num_vertices: 0u64, num_indices: 0u64,
+        num_triangles: 0u64, num_faces: 0u32, num_edges: 0u32, watertight: 0u8,
+    }
+}
+
+fn default_face_info() -> cad_kernel_ffi.occt_abi.OcctFaceInfo {
+    cad_kernel_ffi.occt_abi.OcctFaceInfo {
+        face_id: 0u32, surface_kind: 0u8, is_planar: 0u8, is_cylindrical: 0u8, is_internal: 0u8,
+        radius_mm: 0.0, area_mm2: 0.0,
+        cx: 0.0, cy: 0.0, cz: 0.0, nx: 0.0, ny: 0.0, nz: 0.0,
+        min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0,
+    }
+}
+
+fn default_edge_info() -> cad_kernel_ffi.occt_abi.OcctEdgeInfo {
+    cad_kernel_ffi.occt_abi.OcctEdgeInfo {
+        edge_id: 0u32, curve_kind: 0u8, adj_face_a: 0u32, adj_face_b: 0u32,
+        length_mm: 0.0, radius_mm: 0.0,
+        p0_x: 0.0, p0_y: 0.0, p0_z: 0.0, p1_x: 0.0, p1_y: 0.0, p1_z: 0.0,
+        mid_x: 0.0, mid_y: 0.0, mid_z: 0.0,
+    }
+}
+
+fn default_bool_recovery() -> cad_kernel_ffi.occt_abi.OcctBooleanRecovery {
+    cad_kernel_ffi.occt_abi.OcctBooleanRecovery {
+        used_boolean: 0u8, healing_applied: 0u8, stage_used: 0u32,
+        healing_ambiguous_faces: 0u32, healing_unmatched_faces: 0u32,
+        fuzzy_used_mm: 0.0, max_allowed_fuzzy_mm: 0.0, min_edge_length_mm: 0.0,
+        model_scale_mm: 0.0, max_existing_tol_mm: 0.0, min_gap_guard_mm: 0.0,
+    }
+}
+
+fn default_hist_entry() -> cad_kernel_ffi.occt_abi.OcctFaceHistoryEntry {
+    cad_kernel_ffi.occt_abi.OcctFaceHistoryEntry { old_face_id: 0u32, new_face_id: 0u32, status: 0u8 }
+}
+
+fn default_brep_proj() -> cad_kernel_ffi.occt_abi.OcctBrepProjection {
+    cad_kernel_ffi.occt_abi.OcctBrepProjection {
+        closest_x: 0.0, closest_y: 0.0, closest_z: 0.0,
+        normal_x: 0.0, normal_y: 0.0, normal_z: 0.0,
+        signed_distance_mm: 0.0, projection_residual_mm: 0.0,
+        face_id: 0u32, projection_status: 2u8, globally_certified: 0u8, valid: 0u8,
+    }
+}
+
+fn plane_ref_to_occt(p: cad_core.part_doc_full.PlaneRefFull) -> cad_kernel_ffi.occt_abi.OcctPlaneFrame {
+    let f = cad_core.part_doc_full.PlaneRefFull.to_frame(p)
+    cad_kernel_ffi.occt_abi.OcctPlaneFrame {
+        ox: f.origin[0], oy: f.origin[1], oz: f.origin[2],
+        ux: f.u_axis[0], uy: f.u_axis[1], uz: f.u_axis[2],
+        vx: f.v_axis[0], vy: f.v_axis[1], vz: f.v_axis[2],
+        nx: f.normal[0], ny: f.normal[1], nz: f.normal[2],
+    }
+}
+
+fn top_plane_frame() -> cad_kernel_ffi.occt_abi.OcctPlaneFrame {
+    cad_kernel_ffi.occt_abi.OcctPlaneFrame {
+        ox: 0.0, oy: 0.0, oz: 0.0,
+        ux: 1.0, uy: 0.0, uz: 0.0,
+        vx: 0.0, vy: 0.0, vz: -1.0,
+        nx: 0.0, ny: 1.0, nz: 0.0,
+    }
+}
+
+fn occt_boolean_op(
+    op_code: u8,
+    base: u64,
+    tool: u64,
+    mut total_hist: u32,
+) -> u64 needs { cad_kernel_ffi.occt_abi.OcctBridge } {
+    let rec = [default_bool_recovery()]
+    let hist = Vec.new<cad_kernel_ffi.occt_abi.OcctFaceHistoryEntry>()
+    let hi = 0u64
+    while hi < 64u64 {
+        hist.push(default_hist_entry())
+        hi += 1u64
+    }
+    let hcnt = [0u32]
+    let out = cad_kernel_ffi.occt_abi.OcctBridge.boolean_with_recovery(
+        op_code, base, tool, 5e-4, mut rec, mut hist, mut hcnt,
+    )
+    if out != 0u64 {
+        total_hist += hcnt[0u64]
+    }
+    out
+}
+
+/// Builds a live OpenCASCADE 7.9.3 B-Rep shape handle from a `PartDocumentFull`.
+/// Caller MUST release non-zero handles via `OcctBridge.free_shape`.
+fn build_occt_solid_handle(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    mut total_hist: u32,
+    mut warnings: Vec<str>,
+) -> u64 needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let cur: u64 = 0u64
+    let sk_w = 80.0
+    let sk_h = 60.0
+    let sk_r = 0.0
+    let sk_is_circle = false
+
+    let fi = 0u64
+    while fi < doc.features.len() {
+        let feat = doc.features[fi]
+        if !feat.suppressed {
+            match feat.kind {
+                cad_core.part_doc_full.FeatureKindFull.Sketch { sketch_json, .. } => {
+                    let b = cad_core.eval_pipeline.parse_sketch_profile_bounds(sketch_json)
+                    if b.is_circle && b.radius_mm > 0.1 {
+                        sk_is_circle = true
+                        sk_r = b.radius_mm
+                        sk_w = b.radius_mm * 2.0
+                        sk_h = b.radius_mm * 2.0
+                    } else if b.width_mm > 0.1 && b.depth_mm > 0.1 {
+                        sk_is_circle = false
+                        sk_w = b.width_mm
+                        sk_h = b.depth_mm
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.SketchOnFace { sketch_json, .. } => {
+                    let b = cad_core.eval_pipeline.parse_sketch_profile_bounds(sketch_json)
+                    if b.is_circle && b.radius_mm > 0.1 {
+                        sk_is_circle = true
+                        sk_r = b.radius_mm
+                        sk_w = b.radius_mm * 2.0
+                        sk_h = b.radius_mm * 2.0
+                    } else if b.width_mm > 0.1 && b.depth_mm > 0.1 {
+                        sk_is_circle = false
+                        sk_w = b.width_mm
+                        sk_h = b.depth_mm
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { depth_mm, symmetric, reverse, .. } => {
+                    let depth = if depth_mm > 0.1 { depth_mm } else { 20.0 }
+                    let oy = if symmetric { -0.5 * depth } else if reverse { -depth } else { 0.0 }
+                    let tool = if sk_is_circle && sk_r > 0.1 {
+                        cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(sk_r, depth, 0.0, oy, 0.0, 0.0, 1.0, 0.0)
+                    } else {
+                        cad_kernel_ffi.occt_abi.OcctBridge.make_box(sk_w, depth, sk_h, -0.5 * sk_w, oy, -0.5 * sk_h)
+                    }
+                    if tool != 0u64 {
+                        if cur == 0u64 {
+                            cur = tool
+                        } else {
+                            let fused = occt_boolean_op(0u8, cur, tool, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(tool)
+                            if fused != 0u64 {
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                                cur = fused
+                            } else {
+                                warnings.push("OCCT ExtrudeBoss fuse failed for ${feat.name}")
+                            }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.ExtrudeCut { depth_mm, through_all, .. } => {
+                    if cur != 0u64 {
+                        let depth = if through_all { 200.0 } else if depth_mm > 0.1 { depth_mm + 4.0 } else { 40.0 }
+                        let cw = if sk_w * 0.35 > 4.0 { sk_w * 0.35 } else { 4.0 }
+                        let ch = if sk_h * 0.35 > 4.0 { sk_h * 0.35 } else { 4.0 }
+                        let tool = if sk_is_circle && sk_r > 0.1 {
+                            cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(sk_r, depth, 0.0, -2.0, 0.0, 0.0, 1.0, 0.0)
+                        } else {
+                            cad_kernel_ffi.occt_abi.OcctBridge.make_box(cw, depth, ch, -0.5 * cw, -2.0, -0.5 * ch)
+                        }
+                        if tool != 0u64 {
+                            let cut_s = occt_boolean_op(1u8, cur, tool, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(tool)
+                            if cut_s != 0u64 {
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                                cur = cut_s
+                            } else {
+                                warnings.push("OCCT ExtrudeCut failed for ${feat.name}")
+                            }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.HoleWizard { x_mm, y_mm, diameter_mm, depth_mm, through_all, counterbore_dia_mm, counterbore_depth_mm, .. } => {
+                    if cur != 0u64 {
+                        let r = if diameter_mm > 0.2 { 0.5 * diameter_mm } else { 5.0 }
+                        let h = if through_all { 200.0 } else if depth_mm > 0.2 { depth_mm + 6.0 } else { 60.0 }
+                        let bore = cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(r, h, x_mm, -3.0, y_mm, 0.0, 1.0, 0.0)
+                        if bore != 0u64 {
+                            let drilled = occt_boolean_op(1u8, cur, bore, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(bore)
+                            if drilled != 0u64 {
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                                cur = drilled
+                            } else {
+                                warnings.push("OCCT HoleWizard cut failed for ${feat.name}")
+                            }
+                        }
+                        if counterbore_dia_mm > diameter_mm && counterbore_depth_mm > 0.2 {
+                            let cb = cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(
+                                0.5 * counterbore_dia_mm, counterbore_depth_mm + 2.0, x_mm, -1.0, y_mm, 0.0, 1.0, 0.0,
+                            )
+                            if cb != 0u64 {
+                                let d2 = occt_boolean_op(1u8, cur, cb, mut total_hist)
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cb)
+                                if d2 != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = d2 }
+                            }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.CircularHolePattern { bolt_circle_dia_mm, hole_dia_mm, count, start_angle_deg, depth_mm, through_all, .. } => {
+                    if cur != 0u64 && count > 0u32 && hole_dia_mm > 0.2 {
+                        let bcr = 0.5 * bolt_circle_dia_mm
+                        let hr = 0.5 * hole_dia_mm
+                        let hh = if through_all { 200.0 } else if depth_mm > 0.2 { depth_mm + 6.0 } else { 60.0 }
+                        let n_holes = if count > 24u32 { 24u32 } else { count }
+                        let hi = 0u32
+                        while hi < n_holes {
+                            let ang = (start_angle_deg + (360.0 * hi.to_f64()) / n_holes.to_f64()) * 0.017453292519943295
+                            let hx = bcr * std.f64.cos(ang)
+                            let hz = bcr * std.f64.sin(ang)
+                            let cyl = cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(hr, hh, hx, -3.0, hz, 0.0, 1.0, 0.0)
+                            if cyl != 0u64 {
+                                let cut_h = occt_boolean_op(1u8, cur, cyl, mut total_hist)
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cyl)
+                                if cut_h != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = cut_h }
+                            }
+                            hi += 1u32
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.RevolveBoss { angle_deg, .. } => {
+                    let r = if sk_r > 0.1 { sk_r } else { 0.5 * sk_w }
+                    let h = if sk_h > 0.1 { sk_h } else { 40.0 }
+                    let tool = if angle_deg >= 359.0 {
+                        cad_kernel_ffi.occt_abi.OcctBridge.make_cylinder(r, h, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+                    } else {
+                        let poly: Vec<f64> = [0.5, 0.0, r, 0.0, r, h, 0.5, h]
+                        let tf = [top_plane_frame()]
+                        cad_kernel_ffi.occt_abi.OcctBridge.revolve_polygon(tf, poly, angle_deg)
+                    }
+                    if tool != 0u64 {
+                        if cur == 0u64 { cur = tool } else {
+                            let fused = occt_boolean_op(0u8, cur, tool, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(tool)
+                            if fused != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = fused }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.LoftConic { plane, bottom_dia_mm, mid_dia_mm, top_dia_mm, height_mm, ruled } => {
+                    let h = if height_mm > 0.2 { height_mm } else { 50.0 }
+                    let d0 = if bottom_dia_mm > 0.2 { bottom_dia_mm } else { 60.0 }
+                    let d1 = if mid_dia_mm > 0.2 { mid_dia_mm } else { 50.0 }
+                    let d2 = if top_dia_mm > 0.2 { top_dia_mm } else { 40.0 }
+                    let pf = [plane_ref_to_occt(plane)]
+                    let tool = cad_kernel_ffi.occt_abi.OcctBridge.loft_circles(pf, d0, d1, d2, h, if ruled { 1u8 } else { 0u8 })
+                    if tool != 0u64 {
+                        if cur == 0u64 { cur = tool } else {
+                            let fused = occt_boolean_op(0u8, cur, tool, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(tool)
+                            if fused != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = fused }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.SweepPipe { spine_points, outer_dia_mm, wall_mm, cut, .. } => {
+                    if spine_points.len() >= 2u64 && outer_dia_mm > 0.4 {
+                        let flat = Vec.with_capacity<f64>(spine_points.len() * 3u64)
+                        let si = 0u64
+                        while si < spine_points.len() {
+                            flat.push(spine_points[si][0]); flat.push(spine_points[si][1]); flat.push(spine_points[si][2])
+                            si += 1u64
+                        }
+                        let r_out = 0.5 * outer_dia_mm
+                        let r_in = if wall_mm > 0.1 && wall_mm < r_out { r_out - wall_mm } else { 0.0 }
+                        let pipe = cad_kernel_ffi.occt_abi.OcctBridge.sweep_pipe(flat, r_out, r_in)
+                        if pipe != 0u64 {
+                            if cur == 0u64 { cur = pipe } else {
+                                let res = occt_boolean_op(if cut { 1u8 } else { 0u8 }, cur, pipe, mut total_hist)
+                                cad_kernel_ffi.occt_abi.OcctBridge.free_shape(pipe)
+                                if res != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = res }
+                            }
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids, radius_mm, radius_end_mm } => {
+                    if cur != 0u64 && radius_mm > 0.05 {
+                        let fil: u64 = match radius_end_mm {
+                            Option.Some(r_end) => {
+                                let eid = if !edge_ids.is_empty() { edge_ids[0u64] } else { 1u32 }
+                                cad_kernel_ffi.occt_abi.OcctBridge.fillet_variable(cur, eid, radius_mm, r_end)
+                            }
+                            Option.None => {
+                                let e_ids = Vec.new<u32>()
+                                if !edge_ids.is_empty() {
+                                    let ei = 0u64
+                                    while ei < edge_ids.len() { e_ids.push(edge_ids[ei]); ei += 1u64 }
+                                } else {
+                                    e_ids.push(1u32); e_ids.push(2u32); e_ids.push(3u32); e_ids.push(4u32)
+                                }
+                                cad_kernel_ffi.occt_abi.OcctBridge.fillet(cur, e_ids, radius_mm)
+                            }
+                        }
+                        if fil != 0u64 {
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                            cur = fil
+                        } else {
+                            warnings.push("OCCT Fillet skipped (radius ${radius_mm} mm exceeded local edge limit)")
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.Chamfer { edge_ids, distance_mm } => {
+                    if cur != 0u64 && distance_mm > 0.05 {
+                        let e_ids = Vec.new<u32>()
+                        if !edge_ids.is_empty() {
+                            let ei = 0u64
+                            while ei < edge_ids.len() { e_ids.push(edge_ids[ei]); ei += 1u64 }
+                        } else {
+                            e_ids.push(1u32); e_ids.push(2u32)
+                        }
+                        let ch = cad_kernel_ffi.occt_abi.OcctBridge.chamfer(cur, e_ids, distance_mm)
+                        if ch != 0u64 {
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                            cur = ch
+                        } else {
+                            warnings.push("OCCT Chamfer skipped for ${feat.name}")
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.AsymmetricChamfer { edge_ids, dist1_mm, dist2_mm } => {
+                    if cur != 0u64 && dist1_mm > 0.05 && dist2_mm > 0.05 {
+                        let e_ids = Vec.new<u32>()
+                        if !edge_ids.is_empty() {
+                            let ei = 0u64
+                            while ei < edge_ids.len() { e_ids.push(edge_ids[ei]); ei += 1u64 }
+                        } else {
+                            e_ids.push(1u32)
+                        }
+                        let ch = cad_kernel_ffi.occt_abi.OcctBridge.chamfer_asymmetric(cur, e_ids, dist1_mm, dist2_mm)
+                        if ch != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = ch }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.Shell { remove_face_ids, thickness_mm, .. } => {
+                    if cur != 0u64 && thickness_mm > 0.1 {
+                        let rm = Vec.new<u32>()
+                        if !remove_face_ids.is_empty() {
+                            let ri = 0u64
+                            while ri < remove_face_ids.len() { rm.push(remove_face_ids[ri]); ri += 1u64 }
+                        } else {
+                            rm.push(1u32)
+                        }
+                        let sh = cad_kernel_ffi.occt_abi.OcctBridge.shell(cur, rm, thickness_mm)
+                        if sh != 0u64 {
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur)
+                            cur = sh
+                        } else {
+                            warnings.push("OCCT Shell skipped for ${feat.name}")
+                        }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.Draft { neutral_plane, angle_deg } => {
+                    if cur != 0u64 && std.f64.abs(angle_deg) > 0.05 {
+                        let empty_f = Vec.new<u32>()
+                        let np = [plane_ref_to_occt(neutral_plane)]
+                        let dr = cad_kernel_ffi.occt_abi.OcctBridge.draft_faces(cur, np, angle_deg, empty_f)
+                        if dr != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = dr }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.MirrorBody { plane, fuse } => {
+                    if cur != 0u64 {
+                        let mp = [plane_ref_to_occt(plane)]
+                        let mir = cad_kernel_ffi.occt_abi.OcctBridge.mirror(cur, mp, if fuse { 1u8 } else { 0u8 })
+                        if mir != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = mir }
+                    }
+                }
+                cad_core.part_doc_full.FeatureKindFull.ImportedStep { path } => {
+                    let imp = try {
+                        let cp = std.ffi.CStr.from_str(path)?
+                        cad_kernel_ffi.occt_abi.OcctBridge.import_step(cp)
+                    } catch {
+                        std.Malformed { .. } => 0u64
+                    }
+                    if imp != 0u64 {
+                        if cur == 0u64 { cur = imp } else {
+                            let fused = occt_boolean_op(0u8, cur, imp, mut total_hist)
+                            cad_kernel_ffi.occt_abi.OcctBridge.free_shape(imp)
+                            if fused != 0u64 { cad_kernel_ffi.occt_abi.OcctBridge.free_shape(cur); cur = fused }
+                        }
+                    } else {
+                        warnings.push("OCCT ImportedStep failed for ${path}")
+                    }
+                }
+                _ => {}
+            }
+        }
+        fi += 1u64
+    }
+    cur
+}
+
+fn inspect_and_tessellate_handle(
+    shape: u64,
+    lin_def_mm: f64,
+    hist_cnt: u32,
+    warnings: Vec<str>,
+) -> Option<LiveOcctEvalOutput> needs { cad_kernel_ffi.occt_abi.OcctBridge } {
+    if shape == 0u64 { return Option.None }
+    let mp_arr = [default_mass_props()]
+    if cad_kernel_ffi.occt_abi.OcctBridge.mass_properties(shape, mut mp_arr) != 0i32 {
+        return Option.None
+    }
+    let mp = mp_arr[0u64]
+    let min_e = cad_kernel_ffi.occt_abi.OcctBridge.get_min_edge_length(shape)
+
+    let defl = if lin_def_mm > 0.005 { lin_def_mm } else { 0.1 }
+    let tm_arr = [default_tess_meta()]
+    if cad_kernel_ffi.occt_abi.OcctBridge.tessellate_prepare(shape, defl, 0.35, mut tm_arr) != 0i32 {
+        return Option.None
+    }
+    let tm = tm_arr[0u64]
+    let nv = tm.num_vertices
+    let ni = tm.num_indices
+    let nt = tm.num_triangles
+
+    let raw_pos = Vec.with_capacity<f64>(nv * 3u64)
+    let raw_nrm = Vec.with_capacity<f64>(nv * 3u64)
+    let k = 0u64
+    while k < nv * 3u64 {
+        raw_pos.push(0.0); raw_nrm.push(0.0)
+        k += 1u64
+    }
+    let idx_buf = Vec.with_capacity<u32>(ni)
+    let ii = 0u64
+    while ii < ni { idx_buf.push(0u32); ii += 1u64 }
+    let tf_buf = Vec.with_capacity<u32>(nt)
+    let ti = 0u64
+    while ti < nt { tf_buf.push(0u32); ti += 1u64 }
+
+    let copy_rc = cad_kernel_ffi.occt_abi.OcctBridge.tessellate_copy_mesh(
+        tm.mesh_handle, mut raw_pos, mut raw_nrm, mut idx_buf, mut tf_buf,
+    )
+    cad_kernel_ffi.occt_abi.OcctBridge.tessellate_free(tm.mesh_handle)
+    if copy_rc != 0i32 { return Option.None }
+
+    let positions = Vec.with_capacity<[f64; 3]>(nv)
+    let normals = Vec.with_capacity<[f64; 3]>(nv)
+    let vi = 0u64
+    while vi < nv {
+        let base = vi * 3u64
+        positions.push([raw_pos[base], raw_pos[base + 1u64], raw_pos[base + 2u64]])
+        normals.push([raw_nrm[base], raw_nrm[base + 1u64], raw_nrm[base + 2u64]])
+        vi += 1u64
+    }
+
+    let face_buf = Vec.with_capacity<cad_kernel_ffi.occt_abi.OcctFaceInfo>(256u64)
+    let fi = 0u64
+    while fi < 256u64 { face_buf.push(default_face_info()); fi += 1u64 }
+    let nf_raw = cad_kernel_ffi.occt_abi.OcctBridge.inspect_faces(shape, mut face_buf)
+    let nf = if nf_raw > 0i32 { nf_raw.to_u64() } else { 0u64 }
+    let faces = Vec.with_capacity<cad_kernel_ffi.occt_abi.OcctFaceInfo>(nf)
+    let fidx = 0u64
+    while fidx < nf && fidx < face_buf.len() {
+        faces.push(face_buf[fidx].clone())
+        fidx += 1u64
+    }
+
+    let edge_buf = Vec.with_capacity<cad_kernel_ffi.occt_abi.OcctEdgeInfo>(512u64)
+    let ei = 0u64
+    while ei < 512u64 { edge_buf.push(default_edge_info()); ei += 1u64 }
+    let ne_raw = cad_kernel_ffi.occt_abi.OcctBridge.inspect_edges(shape, mut edge_buf)
+    let ne = if ne_raw > 0i32 { ne_raw.to_u64() } else { 0u64 }
+    let edges = Vec.with_capacity<cad_kernel_ffi.occt_abi.OcctEdgeInfo>(ne)
+    let edge_positions = Vec.with_capacity<[f64; 3]>(ne * 4u64)
+    let eidx = 0u64
+    while eidx < ne && eidx < edge_buf.len() {
+        let e = edge_buf[eidx].clone()
+        edge_positions.push([e.p0_x, e.p0_y, e.p0_z])
+        edge_positions.push([e.mid_x, e.mid_y, e.mid_z])
+        edge_positions.push([e.mid_x, e.mid_y, e.mid_z])
+        edge_positions.push([e.p1_x, e.p1_y, e.p1_z])
+        edges.push(e)
+        eidx += 1u64
+    }
+
+    let mesh = LiveOcctMesh {
+        positions: positions,
+        normals: normals,
+        indices: idx_buf,
+        tri_face_ids: tf_buf,
+        edge_positions: edge_positions,
+        volume_mm3: mp.volume_mm3,
+        surface_area_mm2: mp.surface_area_mm2,
+        com_mm: [mp.com_x, mp.com_y, mp.com_z],
+        bbox_min: [mp.bbox_min_x, mp.bbox_min_y, mp.bbox_min_z],
+        bbox_max: [mp.bbox_max_x, mp.bbox_max_y, mp.bbox_max_z],
+        face_count: mp.num_faces,
+        edge_count: mp.num_edges,
+        solid_count: mp.num_solids,
+        watertight: tm.watertight == 1u8,
+        min_edge_length_mm: min_e,
+        kernel_label: "OpenCASCADE 7.9.3 Live B-Rep",
+    }
+    Option.Some(LiveOcctEvalOutput {
+        mesh: mesh,
+        faces: faces,
+        edges: edges,
+        boolean_history_count: hist_cnt,
+        warnings: warnings.clone(),
+    })
+}
+
+/// Evaluates a `PartDocumentFull` directly on the live linked OpenCASCADE 7.9.3 B-Rep kernel!
+pub fn evaluate_part_document_live_occt(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    lin_def_mm: f64,
+) -> Option<LiveOcctEvalOutput> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return Option.None }
+    let res = inspect_and_tessellate_handle(shape, lin_def_mm, hist_cnt, warnings)
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    res
+}
+
+/// Exports the live OpenCASCADE 7.9.3 B-Rep solid of `doc` to ISO 10303-242 STEP AP242 (with optional XCAF PMI).
+pub fn export_part_step_ap242_live(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    path: str,
+    pmi_entries: [cad_kernel_ffi.occt_abi.OcctPmiGdtEntry],
+) -> bool needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return false }
+    let rc = try {
+        let c_path = std.ffi.CStr.from_str(path)?
+        if pmi_entries.is_empty() {
+            cad_kernel_ffi.occt_abi.OcctBridge.export_step_ap242(shape, c_path)
+        } else {
+            let c_name = std.ffi.CStr.from_str(doc.name)?
+            cad_kernel_ffi.occt_abi.OcctBridge.export_step_ap242_pmi(shape, c_name, pmi_entries, c_path)
+        }
+    } catch {
+        std.Malformed { .. } => -1i32
+    }
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    rc == 0i32
+}
+
+/// Imports an external STEP AP214/AP242 file via live OpenCASCADE 7.9.3 and tessellates + inspects its topology.
+pub fn import_step_file_live_occt(
+    path: str,
+    lin_def_mm: f64,
+) -> Option<LiveOcctEvalOutput> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let shape = try {
+        let c_path = std.ffi.CStr.from_str(path)?
+        cad_kernel_ffi.occt_abi.OcctBridge.import_step(c_path)
+    } catch {
+        std.Malformed { .. } => 0u64
+    }
+    if shape == 0u64 { return Option.None }
+    let warnings = Vec.new<str>()
+    if cad_kernel_ffi.occt_abi.OcctBridge.validate_shape(shape) == 0u8 {
+        warnings.push("Imported STEP shape failed BRepCheck_Analyzer; consider deep_heal")
+    }
+    let res = inspect_and_tessellate_handle(shape, lin_def_mm, 0u32, warnings)
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    res
+}
+
+/// Exports the live OpenCASCADE 7.9.3 B-Rep solid of `doc` to IGES or STL.
+pub fn export_part_iges_live(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    path: str,
+) -> bool needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return false }
+    let rc = try {
+        let c_path = std.ffi.CStr.from_str(path)?
+        cad_kernel_ffi.occt_abi.OcctBridge.export_iges(shape, c_path)
+    } catch {
+        std.Malformed { .. } => -1i32
+    }
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    rc == 0i32
+}
+
+pub fn export_part_stl_live(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    path: str,
+    lin_def_mm: f64,
+) -> bool needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return false }
+    let rc = try {
+        let c_path = std.ffi.CStr.from_str(path)?
+        cad_kernel_ffi.occt_abi.OcctBridge.export_stl(shape, c_path, if lin_def_mm > 0.005 { lin_def_mm } else { 0.1 })
+    } catch {
+        std.Malformed { .. } => -1i32
+    }
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    rc == 0i32
+}
+
+/// Exact OpenCASCADE 7.9.3 B-Rep point projection for precision CMM metrology.
+pub fn project_points_on_part_live_occt(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    pts: [[f64; 3]],
+) -> Vec<cad_kernel_ffi.occt_abi.OcctBrepProjection> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let out = Vec.with_capacity<cad_kernel_ffi.occt_abi.OcctBrepProjection>(pts.len())
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return out }
+    let i = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        let pr = [default_brep_proj()]
+        let _ = cad_kernel_ffi.occt_abi.OcctBridge.project_point_brep(
+            shape, p[0], p[1], p[2], mut pr,
+        )
+        out.push(pr[0u64].clone())
+        i += 1u64
+    }
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    out
+}
+
+/// Exact OpenCASCADE 7.9.3 `BRepClass3d_SolidClassifier` point-in-solid classification (0=OUT, 1=ON, 2=IN).
+pub fn classify_points_on_part_live_occt(
+    doc: cad_core.part_doc_full.PartDocumentFull,
+    pts: [[f64; 3]],
+    tolerance_mm: f64,
+) -> Vec<u8> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+    let states = Vec.with_capacity<u8>(pts.len())
+    let hist_cnt = 0u32
+    let warnings = Vec.new<str>()
+    let shape = build_occt_solid_handle(doc, mut hist_cnt, mut warnings)
+    if shape == 0u64 { return states }
+    let flat = Vec.with_capacity<f64>(pts.len() * 3u64)
+    let i = 0u64
+    while i < pts.len() {
+        flat.push(pts[i][0]); flat.push(pts[i][1]); flat.push(pts[i][2])
+        states.push(9u8)
+        i += 1u64
+    }
+    let _ = cad_kernel_ffi.occt_abi.OcctBridge.classify_points_in_solid(shape, flat, tolerance_mm, mut states)
+    cad_kernel_ffi.occt_abi.OcctBridge.free_shape(shape)
+    states
+}

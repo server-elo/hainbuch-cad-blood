@@ -27,7 +27,7 @@ fn help_text() -> str {
 }
 
 /// Runs a complete deterministic Desktop CAD workflow exercising every desktop subsystem cleanly.
-pub fn run_desktop_demo() -> str needs { std.sys.Fs } {
+pub fn run_desktop_demo() -> str needs { std.sys.Fs, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let app = cad_app.doc_runtime.DesktopAppController.new("/tmp/hainbuch_cad_app_autosave.hcproj")
     let pal = cad_app.ui_state.theme_palette(app.theme)
     let q_def = cad_app.viewport.MeshQualityPreset.deflection_mm(app.quality)
@@ -88,7 +88,7 @@ pub fn run_desktop_demo() -> str needs { std.sys.Fs } {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
         let raw_args = std.os.args()
         let cmd_args = Vec.new<str>()
         let start_idx: u64 = 0u64

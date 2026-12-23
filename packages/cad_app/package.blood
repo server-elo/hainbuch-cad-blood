@@ -1,11 +1,17 @@
 Package {
     name: "cad_app"
-    version: "3.0.0"
+    version: "4.0.0"
     entry: "cad_app.main.main"
     deps: [
         Dep { name: "cad_core" }
         Dep { name: "cad_sketch" }
-        Dep { name: "cad_mcp" }
-        Dep { name: "cad_web" }
+        Dep { name: "cad_kernel_ffi", allow_ffi: true }
+        Dep { name: "cad_mcp", allow_ffi: true }
+        Dep { name: "cad_web", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
+    ffi: Ffi {
+        symbols: ["occt_*"]
+    }
 }

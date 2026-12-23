@@ -4,12 +4,13 @@ fn call_http(
     mut session: cad_mcp.server.McpSession,
     raw_http: str,
     sec: cad_web.security.WebSecurityConfig,
-) -> cad_web.server.HttpResponse {
+) -> cad_web.server.HttpResponse needs { std.sys.Fs, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let lim = cad_web.security.IpRateLimiter.new(sec.rate_limit_max_requests, sec.rate_limit_window_s)
     cad_web.server.handle_http_request_with_limiter(mut session, mut lim, "127.0.0.1", 1735000000u64, raw_http, sec)
 }
 
 test "cad_web security hardening rate limiter cors and all interactive 3d workbench routes" {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     // 1. Security policy, rate limiter, CORS & header sanitization tests
     let sec_remote_no_tok = cad_web.security.WebSecurityConfig {
         bind_loopback_only: false, auth_token: Option<str>.None, max_body_bytes: 1024u64,
@@ -104,4 +105,11 @@ test "cad_web security hardening rate limiter cors and all interactive 3d workbe
     assert(r_mesh.status_code == 200u32 && r_mesh.content_type == "application/json")
     let mesh_txt = std.bytes.Bytes.from_vec(r_mesh.body_bytes).into_str_lossy()
     assert(mesh_txt.contains("\"from_live_feature_tree\":true") && mesh_txt.contains("60000"))
+
+    // 5. Live OpenCASCADE 7.9.3 STEP AP242 & STL HTTP downloads
+    let r_step = call_http(mut sess, "GET /api/export.step HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_step.status_code == 200u32 && std.bytes.Bytes.from_vec(r_step.body_bytes).into_str_lossy().contains("ISO-10303-21"))
+    let r_stl = call_http(mut sess, "GET /api/export.stl HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_stl.status_code == 200u32 && r_stl.body_bytes.len() > 84u64)
+    }
 }

@@ -1,7 +1,14 @@
 Package {
     name: "cad_kernel_ffi"
-    version: "3.0.0"
+    version: "4.0.0"
+    deps: [
+        Dep { name: "cad_core" }
+    ]
     ffi: Ffi {
         symbols: ["occt_*"]
+        macos: Link {
+            lib_dirs: ["lib"]
+            libs: ["occt_blood_bridge"]
+        }
     }
 }

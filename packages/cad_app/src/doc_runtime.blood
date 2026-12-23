@@ -310,7 +310,7 @@ pub fn DesktopAppController.new(autosave_path: str) -> DesktopAppController {
     }
 }
 
-pub fn DesktopAppController.status_metrics(mut app: DesktopAppController) -> cad_app.ui_state.StatusBarMetrics {
+pub fn DesktopAppController.status_metrics(mut app: DesktopAppController) -> cad_app.ui_state.StatusBarMetrics needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let (m, out) = cad_mcp.server.session_live_render_mesh(mut app.session)
     cad_app.ui_state.StatusBarMetrics {
         part_name: app.session.doc_full.name.clone(),
@@ -327,7 +327,7 @@ pub fn DesktopAppController.status_metrics(mut app: DesktopAppController) -> cad
 }
 
 /// Renders the live 3D CAD viewport to a pure-Blood DEFLATE PNG buffer using the current active model.
-pub fn DesktopAppController.render_viewport_png(mut app: DesktopAppController, width: u32, height: u32, annotate_ids: bool) -> Vec<u8> {
+pub fn DesktopAppController.render_viewport_png(mut app: DesktopAppController, width: u32, height: u32, annotate_ids: bool) -> Vec<u8> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let (m, _out) = cad_mcp.server.session_live_render_mesh(mut app.session)
     let rr = cad_mcp.render.render_part_png_detailed(
         m,
@@ -341,7 +341,7 @@ pub fn DesktopAppController.render_viewport_png(mut app: DesktopAppController, w
 }
 
 /// Picks the closest face at screen NDC `(ndc_x, ndc_y)` and updates the selection breadcrumbs.
-pub fn DesktopAppController.pick_at_ndc(mut app: DesktopAppController, ndc_x: f64, ndc_y: f64, aspect: f64) -> Option<cad_app.viewport.PickHit> {
+pub fn DesktopAppController.pick_at_ndc(mut app: DesktopAppController, ndc_x: f64, ndc_y: f64, aspect: f64) -> Option<cad_app.viewport.PickHit> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let (m, _out) = cad_mcp.server.session_live_render_mesh(mut app.session)
     let ray = cad_app.viewport.CameraState.ray_from_ndc(app.camera, ndc_x, ndc_y, aspect)
     let hit = cad_app.viewport.pick_mesh_triangle(ray, m.positions, m.indices, m.tri_face_ids, app.section)
@@ -364,7 +364,7 @@ pub fn DesktopAppController.pick_at_ndc(mut app: DesktopAppController, ndc_x: f6
 }
 
 /// Unified desktop command dispatcher executing viewport, modeling, undo/redo, simulation & PDM actions.
-pub fn DesktopAppController.execute_command(mut app: DesktopAppController, cmd_id: str) -> str {
+pub fn DesktopAppController.execute_command(mut app: DesktopAppController, cmd_id: str) -> str needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     if cmd_id == "view.iso" {
         cad_app.viewport.CameraState.set_view_preset(mut app.camera, cad_app.viewport.ViewPreset.Isometric)
         app.last_message = "View -> Isometric"

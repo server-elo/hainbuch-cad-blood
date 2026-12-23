@@ -79,8 +79,33 @@ pub fn rebuild_session_mesh(
     fallback_lx: f64,
     fallback_ly: f64,
     fallback_lz: f64,
-) -> (cad_mcp.render.RenderMeshInput, cad_core.eval_pipeline.RebuildOutput) {
+) -> (cad_mcp.render.RenderMeshInput, cad_core.eval_pipeline.RebuildOutput) needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let out = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc_full, mut cache)
+    if out.solid_state.has_solid {
+        match cad_kernel_ffi.live_occt.evaluate_part_document_live_occt(doc_full, 0.12) {
+            Option.Some(occt_ev) => {
+                let om = occt_ev.mesh
+                out.solid_state.volume_mm3 = om.volume_mm3
+                out.solid_state.surface_area_mm2 = om.surface_area_mm2
+                out.solid_state.bbox_min = om.bbox_min
+                out.solid_state.bbox_max = om.bbox_max
+                out.solid_state.num_faces = om.face_count.to_u64()
+                out.solid_state.num_edges = om.edge_count.to_u64()
+                out.solid_state.num_solids = om.solid_count.to_u64()
+                let rho_g_cm3 = cad_core.materials.MaterialKind.density_g_cm3(doc_full.material)
+                out.mass_grams = om.volume_mm3 * rho_g_cm3 * 1e-3
+                let rm = cad_mcp.render.RenderMeshInput {
+                    positions: om.positions,
+                    normals: om.normals,
+                    indices: om.indices,
+                    edge_positions: om.edge_positions,
+                    tri_face_ids: om.tri_face_ids,
+                }
+                return (rm, out)
+            }
+            Option.None => {}
+        }
+    }
     if out.solid_state.has_solid && out.solid_state.mesh.positions.len() > 0u64 {
         let rm = cad_mcp.render.RenderMeshInput {
             positions: out.solid_state.mesh.positions.clone(),
@@ -200,7 +225,7 @@ pub fn dispatch_extended_tool(
     mut asm: cad_core.assembly_doc.AssemblyDocument,
     tool_name: str,
     args: std.json.Cursor,
-) -> Option<ToolCallOutcome> {
+) -> Option<ToolCallOutcome> needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     if tool_name == "cad_open" {
         let path_s = c_str_or(args, "path", "")
         if !path_s.is_empty() && path_s.contains("..") {
@@ -210,11 +235,21 @@ pub fn dispatch_extended_tool(
         doc = cad_core.document_featureworks.PartDocument.new(name, cad_core.materials.MaterialKind.AlloySteel42CrMo4)
         doc_full = cad_core.part_doc_full.PartDocumentFull.new(name, cad_core.materials.MaterialKind.AlloySteel42CrMo4)
         cache = cad_core.eval_pipeline.RebuildCache.new()
+        let imported_occt_step = false
+        if path_s.ends_with(".step") || path_s.ends_with(".stp") {
+            let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+                mut doc_full,
+                "ImportedStep",
+                cad_core.part_doc_full.FeatureKindFull.ImportedStep { path: path_s.clone() },
+            )
+            imported_occt_step = cad_kernel_ffi.live_occt.import_step_file_live_occt(path_s, 0.15).is_some()
+        }
         let h = cad_core.document_featureworks.PartDocument.content_hash(doc)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("loaded_name", doc.name)
+        w.field_bool("imported_occt_step", imported_occt_step)
         w.field_str("content_hash", h.hex)
         w.end_object()
         return Option.Some(ToolCallOutcome.text(w.finish(), false))
@@ -259,12 +294,13 @@ pub fn dispatch_extended_tool(
         let lx = c_f64_or(args, "length_mm", 80.0)
         let ly = c_f64_or(args, "height_mm", 25.0)
         let lz = c_f64_or(args, "width_mm", 60.0)
-        let (_rm, out) = rebuild_session_mesh(mut doc_full, mut cache, lx, ly, lz)
+        let (rm, out) = rebuild_session_mesh(mut doc_full, mut cache, lx, ly, lz)
         let st = out.solid_state
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("part_name", doc.name)
+        w.field_str("kernel", if st.has_solid { "OpenCASCADE 7.9.3 Live B-Rep" } else { "Pure-Blood Fallback" })
         w.field_bool("from_live_feature_tree", st.has_solid)
         w.field_u64("num_solids", st.num_solids)
         w.field_u64("num_faces", st.num_faces)
@@ -276,7 +312,7 @@ pub fn dispatch_extended_tool(
         w.field_f64("bbox_dy_mm", st.bbox_max[1] - st.bbox_min[1])
         w.field_f64("bbox_dz_mm", st.bbox_max[2] - st.bbox_min[2])
         w.field_u64("feature_count_full", doc_full.features.len())
-        w.field_u64("mesh_triangles", st.mesh.indices.len() / 3u64)
+        w.field_u64("mesh_triangles", rm.indices.len() / 3u64)
         w.end_object()
         return Option.Some(ToolCallOutcome.text(w.finish(), false))
     }
@@ -690,9 +726,21 @@ pub fn dispatch_extended_tool(
 
     if tool_name == "cad_export" {
         let fmt = c_str_or(args, "format", "3mf")
+        let out_path = c_str_or(args, "path", "/tmp/hainbuch_mcp_export.${fmt}")
         let (m, out) = rebuild_session_mesh(mut doc_full, mut cache, 80.0, 25.0, 60.0)
         let n_bytes = 0u64
-        if fmt == "urdf" {
+        let occt_exported = false
+        if fmt == "step" || fmt == "stp" {
+            let empty_pmi = Vec.new<cad_kernel_ffi.occt_abi.OcctPmiGdtEntry>()
+            occt_exported = cad_kernel_ffi.live_occt.export_part_step_ap242_live(doc_full, out_path, empty_pmi)
+            if occt_exported { n_bytes = 1u64 }
+        } else if fmt == "iges" || fmt == "igs" {
+            occt_exported = cad_kernel_ffi.live_occt.export_part_iges_live(doc_full, out_path)
+            if occt_exported { n_bytes = 1u64 }
+        } else if fmt == "stl" {
+            occt_exported = cad_kernel_ffi.live_occt.export_part_stl_live(doc_full, out_path, 0.1)
+            if occt_exported { n_bytes = 1u64 }
+        } else if fmt == "urdf" {
             let a_src = if asm.components.len() > 0u64 { asm } else { cad_core.assembly_doc.AssemblyDocument.sample_hainbuch_chuck_assembly() }
             let u_len = try {
                 let u = cad_core.assembly_doc.export_urdf_xml(a_src)?
@@ -726,7 +774,9 @@ pub fn dispatch_extended_tool(
         w.begin_object()
         w.field_bool("ok", n_bytes > 0u64)
         w.field_bool("from_live_feature_tree", out.solid_state.has_solid)
+        w.field_bool("occt_live_brep_export", occt_exported)
         w.field_str("format", fmt)
+        w.field_str("path", out_path)
         w.field_u64("exported_bytes", n_bytes)
         w.end_object()
         return Option.Some(ToolCallOutcome.text(w.finish(), n_bytes == 0u64))

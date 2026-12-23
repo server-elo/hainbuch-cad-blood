@@ -1,0 +1,100 @@
+namespace cad_kernel_ffi.live_occt_tests
+
+test "live linked OpenCASCADE 7.9.3 B-Rep eval boolean cut fillet STEP AP242 PMI roundtrip and projection" {
+    provide { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
+        let top_p = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+        let doc = cad_core.part_doc_full.PartDocumentFull.new("Hainbuch_LiveOcct_Block", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc,
+            "BaseSketch",
+            cad_core.part_doc_full.FeatureKindFull.Sketch {
+                plane: top_p,
+                plane_feature_id: Option.None,
+                sketch_json: "{\"shape\":\"rect\",\"width_mm\":80.0,\"height_mm\":60.0}",
+            },
+        )
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc,
+            "BaseBoss",
+            cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss {
+                sketch_id: 1u32, depth_mm: 20.0, symmetric: false, reverse: false,
+            },
+        )
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc,
+            "CenterBore_D20",
+            cad_core.part_doc_full.FeatureKindFull.HoleWizard {
+                plane: top_p, x_mm: 0.0, y_mm: 0.0, diameter_mm: 20.0, depth_mm: 25.0,
+                through_all: false, counterbore_dia_mm: 0.0, counterbore_depth_mm: 0.0,
+                thread_designation: Option.None, countersink_dia_mm: 0.0, countersink_angle_deg: 90.0, modeled_thread_3d: false,
+            },
+        )
+
+        // 1. Live OCCT 7.9.3 B-Rep evaluation + real Boolean subtraction + exact tessellation
+        let res_opt = cad_kernel_ffi.live_occt.evaluate_part_document_live_occt(doc, 0.1)
+        assert(res_opt.is_some())
+        match res_opt {
+            Option.Some(ev) => {
+                let expected_vol = 80.0 * 60.0 * 20.0 - 3.14159265358979323846 * 100.0 * 20.0
+                assert(std.f64.abs(ev.mesh.volume_mm3 - expected_vol) < 2.0)
+                assert(ev.mesh.watertight && ev.mesh.face_count >= 7u32 && ev.mesh.edge_count >= 14u32)
+                assert(ev.mesh.indices.len() >= 60u64 && ev.boolean_history_count >= 6u32)
+                let found_bore_cyl = false
+                let fi = 0u64
+                while fi < ev.faces.len() {
+                    if ev.faces[fi].is_cylindrical == 1u8 && ev.faces[fi].is_internal == 1u8 && std.f64.abs(ev.faces[fi].radius_mm - 10.0) < 1e-3 {
+                        found_bore_cyl = true
+                    }
+                    fi += 1u64
+                }
+                assert(found_bore_cyl)
+            }
+            Option.None => assert(false),
+        }
+
+        // 2. Exact OpenCASCADE 7.9.3 point-in-solid classification (bore center = 0 OUT, wall = 2 IN)
+        let pts: Vec<[f64; 3]> = [[0.0, 10.0, 0.0], [25.0, 10.0, 0.0]]
+        let st = cad_kernel_ffi.live_occt.classify_points_on_part_live_occt(doc, pts, 1e-6)
+        assert(st.len() == 2u64 && st[0u64] == 0u8 && st[1u64] == 2u8)
+
+        // 3. Exact OpenCASCADE 7.9.3 B-Rep point projection (top face y=20 -> signed dist ~ +5.0 mm)
+        let q_pts: Vec<[f64; 3]> = [[25.0, 25.0, 0.0]]
+        let projs = cad_kernel_ffi.live_occt.project_points_on_part_live_occt(doc, q_pts)
+        assert(projs.len() == 1u64 && projs[0u64].valid == 1u8 && std.f64.abs(projs[0u64].signed_distance_mm - 5.0) < 1e-3)
+
+        // 4. Real STEP AP242 + XCAF PMI export -> STEP import roundtrip + IGES & STL export
+        let pmi: Vec<cad_kernel_ffi.occt_abi.OcctPmiGdtEntry> = [
+            cad_kernel_ffi.occt_abi.OcctPmiGdtEntry { face_id: 1u32, symbol_code: 0u8, datum_letter: 65u8, tolerance_mm: 0.01 },
+        ]
+        assert(cad_kernel_ffi.live_occt.export_part_step_ap242_live(doc, "/tmp/hainbuch_live_blood.step", pmi))
+        let reimp = cad_kernel_ffi.live_occt.import_step_file_live_occt("/tmp/hainbuch_live_blood.step", 0.15)
+        assert(reimp.is_some())
+        match reimp {
+            Option.Some(ev2) => {
+                let expected_vol = 80.0 * 60.0 * 20.0 - 3.14159265358979323846 * 100.0 * 20.0
+                assert(std.f64.abs(ev2.mesh.volume_mm3 - expected_vol) < 2.5)
+            }
+            Option.None => assert(false),
+        }
+        assert(cad_kernel_ffi.live_occt.export_part_iges_live(doc, "/tmp/hainbuch_live_blood.iges"))
+        assert(cad_kernel_ffi.live_occt.export_part_stl_live(doc, "/tmp/hainbuch_live_blood.stl", 0.1))
+
+        // 5. Add real Fillet R1.5 on edges and confirm volume decreases physically!
+        let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+            mut doc,
+            "EdgeFillet_R1_5",
+            cad_core.part_doc_full.FeatureKindFull.Fillet {
+                edge_ids: [1u32, 2u32], radius_mm: 1.5, radius_end_mm: Option.None,
+            },
+        )
+        let fil_opt = cad_kernel_ffi.live_occt.evaluate_part_document_live_occt(doc, 0.1)
+        assert(fil_opt.is_some())
+        match fil_opt {
+            Option.Some(fev) => {
+                let pre_vol = 80.0 * 60.0 * 20.0 - 3.14159265358979323846 * 100.0 * 20.0
+                assert(fev.mesh.volume_mm3 < pre_vol - 1.0 && fev.mesh.watertight)
+            }
+            Option.None => assert(false),
+        }
+    }
+}

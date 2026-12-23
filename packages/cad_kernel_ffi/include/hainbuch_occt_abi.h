@@ -112,9 +112,9 @@ typedef struct {
 /* Core Solid Primitives & Sketch Extrusion/Revolution (1..5) */
 uint64_t occt_make_box(double dx, double dy, double dz, double ox, double oy, double oz);
 uint64_t occt_make_cylinder(double radius, double height, double ox, double oy, double oz, double ax, double ay, double az);
-uint64_t occt_extrude_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double depth, uint8_t symmetric);
-uint64_t occt_extrude_circle(OcctPlaneFrame frame, double cx, double cy, double radius, double depth, uint8_t symmetric);
-uint64_t occt_revolve_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double angle_deg);
+uint64_t occt_extrude_polygon(const OcctPlaneFrame *frame, size_t frame_len, const double *pts_xy, size_t pts_len, double depth, uint8_t symmetric);
+uint64_t occt_extrude_circle(const OcctPlaneFrame *frame, size_t frame_len, double cx, double cy, double radius, double depth, uint8_t symmetric);
+uint64_t occt_revolve_polygon(const OcctPlaneFrame *frame, size_t frame_len, const double *pts_xy, size_t pts_len, double angle_deg);
 
 /* Booleans & Progressive Recovery + ShapeHistory (6..9) */
 uint64_t occt_fuse(uint64_t a, uint64_t b);
@@ -145,10 +145,10 @@ uint64_t occt_shell_multi_thickness(
     double default_thickness_mm,
     const uint32_t *override_face_ids, const double *override_thicknesses, size_t ov_len
 );
-uint64_t occt_loft_circles(OcctPlaneFrame frame, double bottom_dia, double mid_dia, double top_dia, double height, uint8_t ruled);
+uint64_t occt_loft_circles(const OcctPlaneFrame *frame, size_t frame_len, double bottom_dia, double mid_dia, double top_dia, double height, uint8_t ruled);
 uint64_t occt_sweep_pipe(const double *spine_xyz, size_t coords_len, double outer_radius, double inner_radius);
-uint64_t occt_draft_faces(uint64_t shape, OcctPlaneFrame neutral_frame, double angle_deg, const uint32_t *face_ids, size_t len);
-uint64_t occt_mirror(uint64_t shape, OcctPlaneFrame plane_frame, uint8_t fuse_with_original);
+uint64_t occt_draft_faces(uint64_t shape, const OcctPlaneFrame *neutral_frame, size_t frame_len, double angle_deg, const uint32_t *face_ids, size_t len);
+uint64_t occt_mirror(uint64_t shape, const OcctPlaneFrame *plane_frame, size_t frame_len, uint8_t fuse_with_original);
 uint64_t occt_transform_translate_rotate(uint64_t shape, double tx, double ty, double tz, double rx_deg, double ry_deg, double rz_deg);
 uint64_t occt_sew_faces(uint64_t shape, double tolerance_mm);
 uint64_t occt_deep_heal(uint64_t shape, OcctDeepHeal *out_report, size_t len);
@@ -156,7 +156,7 @@ uint64_t occt_deep_heal(uint64_t shape, OcctDeepHeal *out_report, size_t len);
 /* Exact B-Rep Mass, Inertia, Projection, Classification, Topology & Tessellation (22..33) */
 int32_t occt_mass_properties(uint64_t shape, OcctMassProps *out_props, size_t len);
 int32_t occt_inertia_tensor(uint64_t shape, OcctInertiaProps *out_inertia, size_t len);
-int32_t occt_project_point_brep(uint64_t shape, OcctVec3 pt, OcctBrepProjection *out_proj, size_t len);
+int32_t occt_project_point_brep(uint64_t shape, double px, double py, double pz, OcctBrepProjection *out_proj, size_t len);
 int32_t occt_classify_points_in_solid(uint64_t shape, const double *pts_xyz, size_t coords_len, double tolerance_mm, uint8_t *out_states, size_t states_len);
 double occt_get_min_edge_length(uint64_t shape);
 uint8_t occt_validate_shape(uint64_t shape);

@@ -65,7 +65,7 @@ test "cad_app transactional undo-redo pdm diff command palette and memfs autosav
     assert(!cad_app.doc_runtime.is_valid_pdm_tag("a..b"))
 
     // 3. Full DesktopAppController with MemFs autosave, atomic Undo/Redo, rollback, PDM diff & PNG render
-    provide { std.sys.MemFs() } {
+    provide { std.sys.MemFs(), cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
         let _ = try { std.sys.Fs.make_dir_all("/tmp")?; true } catch { std.sys.IoError { .. } => false }
         let app = cad_app.doc_runtime.DesktopAppController.new("/tmp/test_autosave.hcproj")
         let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.extrude")

@@ -32,8 +32,8 @@ pub fn McpSession.new() -> McpSession {
     }
 }
 
-/// Evaluates the active session's parametric feature tree and returns the live 3D mesh & rebuild output.
-pub fn session_live_render_mesh(mut session: McpSession) -> (cad_mcp.render.RenderMeshInput, cad_core.eval_pipeline.RebuildOutput) {
+/// Evaluates the active session's parametric feature tree on live OpenCASCADE 7.9.3 and returns the 3D mesh & rebuild output.
+pub fn session_live_render_mesh(mut session: McpSession) -> (cad_mcp.render.RenderMeshInput, cad_core.eval_pipeline.RebuildOutput) needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     cad_mcp.tools_ext.rebuild_session_mesh(mut session.doc_full, mut session.rebuild_cache, 80.0, 30.0, 60.0)
 }
 
@@ -507,7 +507,7 @@ fn find_latest_sketch_id(doc_full: cad_core.part_doc_full.PartDocumentFull) -> u
     0u32
 }
 
-fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cursor) -> cad_mcp.tools_ext.ToolCallOutcome {
+fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cursor) -> cad_mcp.tools_ext.ToolCallOutcome needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     session.tool_calls_count = session.tool_calls_count + 1u64
 
     if tool_name == "cad_new_part" {
@@ -975,7 +975,7 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
 
 /// Processes a single JSON-RPC 2.0 MCP message and returns the JSON-RPC response string
 /// (or empty string `""` for notifications that expect no reply).
-pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str {
+pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str needs { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let trimmed = raw_json.trim()
     if trimmed.is_empty() {
         return build_jsonrpc_error("null", -32700i64, "Empty JSON-RPC request")

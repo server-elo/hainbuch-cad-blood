@@ -243,7 +243,7 @@ pub fn handle_http_request_with_limiter(
     now_s: u64,
     raw_http: str,
     sec: cad_web.security.WebSecurityConfig,
-) -> HttpResponse {
+) -> HttpResponse needs { std.sys.Fs, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     if !cad_web.security.IpRateLimiter.check_and_record(mut limiter, client_ip, now_s) {
         return text_response(429u32, "Too Many Requests", "application/json", "{\"error\":\"Rate limit exceeded\"}")
     }
@@ -322,6 +322,33 @@ pub fn handle_http_request_with_limiter(
         } else {
             text_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"3MF export failed\"}")
         }
+    } else if req.method == "GET" && req.path == "/api/export.step" {
+        let step_p = "/tmp/hainbuch_web_live.step"
+        let empty_pmi = Vec.new<cad_kernel_ffi.occt_abi.OcctPmiGdtEntry>()
+        let ok_s = cad_kernel_ffi.live_occt.export_part_step_ap242_live(session.doc_full, step_p, empty_pmi)
+        if ok_s {
+            let step_bytes = try { std.sys.Fs.read(step_p)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            if step_bytes.len() > 0u64 {
+                HttpResponse { status_code: 200u32, status_text: "OK", content_type: "application/step", cors_allow_origin: Option<str>.None, body_bytes: step_bytes }
+            } else {
+                text_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"STEP readback failed\"}")
+            }
+        } else {
+            text_response(400u32, "Bad Request", "application/json", "{\"error\":\"Add at least one solid feature before STEP export\"}")
+        }
+    } else if req.method == "GET" && req.path == "/api/export.stl" {
+        let stl_p = "/tmp/hainbuch_web_live.stl"
+        let ok_stl = cad_kernel_ffi.live_occt.export_part_stl_live(session.doc_full, stl_p, 0.1)
+        if ok_stl {
+            let stl_bytes = try { std.sys.Fs.read(stl_p)? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            if stl_bytes.len() > 0u64 {
+                HttpResponse { status_code: 200u32, status_text: "OK", content_type: "model/stl", cors_allow_origin: Option<str>.None, body_bytes: stl_bytes }
+            } else {
+                text_response(500u32, "Internal Server Error", "application/json", "{\"error\":\"STL readback failed\"}")
+            }
+        } else {
+            text_response(400u32, "Bad Request", "application/json", "{\"error\":\"Add at least one solid feature before STL export\"}")
+        }
     } else if req.method == "GET" && req.path == "/api/export.urdf" {
         let a_src = if session.assembly.components.len() > 0u64 { session.assembly.clone() } else { cad_core.assembly_doc.AssemblyDocument.sample_hainbuch_chuck_assembly() }
         let xml = try {
@@ -385,7 +412,7 @@ fn read_full_http_request(conn: std.os.Fd, max_body_bytes: u64) -> str needs { s
 }
 
 /// Runs the live single-threaded TCP HTTP/1.1 Web CAD server on `127.0.0.1:<port>`.
-pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio } {
+pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let sec = cad_web.security.WebSecurityConfig.default()
     match cad_web.security.validate_bind_policy(sec) {
         Option.Some(err_msg) => {
@@ -437,7 +464,7 @@ pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio } {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
         serve_loopback_http(8088u16)
     }
 }

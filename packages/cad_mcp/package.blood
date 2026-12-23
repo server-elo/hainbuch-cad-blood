@@ -1,8 +1,12 @@
 Package {
     name: "cad_mcp"
-    version: "3.0.0"
+    version: "4.0.0"
     deps: [
         Dep { name: "cad_core" }
         Dep { name: "cad_sketch" }
+        Dep { name: "cad_kernel_ffi", allow_ffi: true }
     ]
+    ffi: Ffi {
+        symbols: ["occt_*"]
+    }
 }

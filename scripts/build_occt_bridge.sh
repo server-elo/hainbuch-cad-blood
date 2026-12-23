@@ -9,7 +9,7 @@ OUT_DIR="$ROOT_DIR/target/occt"
 mkdir -p "$OUT_DIR"
 
 echo "Building native OpenCASCADE C-ABI bridge (42 functions) against $OCCT_PREFIX ..."
-clang++ -std=c++17 -O2 -fPIC \
+clang++ -std=c++17 -O2 -fPIC -mmacosx-version-min=15.0 \
     -I"$ROOT_DIR/packages/cad_kernel_ffi/include" \
     -I"$INC_DIR" \
     -c "$ROOT_DIR/packages/cad_kernel_ffi/cpp/occt_blood_bridge.cpp" \
@@ -17,6 +17,17 @@ clang++ -std=c++17 -O2 -fPIC \
 
 ar rcs "$OUT_DIR/libocct_blood_bridge.a" "$OUT_DIR/occt_blood_bridge.o"
 echo "Built $OUT_DIR/libocct_blood_bridge.a"
+
+mkdir -p "$ROOT_DIR/packages/cad_kernel_ffi/lib"
+DYLIB_OUT="$ROOT_DIR/packages/cad_kernel_ffi/lib/libocct_blood_bridge.dylib"
+clang++ -std=c++17 -O2 -shared -fPIC -mmacosx-version-min=15.0 \
+    "$OUT_DIR/occt_blood_bridge.o" \
+    -L"$LIB_DIR" -Wl,-rpath,"$LIB_DIR" -Wl,-install_name,"$DYLIB_OUT" \
+    -lTKernel -lTKMath -lTKG2d -lTKG3d -lTKGeomBase -lTKBRep -lTKGeomAlgo \
+    -lTKTopAlgo -lTKPrim -lTKBO -lTKBool -lTKFillet -lTKOffset -lTKShHealing \
+    -lTKMesh -lTKXSBase -lTKDESTEP -lTKDEIGES -lTKDESTL -lTKXCAF -lTKCAF -lTKLCAF -lTKCDF \
+    -o "$DYLIB_OUT"
+echo "Built $DYLIB_OUT"
 
 # Compile & run exhaustive live C++ smoke verification covering ALL new OCCT 7.9.3 C-ABI operations
 cat > "$OUT_DIR/smoke_occt.cpp" << 'EOF'
@@ -80,14 +91,14 @@ int main() {
 
     // 4. Loft, Sweep Pipe, Draft, Variable Fillet, Asymmetric Chamfer, Mirror, Transform
     OcctPlaneFrame top_f{0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 1, 0};
-    uint64_t loft = occt_loft_circles(top_f, 40.0, 32.0, 24.0, 50.0, 0);
+    uint64_t loft = occt_loft_circles(&top_f, 1, 40.0, 32.0, 24.0, 50.0, 0);
     assert(loft != 0 && occt_validate_shape(loft) == 1);
 
     double spine[9] = {0.0, 0.0, 0.0, 50.0, 0.0, 0.0, 50.0, 50.0, 0.0};
     uint64_t pipe = occt_sweep_pipe(spine, 9, 8.0, 5.0);
     assert(pipe != 0);
 
-    uint64_t drafted = occt_draft_faces(box, top_f, 3.0, nullptr, 0);
+    uint64_t drafted = occt_draft_faces(box, &top_f, 1, 3.0, nullptr, 0);
     assert(drafted != 0 && occt_validate_shape(drafted) == 1);
 
     uint64_t vfil = occt_fillet_variable(box, 1, 1.5, 3.5);
@@ -98,7 +109,7 @@ int main() {
     assert(ach != 0 && occt_validate_shape(ach) == 1);
 
     OcctPlaneFrame mir_f{40, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0};
-    uint64_t mir = occt_mirror(box, mir_f, 1);
+    uint64_t mir = occt_mirror(box, &mir_f, 1, 1);
     assert(mir != 0);
     OcctMassProps mp_mir{};
     assert(occt_mass_properties(mir, &mp_mir, 1) == 0);

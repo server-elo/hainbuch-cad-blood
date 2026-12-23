@@ -28,9 +28,9 @@ pub fn render_interactive_workbench_html(part_name: str, feature_count: u64, doc
     b.push_str(".badge{background:#1e3a5f;color:#93c5fd;padding:2px 7px;border-radius:99px;font-size:11px}")
     b.push_str("img{max-width:100%;max-height:100%;border-radius:6px;border:1px solid #263244;background:#fff}")
     b.push_str("</style></head><body data-session=\"${session_nonce}\">")
-    b.push_str("<header><div><b>HAINBUCH CAD v3.0</b> <span class=\"badge\">Pure Blood · 44 Typed MCP Tools</span></div>")
+    b.push_str("<header><div><b>HAINBUCH CAD v4.0</b> <span class=\"badge\">Pure Blood + Live OCCT 7.9.3 B-Rep · 44 MCP Tools</span></div>")
     b.push_str("<div style=\"font-size:12px;color:#9fb2c9\">Teil: <b id=\"hdrPart\">${part_name}</b> · Features: <b id=\"hdrFeats\">${feature_count}</b> · SHA-256: <code id=\"hdrHash\">${short_h}</code></div>")
-    b.push_str("<div><a class=\"btn btn-sec\" href=\"/api/drawing.pdf\" target=\"_blank\">PDF 1.4</a><a class=\"btn btn-sec\" href=\"/api/drawing.dxf\" target=\"_blank\">DXF</a><a class=\"btn btn-sec\" href=\"/api/export.3mf\" target=\"_blank\">3MF</a><a class=\"btn btn-sec\" href=\"/api/export.urdf\" target=\"_blank\">URDF</a></div></header>")
+    b.push_str("<div><a class=\"btn\" href=\"/api/export.step\" target=\"_blank\">STEP AP242</a><a class=\"btn btn-sec\" href=\"/api/export.stl\" target=\"_blank\">STL</a><a class=\"btn btn-sec\" href=\"/api/drawing.pdf\" target=\"_blank\">PDF 1.4</a><a class=\"btn btn-sec\" href=\"/api/drawing.dxf\" target=\"_blank\">DXF</a><a class=\"btn btn-sec\" href=\"/api/export.3mf\" target=\"_blank\">3MF</a><a class=\"btn btn-sec\" href=\"/api/export.urdf\" target=\"_blank\">URDF</a></div></header>")
 
     // Sidebar: FeatureManager + Parametric Modeling + Engineering Solvers
     b.push_str("<aside>")

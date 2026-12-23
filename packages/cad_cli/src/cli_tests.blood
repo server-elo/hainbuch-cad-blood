@@ -1,6 +1,7 @@
 namespace cad_cli.cli_tests
 
 test "cli_subcommands_end_to_end" {
+    provide { cad_kernel_ffi.occt_abi.OcctBridge, std.mem.Arena } {
     let v = cad_cli.main.dispatch_cli(["version"])
     assert(v.exit_code == 0i32 && v.text.contains("hainbuch-cad-blood 3.0.0"))
 
@@ -76,6 +77,10 @@ test "cli_subcommands_end_to_end" {
     let rnd = cad_cli.main.dispatch_cli(["render", "iso"])
     assert(rnd.exit_code == 0i32 && rnd.text.contains("png_bytes"))
 
+    let occt = cad_cli.main.dispatch_cli(["occt-demo"])
+    assert(occt.exit_code == 0i32 && occt.text.contains("OpenCASCADE 7.9.3 Live B-Rep") && occt.text.contains("\"step_exported\":true"))
+
     let bad = cad_cli.main.dispatch_cli(["no-such-cmd"])
     assert(bad.exit_code == 2i32 && bad.text.contains("unknown command"))
+    }
 }
