@@ -11,7 +11,7 @@ pub struct CliOutput {
 
 fn help_text() -> str {
     let b = std.bytes.Bytes.with_capacity(1024u64)
-    b.push_str("hainbuch-cad-cli v1.0.0 (Pure Blood Edition)\n")
+    b.push_str("hainbuch-cad-cli v2.0.0 (Pure Blood Edition)\n")
     b.push_str("Usage: hainbuch-cad-cli <command> [args...]\n\n")
     b.push_str("Commands:\n")
     b.push_str("  version                                 Show version & engine banner\n")
@@ -27,10 +27,16 @@ fn help_text() -> str {
     b.push_str("  tolerance-scan <rpm>                    Halton QMC 360-deg elastic tolerance scan\n")
     b.push_str("  eval <expr>                             Parametric math expression evaluator\n")
     b.push_str("  sketch-demo                             Transactional Dual-AD 2D sketch solver demo\n")
+    b.push_str("  fem [tet10|hex8] [force_n]              3D structural FEM solver with 6-DOF equilibrium\n")
+    b.push_str("  modal [num_modes]                       3D HRZ Tet10 natural-frequency modal solver\n")
+    b.push_str("  drawing                                 4-view HLR 2D drawing (SVG/DXF/PDF 1.4)\n")
+    b.push_str("  cam-full <fanuc|siemens|heidenhain>     Full multi-OP 2.5D/3-Axis/5-Axis CNC generator\n")
+    b.push_str("  urdf                                    Export Hainbuch chuck assembly to ROS/MuJoCo URDF\n")
+    b.push_str("  render [quad|iso|front]                 Render 3D CAD views to pure-Blood PNG\n")
     b.push_str("  cam-demo <fanuc|siemens|heidenhain>     Generate & cross-dialect verify NC program\n")
     b.push_str("  verify-demo                             Engineering verification gate & SHA-256 cert\n")
     b.push_str("  mcp-call <jsonrpc_request>              Single-shot JSON-RPC 2.0 MCP call\n")
-    b.push_str("  mcp-stdio                               Live newline-delimited JSON-RPC 2.0 MCP server\n")
+    b.push_str("  mcp-stdio                               Live newline-delimited JSON-RPC 2.0 MCP server (44 tools)\n")
     b.into_str_lossy()
 }
 
@@ -65,7 +71,7 @@ pub fn dispatch_cli(args: [str]) -> CliOutput {
     if cmd == "version" || cmd == "--version" || cmd == "-V" {
         return CliOutput {
             exit_code: 0i32
-            text: "hainbuch-cad-blood 1.0.0 (Blood 0.0.20, parity target: Hainbuch CAD v19.0.1)\n"
+            text: "hainbuch-cad-blood 2.0.0 (Blood 0.0.20, 1:1 parity with Hainbuch CAD v19.0.1)\n"
         }
     }
 
@@ -300,6 +306,56 @@ pub fn dispatch_cli(args: [str]) -> CliOutput {
         w.end_object()
         let j = w.finish()
         return CliOutput { exit_code: if ok { 0i32 } else { 1i32 }, text: "${j}\n" }
+    }
+
+    if cmd == "fem" {
+        let elem = if args.len() >= 2u64 { args[1] } else { "tet10" }
+        let force_n = if args.len() >= 3u64 { parse_f64_arg(args[2]) ?? 1000.0 } else { 1000.0 }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_run_fem\",\"arguments\":{\"element\":\"${elem}\",\"force_n\":${force_n}}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "modal" {
+        let n_modes = if args.len() >= 2u64 { parse_u64_arg(args[1]) ?? 3u64 } else { 3u64 }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_modal_analysis\",\"arguments\":{\"num_modes\":${n_modes}}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "drawing" {
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_generate_drawing\",\"arguments\":{}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "cam-full" {
+        let dialect = if args.len() >= 2u64 { args[1] } else { "fanuc" }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_cam_generate\",\"arguments\":{\"postprocessor\":\"${dialect}\"}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "urdf" {
+        let asm = cad_core.assembly_doc.AssemblyDocument.sample_hainbuch_chuck_assembly()
+        return try {
+            let u = cad_core.assembly_doc.export_urdf_xml(asm)?
+            CliOutput { exit_code: 0i32, text: u.xml }
+        } catch {
+            cad_core.assembly_doc.AssemblyDocError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "render" {
+        let preset = if args.len() >= 2u64 { args[1] } else { "quad" }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_render_views\",\"arguments\":{\"preset\":\"${preset}\",\"width\":240,\"height\":180}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
     }
 
     if cmd == "cam-demo" {

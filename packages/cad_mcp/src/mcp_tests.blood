@@ -128,3 +128,72 @@ test "mcp_stateful_part_and_engineering_tool_calls" {
 
     assert(sess.tool_calls_count == 14u64)
 }
+
+test "mcp_all_36_canonical_tools_and_3d_png_renderer" {
+    let sess = cad_mcp.server.McpSession.new()
+    let r_list = cad_mcp.server.handle_jsonrpc_request(
+        mut sess,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    )
+    let canonical_36: Vec<str> = [
+        "cad_new_part", "cad_open", "cad_save", "cad_get_state", "cad_inspect_topology",
+        "cad_add_ref_plane", "cad_add_sketch", "cad_edit_sketch", "cad_add_feature", "cad_edit_feature",
+        "cad_set_parameter", "cad_undo_redo", "cad_measure", "cad_dfm_check", "cad_render_views",
+        "cad_run_fem", "cad_assembly_run", "cad_cam_generate", "cad_drawing_annotate", "cad_generate_drawing",
+        "cad_export", "cad_featureworks", "cad_design_table", "cad_modal_analysis", "cad_motion_study",
+        "cad_direct_edit", "cad_sheet_metal", "cad_toolbox", "cad_iso286_fit", "cad_diff_models",
+        "cad_convert_sheet_metal", "cad_plan_engineering_design", "cad_verify_engineering",
+        "cad_tolerance_scan", "cad_openfoam_cfd", "cad_optimize_part",
+    ]
+    let i = 0u64
+    while i < canonical_36.len() {
+        assert(r_list.contains(canonical_36[i]))
+        i += 1u64
+    }
+
+    // Verify direct pure-Blood 3D PNG software renderer produces valid RFC PNG bytes
+    let box_m = cad_mcp.tools_ext.make_box_render_mesh(80.0, 30.0, 60.0)
+    let rendered = cad_mcp.render.render_part_png_detailed(
+        box_m, [0.55, 0.62, 0.70], cad_mcp.render.RenderViewPreset.Quad, 160u32, 120u32,
+        cad_mcp.render.RenderOptions { ssaa: true, annotate_ids: false },
+    )
+    assert(rendered.png_bytes.len() > 256u64)
+    assert(rendered.png_bytes[0u64] == 137u8 && rendered.png_bytes[1u64] == 80u8 && rendered.png_bytes[2u64] == 78u8 && rendered.png_bytes[3u64] == 71u8)
+    assert(rendered.base64_png.starts_with("iVBORw0KGgo"))
+
+    // Exercise all 24 newly-wired canonical MCP tools
+    let calls: Vec<str> = [
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_open\",\"arguments\":{\"name\":\"TOPlus_V2\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_feature\",\"arguments\":{\"kind\":\"extrude_boss\",\"name\":\"Base\",\"value_mm\":40.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_edit_feature\",\"arguments\":{\"feature_id\":1,\"field\":\"depth_mm\",\"value_mm\":45.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_save\",\"arguments\":{\"path\":\"parts/toplus.hcad\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_inspect_topology\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_ref_plane\",\"arguments\":{\"base\":\"top\",\"offset_mm\":25.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_add_sketch\",\"arguments\":{\"width_mm\":50.0,\"height_mm\":30.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_edit_sketch\",\"arguments\":{\"operation\":\"slot\",\"length_mm\":20.0,\"radius_mm\":4.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":109,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_measure\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_dfm_check\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_render_views\",\"arguments\":{\"preset\":\"iso\",\"width\":160,\"height\":120}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":112,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_run_fem\",\"arguments\":{\"element\":\"hex8\",\"force_n\":500.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":113,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_assembly_run\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":114,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_cam_generate\",\"arguments\":{\"postprocessor\":\"fanuc\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":115,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_drawing_annotate\",\"arguments\":{\"tolerance_mm\":0.01,\"datum\":\"A\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":116,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_generate_drawing\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":117,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_export\",\"arguments\":{\"format\":\"3mf\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":118,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_featureworks\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":119,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_design_table\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_modal_analysis\",\"arguments\":{\"num_modes\":2}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_motion_study\",\"arguments\":{\"steps\":6}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":122,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_direct_edit\",\"arguments\":{\"operation\":\"move_face\",\"face_id\":1,\"offset_mm\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":123,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_diff_models\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":124,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_convert_sheet_metal\",\"arguments\":{\"thickness_mm\":2.0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":125,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_optimize_part\",\"arguments\":{\"mode\":\"balance\",\"rpm\":6000.0}}}",
+    ]
+    let ci = 0u64
+    while ci < calls.len() {
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, calls[ci])
+        assert(resp.contains("\"isError\":false"))
+        ci += 1u64
+    }
+    assert(sess.tool_calls_count == 25u64)
+}

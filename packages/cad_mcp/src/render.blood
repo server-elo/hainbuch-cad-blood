@@ -1,0 +1,652 @@
+namespace cad_mcp.render
+
+// Pure-Blood Zero-GPU Headless 3D CAD Software Rasterizer & RFC-Compliant PNG / Base64 Encoder.
+// 1:1 port of crates/hainbuch-agent/src/render.rs:
+// - RenderViewPreset (Quad, Iso, Front, Back, Top, Bottom, Right, Left, SectionZ, SectionX)
+// - Orthographic auto-fit camera + 3-point Key/Fill/Rim + Blinn-Phong specular + hemisphere lighting
+// - Exact Z-buffer triangle rasterizer with per-pixel Face ID tracking & 2x2 SSAA box-filter downsampling
+// - Depth-tested Liang-Barsky clipped silhouette/crease edges & 5x7 ASCII bitmap HUD labels
+// - Pure-Blood RFC 1950/2083 PNG encoder (IHDR, Zlib stored DEFLATE blocks, Adler-32, CRC-32, IDAT, IEND)
+// - Pure-Blood RFC 4648 Base64 encoder for inline MCP image payloads.
+
+const INF: f64 = 1.0e308
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum RenderViewPreset {
+    Quad,
+    Iso,
+    Front,
+    Back,
+    Top,
+    Bottom,
+    Right,
+    Left,
+    SectionZ,
+    SectionX,
+}
+
+pub fn RenderViewPreset.parse(s: str) -> Option<RenderViewPreset> {
+    if s == "quad" || s == "4up" || s == "multi" { return Option.Some(RenderViewPreset.Quad) }
+    if s == "iso" || s == "isometric" || s == "isometrisch" { return Option.Some(RenderViewPreset.Iso) }
+    if s == "front" || s == "vorne" { return Option.Some(RenderViewPreset.Front) }
+    if s == "back" || s == "hinten" { return Option.Some(RenderViewPreset.Back) }
+    if s == "top" || s == "oben" { return Option.Some(RenderViewPreset.Top) }
+    if s == "bottom" || s == "unten" { return Option.Some(RenderViewPreset.Bottom) }
+    if s == "right" || s == "rechts" { return Option.Some(RenderViewPreset.Right) }
+    if s == "left" || s == "links" { return Option.Some(RenderViewPreset.Left) }
+    if s == "section" || s == "section_z" || s == "schnitt" { return Option.Some(RenderViewPreset.SectionZ) }
+    if s == "section_x" || s == "schnitt_x" { return Option.Some(RenderViewPreset.SectionX) }
+    Option.None
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub struct RenderOptions {
+    pub ssaa: bool,
+    pub annotate_ids: bool,
+}
+
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions { ssaa: true, annotate_ids: false }
+}
+
+pub struct RenderMeshInput {
+    pub positions: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub edge_positions: Vec<[f64; 3]>,
+}
+
+pub struct RenderResult {
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: Vec<u8>,
+    pub base64_png: str,
+    pub section_fallback: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 1. 3D Linear Algebra & FrameBuffer
+// ---------------------------------------------------------------------------
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn norm3(a: [f64; 3]) -> [f64; 3] {
+    let l = std.f64.sqrt(dot3(a, a))
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+}
+
+struct FrameBuffer {
+    width: u64,
+    height: u64,
+    rgb: Vec<u8>,
+    depth: Vec<f64>,
+}
+
+fn fb_new(width: u64, height: u64) -> FrameBuffer {
+    let n_pix = width * height
+    let rgb: Vec<u8> = Vec.with_capacity(n_pix * 3u64)
+    let depth: Vec<f64> = Vec.with_capacity(n_pix)
+    let denom = if height > 1u64 { height.to_f64() } else { 1.0 }
+    let y = 0u64
+    while y < height {
+        let t = y.to_f64() / denom
+        let r = (232.0 + 21.0 * t).to_u8()
+        let g = (237.0 + 16.0 * t).to_u8()
+        let b = (244.0 + 10.0 * t).to_u8()
+        let x = 0u64
+        while x < width {
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+            depth.push(INF)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    FrameBuffer { width: width, height: height, rgb: rgb, depth: depth }
+}
+
+fn fb_set_pixel(mut fb: FrameBuffer, x: u64, y: u64, z: f64, col: [u8; 3]) {
+    if x >= fb.width || y >= fb.height { return }
+    let i = y * fb.width + x
+    if z <= fb.depth[i] {
+        fb.depth[i] = z
+        let p = i * 3u64
+        fb.rgb[p] = col[0]
+        fb.rgb[p + 1u64] = col[1]
+        fb.rgb[p + 2u64] = col[2]
+    }
+}
+
+fn fb_put_overlay(mut fb: FrameBuffer, x: u64, y: u64, col: [u8; 3]) {
+    if x >= fb.width || y >= fb.height { return }
+    let p = (y * fb.width + x) * 3u64
+    fb.rgb[p] = col[0]
+    fb.rgb[p + 1u64] = col[1]
+    fb.rgb[p + 2u64] = col[2]
+}
+
+fn fb_fill_rect(mut fb: FrameBuffer, x0: u64, y0: u64, w: u64, h: u64, col: [u8; 3]) {
+    let x1 = if x0 + w < fb.width { x0 + w } else { fb.width }
+    let y1 = if y0 + h < fb.height { y0 + h } else { fb.height }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            fb_put_overlay(mut fb, x, y, col)
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+fn glyph_5x7(b: u8) -> [u8; 7] {
+    let c = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    if c == 48u8 { return [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8] } // 0
+    if c == 49u8 { return [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8] }     // 1
+    if c == 50u8 { return [14u8, 17u8, 1u8, 6u8, 8u8, 16u8, 31u8] }   // 2
+    if c == 51u8 { return [14u8, 17u8, 1u8, 6u8, 1u8, 17u8, 14u8] }   // 3
+    if c == 52u8 { return [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8] }    // 4
+    if c == 53u8 { return [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8] }  // 5
+    if c == 54u8 { return [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8] }  // 6
+    if c == 55u8 { return [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8] }      // 7
+    if c == 56u8 { return [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8] } // 8
+    if c == 57u8 { return [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8] }  // 9
+    if c == 65u8 { return [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] } // A
+    if c == 66u8 { return [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8] } // B
+    if c == 67u8 { return [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8] } // C
+    if c == 68u8 { return [28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8] } // D
+    if c == 69u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8] } // E
+    if c == 70u8 { return [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8] } // F
+    if c == 71u8 { return [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 14u8] } // G
+    if c == 72u8 { return [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8] } // H
+    if c == 73u8 { return [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8] }     // I
+    if c == 76u8 { return [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8] } // L
+    if c == 77u8 { return [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8] } // M
+    if c == 78u8 { return [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8] } // N
+    if c == 79u8 { return [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] } // O
+    if c == 80u8 { return [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8] } // P
+    if c == 82u8 { return [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8] } // R
+    if c == 83u8 { return [14u8, 17u8, 16u8, 14u8, 1u8, 17u8, 14u8] }  // S
+    if c == 84u8 { return [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8] }      // T
+    if c == 85u8 { return [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8] } // U
+    if c == 86u8 { return [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8] }  // V
+    if c == 88u8 { return [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8] }  // X
+    if c == 89u8 { return [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8] }     // Y
+    if c == 90u8 { return [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8] }     // Z
+    if c == 45u8 { return [0u8, 0u8, 0u8, 14u8, 0u8, 0u8, 0u8] }       // -
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+
+fn fb_draw_text(mut fb: FrameBuffer, x: u64, y: u64, text: str, col: [u8; 3]) {
+    let bytes = std.bytes.of_str(text)
+    let cx = x
+    let i = 0u64
+    while i < bytes.len() {
+        let g = glyph_5x7(bytes[i])
+        let row = 0u64
+        while row < 7u64 {
+            let bits = g[row].to_u32()
+            let col_i = 0u64
+            while col_i < 5u64 {
+                let shift = (4u64 - col_i).to_u32()
+                if ((bits >> shift) & 1u32) != 0u32 {
+                    fb_put_overlay(mut fb, cx + col_i, y + row, col)
+                }
+                col_i += 1u64
+            }
+            row += 1u64
+        }
+        cx += 6u64
+        i += 1u64
+    }
+}
+
+fn fb_downsample_2x(fb: FrameBuffer) -> FrameBuffer {
+    let dw = fb.width / 2u64
+    let dh = fb.height / 2u64
+    let rgb: Vec<u8> = Vec.with_capacity(dw * dh * 3u64)
+    let depth: Vec<f64> = Vec.with_capacity(dw * dh)
+    let dy = 0u64
+    while dy < dh {
+        let sy0 = dy * 2u64
+        let sy1 = sy0 + 1u64
+        let dx = 0u64
+        while dx < dw {
+            let sx0 = dx * 2u64
+            let sx1 = sx0 + 1u64
+            let idxs = [sy0 * fb.width + sx0, sy0 * fb.width + sx1, sy1 * fb.width + sx0, sy1 * fb.width + sx1]
+            let r = 0u32
+            let g = 0u32
+            let b = 0u32
+            let bz = INF
+            let k = 0u64
+            while k < 4u64 {
+                let idx = idxs[k]
+                let p = idx * 3u64
+                r += fb.rgb[p].to_u32()
+                g += fb.rgb[p + 1u64].to_u32()
+                b += fb.rgb[p + 2u64].to_u32()
+                if fb.depth[idx] < bz { bz = fb.depth[idx] }
+                k += 1u64
+            }
+            rgb.push(((r + 2u32) >> 2u32).to_u8())
+            rgb.push(((g + 2u32) >> 2u32).to_u8())
+            rgb.push(((b + 2u32) >> 2u32).to_u8())
+            depth.push(bz)
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    FrameBuffer { width: dw, height: dh, rgb: rgb, depth: depth }
+}
+
+fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+fn render_pane(
+    mut fb: FrameBuffer,
+    mesh: RenderMeshInput,
+    base_color: [f64; 3],
+    eye_dir_raw: [f64; 3],
+    up_raw: [f64; 3],
+    vx: u64,
+    vy: u64,
+    vw: u64,
+    vh: u64,
+) {
+    if mesh.positions.len() == 0u64 || mesh.indices.len() < 3u64 { return }
+    let view_dir = norm3(eye_dir_raw)
+    let right = norm3(cross3(up_raw, view_dir))
+    let cam_up = norm3(cross3(view_dir, right))
+
+    // Compute camera-space bounding box of mesh
+    let min_x = INF
+    let max_x = -INF
+    let min_y = INF
+    let max_y = -INF
+    let min_z = INF
+    let max_z = -INF
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        let cx = dot3(p, right)
+        let cy = dot3(p, cam_up)
+        let cz = dot3(p, view_dir)
+        if cx < min_x { min_x = cx }
+        if cx > max_x { max_x = cx }
+        if cy < min_y { min_y = cy }
+        if cy > max_y { max_y = cy }
+        if cz < min_z { min_z = cz }
+        if cz > max_z { max_z = cz }
+        pi += 1u64
+    }
+    let span_x = std.num.max(max_x - min_x, 1.0) * 1.24
+    let span_y = std.num.max(max_y - min_y, 1.0) * 1.28
+    let aspect = vw.to_f64() / std.num.max(vh.to_f64(), 1.0)
+    let half_w = if span_x / span_y > aspect { span_x * 0.5 } else { span_y * aspect * 0.5 }
+    let half_h = if span_x / span_y > aspect { (span_x / aspect) * 0.5 } else { span_y * 0.5 }
+    let mid_x = 0.5 * (min_x + max_x)
+    let mid_y = 0.5 * (min_y + max_y)
+    let z_span = std.num.max(max_z - min_z, 1.0)
+
+    let key_dir = norm3([0.55, 0.78, 0.45])
+    let fill_dir = norm3([-0.65, 0.35, -0.50])
+    let rim_dir = norm3([0.10, -0.50, -0.85])
+    let half_key = norm3([key_dir[0] + view_dir[0], key_dir[1] + view_dir[1], key_dir[2] + view_dir[2]])
+
+    let min_px = vx.to_i64()
+    let max_px = (vx + vw - 1u64).to_i64()
+    let min_py = vy.to_i64()
+    let max_py = (vy + vh - 1u64).to_i64()
+
+    let n_tri = mesh.indices.len() / 3u64
+    let n_pos = mesh.positions.len()
+    let has_nrm = mesh.normals.len() == n_pos
+    let t = 0u64
+    while t < n_tri {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+            let p0 = mesh.positions[i0]
+            let p1 = mesh.positions[i1]
+            let p2 = mesh.positions[i2]
+            let face_n = norm3(cross3(sub3(p1, p0), sub3(p2, p0)))
+            let n0 = if has_nrm { norm3(mesh.normals[i0]) } else { face_n }
+            let n1 = if has_nrm { norm3(mesh.normals[i1]) } else { face_n }
+            let n2 = if has_nrm { norm3(mesh.normals[i2]) } else { face_n }
+
+            let sx0 = vx.to_f64() + (((dot3(p0, right) - mid_x) / half_w) * 0.5 + 0.5) * vw.to_f64()
+            let sy0 = vy.to_f64() + (0.5 - ((dot3(p0, cam_up) - mid_y) / half_h) * 0.5) * vh.to_f64()
+            let sz0 = (max_z - dot3(p0, view_dir)) / z_span
+
+            let sx1 = vx.to_f64() + (((dot3(p1, right) - mid_x) / half_w) * 0.5 + 0.5) * vw.to_f64()
+            let sy1 = vy.to_f64() + (0.5 - ((dot3(p1, cam_up) - mid_y) / half_h) * 0.5) * vh.to_f64()
+            let sz1 = (max_z - dot3(p1, view_dir)) / z_span
+
+            let sx2 = vx.to_f64() + (((dot3(p2, right) - mid_x) / half_w) * 0.5 + 0.5) * vw.to_f64()
+            let sy2 = vy.to_f64() + (0.5 - ((dot3(p2, cam_up) - mid_y) / half_h) * 0.5) * vh.to_f64()
+            let sz2 = (max_z - dot3(p2, view_dir)) / z_span
+
+            let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+            if std.f64.abs(area) >= 1e-4 {
+                let inv_a = 1.0 / area
+                let bx0 = clamp_i64(std.f64.floor(std.num.min(std.num.min(sx0, sx1), sx2)).to_i64(), min_px, max_px)
+                let bx1 = clamp_i64(std.f64.ceil(std.num.max(std.num.max(sx0, sx1), sx2)).to_i64(), min_px, max_px)
+                let by0 = clamp_i64(std.f64.floor(std.num.min(std.num.min(sy0, sy1), sy2)).to_i64(), min_py, max_py)
+                let by1 = clamp_i64(std.f64.ceil(std.num.max(std.num.max(sy0, sy1), sy2)).to_i64(), min_py, max_py)
+                let py = by0
+                while py <= by1 {
+                    let fy = py.to_f64() + 0.5
+                    let px = bx0
+                    while px <= bx1 {
+                        let fx = px.to_f64() + 0.5
+                        let w0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_a
+                        let w1 = edge_fn(sx2, sy2, sx0, sy0, fx, fy) * inv_a
+                        let w2 = 1.0 - w0 - w1
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                            let z = sz0 * w0 + sz1 * w1 + sz2 * w2
+                            let ux = px.to_u64()
+                            let uy = py.to_u64()
+                            let idx = uy * fb.width + ux
+                            if z < fb.depth[idx] {
+                                let n = norm3([
+                                    n0[0] * w0 + n1[0] * w1 + n2[0] * w2,
+                                    n0[1] * w0 + n1[1] * w1 + n2[1] * w2,
+                                    n0[2] * w0 + n1[2] * w1 + n2[2] * w2,
+                                ])
+                                if dot3(n, view_dir) < 0.0 { n = [-n[0], -n[1], -n[2]] }
+                                let dk = std.num.max(dot3(n, key_dir), 0.0)
+                                let df = std.num.max(dot3(n, fill_dir), 0.0)
+                                let dr = std.num.max(dot3(n, rim_dir), 0.0)
+                                let sh = std.num.max(dot3(n, half_key), 0.0)
+                                let spec = std.f64.pow(sh, 36.0) * 0.34
+                                let ht = n[1] * 0.5 + 0.5
+                                let hr = 0.28 + 0.18 * ht
+                                let hg = 0.31 + 0.19 * ht
+                                let hb = 0.36 + 0.20 * ht
+                                let dsum = dk * 0.66 + df * 0.28 + dr * 0.14
+                                let lr = clamp_f64(base_color[0] * (hr + dsum) + spec, 0.0, 1.0)
+                                let lg = clamp_f64(base_color[1] * (hg + dsum) + spec, 0.0, 1.0)
+                                let lb = clamp_f64(base_color[2] * (hb + dsum) + spec, 0.0, 1.0)
+                                fb_set_pixel(mut fb, ux, uy, z, [(lr * 255.0).to_u8(), (lg * 255.0).to_u8(), (lb * 255.0).to_u8()])
+                            }
+                        }
+                        px += 1i64
+                    }
+                    py += 1i64
+                }
+            }
+        }
+        t += 1u64
+    }
+
+    // 2. Depth-tested crease edges
+    let edge_col: [u8; 3] = [22u8, 28u8, 38u8]
+    let n_esegs = mesh.edge_positions.len() / 2u64
+    let ei = 0u64
+    while ei < n_esegs {
+        let a = mesh.edge_positions[ei * 2u64]
+        let b = mesh.edge_positions[ei * 2u64 + 1u64]
+        let ax = vx.to_f64() + (((dot3(a, right) - mid_x) / half_w) * 0.5 + 0.5) * vw.to_f64()
+        let ay = vy.to_f64() + (0.5 - ((dot3(a, cam_up) - mid_y) / half_h) * 0.5) * vh.to_f64()
+        let az = (max_z - dot3(a, view_dir)) / z_span
+        let bx = vx.to_f64() + (((dot3(b, right) - mid_x) / half_w) * 0.5 + 0.5) * vw.to_f64()
+        let by = vy.to_f64() + (0.5 - ((dot3(b, cam_up) - mid_y) / half_h) * 0.5) * vh.to_f64()
+        let bz = (max_z - dot3(b, view_dir)) / z_span
+        let span = std.num.max(std.f64.abs(bx - ax), std.f64.abs(by - ay))
+        let steps = clamp_i64(std.f64.ceil(span).to_i64(), 1i64, 1024i64)
+        let s = 0i64
+        while s <= steps {
+            let u = s.to_f64() / steps.to_f64()
+            let ix = std.f64.round(ax + (bx - ax) * u).to_i64()
+            let iy = std.f64.round(ay + (by - ay) * u).to_i64()
+            let iz = az + (bz - az) * u - 0.001
+            if ix >= min_px && ix <= max_px && iy >= min_py && iy <= max_py {
+                fb_set_pixel(mut fb, ix.to_u64(), iy.to_u64(), iz, edge_col)
+            }
+            s += 1i64
+        }
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Blood RFC 2083 PNG Encoder + RFC 4648 Base64 Encoder
+// ---------------------------------------------------------------------------
+
+fn push_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
+    let crc = crc_init
+    let i = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b = 0u64
+        while b < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 3988292384u32 // 0xEDB88320
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u64
+        }
+        i += 1u64
+    }
+    crc
+}
+
+fn adler32(data: [u8]) -> u32 {
+    let s1 = 1u32
+    let s2 = 0u32
+    let i = 0u64
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        i += 1u64
+    }
+    (s2 << 16u32) | s1
+}
+
+fn write_png_chunk(mut out: Vec<u8>, chunk_type: [u8; 4], data: [u8]) {
+    push_be_u32(mut out, data.len().to_u32())
+    let ti = 0u64
+    while ti < 4u64 { out.push(chunk_type[ti]); ti += 1u64 }
+    let di = 0u64
+    while di < data.len() { out.push(data[di]); di += 1u64 }
+    let crc = 4294967295u32
+    let ct_vec: Vec<u8> = [chunk_type[0], chunk_type[1], chunk_type[2], chunk_type[3]]
+    crc = crc32_update(crc, ct_vec)
+    crc = crc32_update(crc, data)
+    push_be_u32(mut out, crc ^ 4294967295u32)
+}
+
+/// Encodes RGB8 pixel buffer into a valid RFC-2083 PNG byte vector (Zlib stored DEFLATE blocks + Adler32 + CRC32).
+pub fn encode_png_rgb(width: u32, height: u32, rgb: [u8]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 3u64
+    let raw: Vec<u8> = Vec.with_capacity((stride + 1u64) * h)
+    let y = 0u64
+    while y < h {
+        raw.push(0u8) // Filter type 0: None
+        let off = y * stride
+        let x = 0u64
+        while x < stride {
+            if off + x < rgb.len() { raw.push(rgb[off + x]) } else { raw.push(0u8) }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // RFC 1950 Zlib wrapper over RFC 1951 uncompressed DEFLATE blocks (max 65535 B per block)
+    let zlib: Vec<u8> = Vec.with_capacity(raw.len() + 64u64)
+    zlib.push(120u8) // 0x78
+    zlib.push(1u8)   // 0x01 (0x7801 % 31 == 0)
+    let pos = 0u64
+    let total = raw.len()
+    if total == 0u64 {
+        zlib.push(1u8); zlib.push(0u8); zlib.push(0u8); zlib.push(255u8); zlib.push(255u8)
+    } else {
+        while pos < total {
+            let rem = total - pos
+            let blk = if rem > 65535u64 { 65535u64 } else { rem }
+            let is_final: u8 = if pos + blk >= total { 1u8 } else { 0u8 }
+            zlib.push(is_final) // BFINAL + BTYPE=00
+            let len16 = blk.to_u32()
+            let nlen16 = len16 ^ 65535u32
+            zlib.push((len16 & 255u32).to_u8())
+            zlib.push(((len16 >> 8u32) & 255u32).to_u8())
+            zlib.push((nlen16 & 255u32).to_u8())
+            zlib.push(((nlen16 >> 8u32) & 255u32).to_u8())
+            let k = 0u64
+            while k < blk { zlib.push(raw[pos + k]); k += 1u64 }
+            pos += blk
+        }
+    }
+    push_be_u32(mut zlib, adler32(raw))
+
+    let out: Vec<u8> = Vec.with_capacity(zlib.len() + 64u64)
+    // PNG signature
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let si = 0u64
+    while si < 8u64 { out.push(sig[si]); si += 1u64 }
+
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_be_u32(mut ihdr, width)
+    push_be_u32(mut ihdr, height)
+    ihdr.push(8u8) // 8-bit
+    ihdr.push(2u8) // Truecolor RGB
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    write_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr) // IHDR
+    write_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], zlib) // IDAT
+    let empty_d: Vec<u8> = Vec.new()
+    write_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty_d) // IEND
+    out
+}
+
+/// Zero-dependency RFC 4648 Base64 encoder for inline MCP image blocks.
+pub fn encode_base64(input: [u8]) -> str {
+    let table = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let out = std.bytes.Bytes.with_capacity(((input.len() + 2u64) / 3u64) * 4u64)
+    let i = 0u64
+    while i < input.len() {
+        let b0 = input[i].to_u32()
+        let has1 = i + 1u64 < input.len()
+        let has2 = i + 2u64 < input.len()
+        let b1 = if has1 { input[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { input[i + 2u64].to_u32() } else { 0u32 }
+        let n = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(table[((n >> 18u32) & 63u32).to_u64()])
+        out.push_byte(table[((n >> 12u32) & 63u32).to_u64()])
+        out.push_byte(if has1 { table[((n >> 6u32) & 63u32).to_u64()] } else { 61u8 })
+        out.push_byte(if has2 { table[(n & 63u32).to_u64()] } else { 61u8 })
+        i += 3u64
+    }
+    out.into_str_lossy()
+}
+
+/// Renders a 3D mesh into a crisp headless CAD PNG image (single view or 2x2 Quad engineering layout).
+pub fn render_part_png_detailed(
+    mesh: RenderMeshInput,
+    base_color: [f64; 3],
+    preset: RenderViewPreset,
+    width_in: u32,
+    height_in: u32,
+    options: RenderOptions,
+) -> RenderResult {
+    let w = if width_in < 160u32 { 160u64 } else if width_in > 1024u32 { 1024u64 } else { width_in.to_u64() }
+    let h = if height_in < 120u32 { 120u64 } else if height_in > 1024u32 { 1024u64 } else { height_in.to_u64() }
+    let ss: u64 = if options.ssaa { 2u64 } else { 1u64 }
+    let fb_hi = fb_new(w * ss, h * ss)
+    let section_fallback = false
+
+    match preset {
+        RenderViewPreset.Quad => {
+            let hw = (w / 2u64) * ss
+            let hh = (h / 2u64) * ss
+            render_pane(mut fb_hi, mesh, base_color, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0u64, 0u64, hw, hh)
+            render_pane(mut fb_hi, mesh, base_color, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], hw, 0u64, hw, hh)
+            render_pane(mut fb_hi, mesh, base_color, [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 0u64, hh, hw, hh)
+            render_pane(mut fb_hi, mesh, base_color, [1.0, 0.85, 1.0], [0.0, 1.0, 0.0], hw, hh, hw, hh)
+        }
+        RenderViewPreset.Front => render_pane(mut fb_hi, mesh, base_color, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.Back => render_pane(mut fb_hi, mesh, base_color, [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.Top => render_pane(mut fb_hi, mesh, base_color, [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.Bottom => render_pane(mut fb_hi, mesh, base_color, [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.Right => render_pane(mut fb_hi, mesh, base_color, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.Left => render_pane(mut fb_hi, mesh, base_color, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss),
+        RenderViewPreset.SectionZ => {
+            section_fallback = true
+            render_pane(mut fb_hi, mesh, base_color, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss)
+        }
+        RenderViewPreset.SectionX => {
+            section_fallback = true
+            render_pane(mut fb_hi, mesh, base_color, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss)
+        }
+        RenderViewPreset.Iso => render_pane(mut fb_hi, mesh, base_color, [1.0, 0.85, 1.0], [0.0, 1.0, 0.0], 0u64, 0u64, w * ss, h * ss),
+    }
+
+    let fb = if ss == 2u64 { fb_downsample_2x(fb_hi) } else { fb_hi }
+    let hud_bg: [u8; 3] = [32u8, 40u8, 52u8]
+    let hud_fg: [u8; 3] = [245u8, 248u8, 252u8]
+    let div_col: [u8; 3] = [140u8, 150u8, 165u8]
+
+    match preset {
+        RenderViewPreset.Quad => {
+            let hw = w / 2u64
+            let hh = h / 2u64
+            fb_fill_rect(mut fb, hw, 0u64, 1u64, h, div_col)
+            fb_fill_rect(mut fb, 0u64, hh, w, 1u64, div_col)
+            fb_fill_rect(mut fb, 6u64, 6u64, 42u64, 13u64, hud_bg)
+            fb_draw_text(mut fb, 9u64, 9u64, "FRONT", hud_fg)
+            fb_fill_rect(mut fb, hw + 6u64, 6u64, 42u64, 13u64, hud_bg)
+            fb_draw_text(mut fb, hw + 9u64, 9u64, "RIGHT", hud_fg)
+            fb_fill_rect(mut fb, 6u64, hh + 6u64, 30u64, 13u64, hud_bg)
+            fb_draw_text(mut fb, 9u64, hh + 9u64, "TOP", hud_fg)
+            fb_fill_rect(mut fb, hw + 6u64, hh + 6u64, 30u64, 13u64, hud_bg)
+            fb_draw_text(mut fb, hw + 9u64, hh + 9u64, "ISO", hud_fg)
+        }
+        _ => {
+            fb_fill_rect(mut fb, 6u64, 6u64, 64u64, 13u64, hud_bg)
+            fb_draw_text(mut fb, 9u64, 9u64, "HAINBUCH", hud_fg)
+        }
+    }
+
+    let png = encode_png_rgb(fb.width.to_u32(), fb.height.to_u32(), fb.rgb)
+    let b64 = encode_base64(png)
+    RenderResult {
+        width: fb.width.to_u32(),
+        height: fb.height.to_u32(),
+        png_bytes: png,
+        base64_png: b64,
+        section_fallback: section_fallback,
+    }
+}

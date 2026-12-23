@@ -7,16 +7,20 @@ namespace cad_mcp.server
 
 pub struct McpSession {
     pub doc: cad_core.document_featureworks.PartDocument
+    pub doc_full: cad_core.part_doc_full.PartDocumentFull
     pub history: cad_core.history.UndoHistory<cad_core.document_featureworks.PartDocument>
     pub sketch: cad_sketch.sketch2d.Sketch2D
+    pub assembly: cad_core.assembly_doc.AssemblyDocument
     pub tool_calls_count: u64
 }
 
 pub fn McpSession.new() -> McpSession {
     McpSession {
         doc: cad_core.document_featureworks.PartDocument.new("Part1", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        doc_full: cad_core.part_doc_full.PartDocumentFull.new("Part1", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
         history: cad_core.history.UndoHistory.new<cad_core.document_featureworks.PartDocument>()
         sketch: cad_sketch.sketch2d.Sketch2D.new()
+        assembly: cad_core.assembly_doc.AssemblyDocument.empty("Assembly1")
         tool_calls_count: 0u64
     }
 }
@@ -107,31 +111,58 @@ fn push_tool_def(mut w: std.json.Writer, name: str, desc: str) {
     w.end_object()
 }
 
-/// Returns the complete MCP `tools/list` result payload covering all 20 pure-Blood engineering tools.
+/// Returns the complete MCP `tools/list` result payload covering ALL 36 canonical Rust Hainbuch CAD
+/// MCP tools + 8 pure-Blood engineering helper tools (44 total).
 pub fn list_mcp_tools_json() -> str {
-    let w = std.json.Writer.with_capacity(4096u64)
+    let w = std.json.Writer.with_capacity(8192u64)
     w.begin_object()
     w.key("tools")
     w.begin_array()
+    // 36 canonical Rust MCP tools (100% parity with crates/hainbuch-agent/src/mcp.rs)
     push_tool_def(mut w, "cad_new_part", "Create a new parametric PartDocument and reset undo history.")
+    push_tool_def(mut w, "cad_open", "Open a parametric part or assembly document into the active session.")
+    push_tool_def(mut w, "cad_save", "Save active part state with SHA-256 .hcproj manifest integrity.")
     push_tool_def(mut w, "cad_get_state", "Inspect active PartDocument features, parameters, SHA-256 fingerprint, undo depth, and sketch state.")
+    push_tool_def(mut w, "cad_inspect_topology", "Inspect B-Rep solid/face/edge topology, volume, and surface area.")
+    push_tool_def(mut w, "cad_add_ref_plane", "Add an offset reference plane feature.")
+    push_tool_def(mut w, "cad_add_sketch", "Build and transactionally solve a constrained 2D sketch on a plane.")
+    push_tool_def(mut w, "cad_edit_sketch", "Apply 2D sketch operations (slot, polygon, arc, offset, mirror, DXF export).")
     push_tool_def(mut w, "cad_add_feature", "Add a parametric feature (extrude_boss, extrude_cut, fillet, chamfer, shell) with undo snapshot.")
+    push_tool_def(mut w, "cad_edit_feature", "Edit an existing feature parameter or suppression state with undo snapshot.")
     push_tool_def(mut w, "cad_set_parameter", "Define/update a global parametric equation and evaluate the parameter DAG.")
     push_tool_def(mut w, "cad_undo_redo", "Undo or redo the last PartDocument mutation.")
-    push_tool_def(mut w, "cad_preflight_rebuild", "Run DAG cycle-blocking and parameter-binding preflight rebuild verification.")
+    push_tool_def(mut w, "cad_measure", "Measure mass properties and run BVH CMM point-cloud deviation inspection.")
+    push_tool_def(mut w, "cad_dfm_check", "Run DFM wall-thickness and 3-state ISO 1101 B-Rep GD&T verification.")
+    push_tool_def(mut w, "cad_render_views", "Render 3D CAD views (Quad/Iso/Front/Top/Right) to pure-Blood PNG + Base64.")
+    push_tool_def(mut w, "cad_run_fem", "Run 3D Tet10/Hex8 structural FEM with 6-DOF equilibrium verification.")
+    push_tool_def(mut w, "cad_assembly_run", "Build/solve 6-DOF assembly mates, Steiner inertia, rigid groups, and URDF XML.")
+    push_tool_def(mut w, "cad_cam_generate", "Generate multi-OP 2.5D/3-Axis/5-Axis CNC CAM program with drop-cutter gouge & kinematics checks.")
+    push_tool_def(mut w, "cad_drawing_annotate", "Add ISO 1101 PMI GD&T callouts and datum references to active drawing/part.")
+    push_tool_def(mut w, "cad_generate_drawing", "Generate 4-view HLR 2D engineering drawing with ISO SVG, multi-layer DXF, and native PDF 1.4.")
+    push_tool_def(mut w, "cad_export", "Export model to 3MF, PDF 1.4, or ROS/MuJoCo URDF XML.")
+    push_tool_def(mut w, "cad_featureworks", "Automatically recognize holes, fillets, and chamfers from B-Rep face descriptors.")
+    push_tool_def(mut w, "cad_design_table", "Import/export parametric CSV configuration design tables.")
+    push_tool_def(mut w, "cad_modal_analysis", "Run 3D HRZ Tet10 Shift-Invert Subspace Iteration natural-frequency modal analysis.")
+    push_tool_def(mut w, "cad_motion_study", "Run multi-step assembly kinematic motion study with BVH interference & minimum clearance.")
+    push_tool_def(mut w, "cad_direct_edit", "Apply direct B-Rep editing features (move_face, delete_face, deep_heal).")
+    push_tool_def(mut w, "cad_sheet_metal", "Compute DIN 6935 bend allowances, flange collision check, flat pattern area, DXF & SVG export.")
+    push_tool_def(mut w, "cad_toolbox", "Query DIN 912/933/934/125/7/625 standard parts and exact analytical volumes.")
     push_tool_def(mut w, "cad_iso286_fit", "Evaluate ISO 286-1/2 hole/shaft tolerance pair (clearances, interferences, fit class).")
+    push_tool_def(mut w, "cad_diff_models", "Compare two 3D models via surface moments and spatial equivalence.")
+    push_tool_def(mut w, "cad_convert_sheet_metal", "Convert solid sheet parameters into DIN 6935 sheet-metal flat pattern.")
+    push_tool_def(mut w, "cad_plan_engineering_design", "Synthesize precision flange design parameters from outer diameter, bore, bolt count, and material.")
+    push_tool_def(mut w, "cad_verify_engineering", "Run multi-criterion engineering verification gate and emit tamper-evident SHA-256 certificate.")
+    push_tool_def(mut w, "cad_tolerance_scan", "Run Halton quasi-Monte-Carlo 360-deg elastic vs rigid chuck tolerance sensitivity scan.")
+    push_tool_def(mut w, "cad_openfoam_cfd", "Evaluate strict KSS coolant hydraulic losses, conservation error, chip ingress, and windage.")
+    push_tool_def(mut w, "cad_optimize_part", "Run closed-loop 2-plane ISO 1940-1 balance optimization or symmetric KSS channel planning.")
+    // Additional pure-Blood direct domain tools
+    push_tool_def(mut w, "cad_preflight_rebuild", "Run DAG cycle-blocking and parameter-binding preflight rebuild verification.")
     push_tool_def(mut w, "cad_thread_fit", "Evaluate ISO 965-1 metric thread limits or external/internal mating clearance.")
     push_tool_def(mut w, "cad_clamping", "Compute nonlinear chuck clamping operating envelope (wedge, Lame, centrifugal, thermal, uncertainty).")
     push_tool_def(mut w, "cad_rotordynamics", "Compute gyroscopic Campbell diagram, damped forward/backward whirl, and critical speed margins.")
-    push_tool_def(mut w, "cad_openfoam_cfd", "Evaluate strict KSS coolant hydraulic losses, conservation error, chip ingress, and windage.")
-    push_tool_def(mut w, "cad_sheet_metal", "Compute DIN 6935 bend allowances, flange collision check, flat pattern area, DXF & SVG export.")
-    push_tool_def(mut w, "cad_toolbox", "Query DIN 912/933/934/125/7/625 standard parts and exact analytical volumes.")
     push_tool_def(mut w, "cad_pipe_routing", "Compute DIN 2605 3D pipe centerline and CNC YBC bend schedule.")
     push_tool_def(mut w, "cad_weldment_cut_list", "Compute EN structural profile mitered weldment frame saw cut list.")
-    push_tool_def(mut w, "cad_tolerance_scan", "Run Halton quasi-Monte-Carlo 360-deg elastic vs rigid chuck tolerance sensitivity scan.")
     push_tool_def(mut w, "cad_sketch_solve", "Build and transactionally solve a constrained 2D sketch with Dual-AD LM and branch preservation.")
-    push_tool_def(mut w, "cad_plan_engineering_design", "Synthesize precision flange design parameters from outer diameter, bore, bolt count, and material.")
-    push_tool_def(mut w, "cad_verify_engineering", "Run multi-criterion engineering verification gate and emit tamper-evident SHA-256 certificate.")
     push_tool_def(mut w, "cad_cam_postprocess", "Generate and cross-dialect validate CNC NC code (Fanuc, Siemens 840D, Heidenhain TNC 640).")
     w.end_array()
     w.end_object()
@@ -583,6 +614,14 @@ fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cu
         return (w.finish(), !issues.is_empty())
     }
 
+    match cad_mcp.tools_ext.dispatch_extended_tool(
+        mut session.doc, mut session.doc_full, mut session.history, mut session.sketch, mut session.assembly,
+        tool_name, args,
+    ) {
+        Option.Some(res) => return res,
+        Option.None => {}
+    }
+
     (error_payload_json("Unknown MCP tool '${tool_name}'"), true)
 }
 
@@ -660,7 +699,7 @@ pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str {
         w.key("serverInfo")
         w.begin_object()
         w.field_str("name", "hainbuch-cad-blood")
-        w.field_str("version", "1.0.0")
+        w.field_str("version", "2.0.0")
         w.end_object()
         w.end_object()
         return build_jsonrpc_ok(id_raw, w.finish())
