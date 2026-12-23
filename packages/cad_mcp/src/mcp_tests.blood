@@ -151,15 +151,25 @@ test "mcp_all_36_canonical_tools_and_3d_png_renderer" {
         i += 1u64
     }
 
-    // Verify direct pure-Blood 3D PNG software renderer produces valid RFC PNG bytes
+    // Verify direct pure-Blood 3D PNG software renderer produces valid LZ77-compressed RFC PNG bytes
     let box_m = cad_mcp.tools_ext.make_box_render_mesh(80.0, 30.0, 60.0)
     let rendered = cad_mcp.render.render_part_png_detailed(
         box_m, [0.55, 0.62, 0.70], cad_mcp.render.RenderViewPreset.Quad, 160u32, 120u32,
         cad_mcp.render.RenderOptions { ssaa: true, annotate_ids: false },
     )
     assert(rendered.png_bytes.len() > 256u64)
+    // Uncompressed 160x120x3 = 57,600 B; LZ77 Fixed-Huffman + Sub filter must compress >4x!
+    assert(rendered.png_bytes.len() < 16000u64)
     assert(rendered.png_bytes[0u64] == 137u8 && rendered.png_bytes[1u64] == 80u8 && rendered.png_bytes[2u64] == 78u8 && rendered.png_bytes[3u64] == 71u8)
     assert(rendered.base64_png.starts_with("iVBORw0KGgo"))
+
+    // Verify F<id> visible face-ID badge overlays when annotate_ids == true
+    let rendered_ann = cad_mcp.render.render_part_png_detailed(
+        box_m, [0.55, 0.62, 0.70], cad_mcp.render.RenderViewPreset.Iso, 200u32, 160u32,
+        cad_mcp.render.RenderOptions { ssaa: false, annotate_ids: true },
+    )
+    assert(rendered_ann.annotated_badge_count >= 2u64)
+    assert(rendered_ann.png_bytes.len() > 256u64 && rendered_ann.png_bytes.len() < 20000u64)
 
     // Exercise all 24 newly-wired canonical MCP tools
     let calls: Vec<str> = [

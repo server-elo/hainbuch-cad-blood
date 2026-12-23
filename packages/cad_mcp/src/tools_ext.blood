@@ -66,6 +66,7 @@ pub fn make_box_render_mesh(lx: f64, ly: f64, lz: f64) -> cad_mcp.render.RenderM
         normals: em.normals,
         indices: em.indices,
         edge_positions: em.edge_positions,
+        tri_face_ids: em.tri_face_ids,
     }
 }
 
@@ -86,6 +87,7 @@ pub fn rebuild_session_mesh(
             normals: out.solid_state.mesh.normals.clone(),
             indices: out.solid_state.mesh.indices.clone(),
             edge_positions: out.solid_state.mesh.edge_positions.clone(),
+            tri_face_ids: out.solid_state.mesh.tri_face_ids.clone(),
         }
         return (rm, out)
     }
@@ -101,6 +103,7 @@ pub fn rebuild_session_mesh(
         normals: em.normals.clone(),
         indices: em.indices.clone(),
         edge_positions: em.edge_positions.clone(),
+        tri_face_ids: em.tri_face_ids.clone(),
     }
     out.solid_state.bbox_min = [-hx, 0.0, -hz]
     out.solid_state.bbox_max = [hx, ly, hz]

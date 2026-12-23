@@ -5,8 +5,9 @@ namespace cad_mcp.render
 // - RenderViewPreset (Quad, Iso, Front, Back, Top, Bottom, Right, Left, SectionZ, SectionX)
 // - Orthographic auto-fit camera + 3-point Key/Fill/Rim + Blinn-Phong specular + hemisphere lighting
 // - Exact Z-buffer triangle rasterizer with per-pixel Face ID tracking & 2x2 SSAA box-filter downsampling
-// - Depth-tested Liang-Barsky clipped silhouette/crease edges & 5x7 ASCII bitmap HUD labels
-// - Pure-Blood RFC 1950/2083 PNG encoder (IHDR, Zlib stored DEFLATE blocks, Adler-32, CRC-32, IDAT, IEND)
+// - Visible `F<id>` B-Rep face-ID badge placement (`annotate_ids: true`) with overlap avoidance
+// - Depth-tested silhouette/crease edges & 5x7 ASCII bitmap HUD labels
+// - Pure-Blood RFC 1950/1951/2083 PNG encoder: PNG Sub filter type 1 + LZ77 Fixed-Huffman DEFLATE + Adler-32 + CRC-32
 // - Pure-Blood RFC 4648 Base64 encoder for inline MCP image payloads.
 
 const INF: f64 = 1.0e308
@@ -54,6 +55,7 @@ pub struct RenderMeshInput {
     pub normals: Vec<[f64; 3]>,
     pub indices: Vec<u32>,
     pub edge_positions: Vec<[f64; 3]>,
+    pub tri_face_ids: Vec<u32>,
 }
 
 pub struct RenderResult {
@@ -62,10 +64,11 @@ pub struct RenderResult {
     pub png_bytes: Vec<u8>,
     pub base64_png: str,
     pub section_fallback: bool,
+    pub annotated_badge_count: u64,
 }
 
 // ---------------------------------------------------------------------------
-// 1. 3D Linear Algebra & FrameBuffer
+// 1. 3D Linear Algebra & FrameBuffer (with per-pixel Face ID tracking)
 // ---------------------------------------------------------------------------
 
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
@@ -98,12 +101,14 @@ struct FrameBuffer {
     height: u64,
     rgb: Vec<u8>,
     depth: Vec<f64>,
+    face_ids: Vec<u32>,
 }
 
 fn fb_new(width: u64, height: u64) -> FrameBuffer {
     let n_pix = width * height
     let rgb: Vec<u8> = Vec.with_capacity(n_pix * 3u64)
     let depth: Vec<f64> = Vec.with_capacity(n_pix)
+    let face_ids: Vec<u32> = Vec.with_capacity(n_pix)
     let denom = if height > 1u64 { height.to_f64() } else { 1.0 }
     let y = 0u64
     while y < height {
@@ -117,18 +122,20 @@ fn fb_new(width: u64, height: u64) -> FrameBuffer {
             rgb.push(g)
             rgb.push(b)
             depth.push(INF)
+            face_ids.push(0u32)
             x += 1u64
         }
         y += 1u64
     }
-    FrameBuffer { width: width, height: height, rgb: rgb, depth: depth }
+    FrameBuffer { width: width, height: height, rgb: rgb, depth: depth, face_ids: face_ids }
 }
 
-fn fb_set_pixel(mut fb: FrameBuffer, x: u64, y: u64, z: f64, col: [u8; 3]) {
+fn fb_set_pixel_with_face(mut fb: FrameBuffer, x: u64, y: u64, z: f64, col: [u8; 3], fid: u32) {
     if x >= fb.width || y >= fb.height { return }
     let i = y * fb.width + x
     if z <= fb.depth[i] {
         fb.depth[i] = z
+        if fid != 0u32 { fb.face_ids[i] = fid }
         let p = i * 3u64
         fb.rgb[p] = col[0]
         fb.rgb[p + 1u64] = col[1]
@@ -225,6 +232,7 @@ fn fb_downsample_2x(fb: FrameBuffer) -> FrameBuffer {
     let dh = fb.height / 2u64
     let rgb: Vec<u8> = Vec.with_capacity(dw * dh * 3u64)
     let depth: Vec<f64> = Vec.with_capacity(dw * dh)
+    let face_ids: Vec<u32> = Vec.with_capacity(dw * dh)
     let dy = 0u64
     while dy < dh {
         let sy0 = dy * 2u64
@@ -238,6 +246,7 @@ fn fb_downsample_2x(fb: FrameBuffer) -> FrameBuffer {
             let g = 0u32
             let b = 0u32
             let bz = INF
+            let best_fid = 0u32
             let k = 0u64
             while k < 4u64 {
                 let idx = idxs[k]
@@ -245,18 +254,130 @@ fn fb_downsample_2x(fb: FrameBuffer) -> FrameBuffer {
                 r += fb.rgb[p].to_u32()
                 g += fb.rgb[p + 1u64].to_u32()
                 b += fb.rgb[p + 2u64].to_u32()
-                if fb.depth[idx] < bz { bz = fb.depth[idx] }
+                if fb.depth[idx] < bz {
+                    bz = fb.depth[idx]
+                    best_fid = fb.face_ids[idx]
+                }
                 k += 1u64
             }
             rgb.push(((r + 2u32) >> 2u32).to_u8())
             rgb.push(((g + 2u32) >> 2u32).to_u8())
             rgb.push(((b + 2u32) >> 2u32).to_u8())
             depth.push(bz)
+            face_ids.push(best_fid)
             dx += 1u64
         }
         dy += 1u64
     }
-    FrameBuffer { width: dw, height: dh, rgb: rgb, depth: depth }
+    FrameBuffer { width: dw, height: dh, rgb: rgb, depth: depth, face_ids: face_ids }
+}
+
+@derive(std.Copy)
+struct FaceVisStat {
+    face_id: u32,
+    sum_x: u64,
+    sum_y: u64,
+    count: u64,
+}
+
+@derive(std.Copy)
+struct PlacedRect {
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+}
+
+fn draw_visible_face_badges_in_pane(
+    mut fb: FrameBuffer,
+    vx: u64,
+    vy: u64,
+    vw: u64,
+    vh: u64,
+) -> u64 {
+    let stats: Vec<FaceVisStat> = Vec.new()
+    let py = vy
+    while py < vy + vh && py < fb.height {
+        let row_off = py * fb.width
+        let px = vx
+        while px < vx + vw && px < fb.width {
+            let fid = fb.face_ids[row_off + px]
+            if fid != 0u32 {
+                let found = false
+                let si = 0u64
+                while si < stats.len() {
+                    if stats[si].face_id == fid {
+                        stats[si].sum_x += px
+                        stats[si].sum_y += py
+                        stats[si].count += 1u64
+                        found = true
+                        break
+                    }
+                    si += 1u64
+                }
+                if !found && stats.len() < 64u64 {
+                    stats.push(FaceVisStat { face_id: fid, sum_x: px, sum_y: py, count: 1u64 })
+                }
+            }
+            px += 1u64
+        }
+        py += 1u64
+    }
+
+    // Sort by visible pixel count descending so dominant faces win badge placement
+    let i = 0u64
+    while i < stats.len() {
+        let j = i + 1u64
+        while j < stats.len() {
+            if stats[j].count > stats[i].count {
+                let tmp = stats[i]
+                stats[i] = stats[j]
+                stats[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let placed: Vec<PlacedRect> = Vec.new()
+    let badge_bg: [u8; 3] = [20u8, 52u8, 108u8]
+    let badge_fg: [u8; 3] = [255u8, 255u8, 255u8]
+    let drawn = 0u64
+    let k = 0u64
+    while k < stats.len() && drawn < 16u64 {
+        let st = stats[k]
+        if st.count >= 16u64 {
+            let lbl = "F${st.face_id}"
+            let bw = lbl.len() * 6u64 + 4u64
+            let bh = 11u64
+            let cx = st.sum_x / st.count
+            let cy = st.sum_y / st.count
+            let x0 = if cx > bw / 2u64 + vx { cx - bw / 2u64 } else { vx + 2u64 }
+            let y0 = if cy > bh / 2u64 + vy + 18u64 { cy - bh / 2u64 } else { vy + 20u64 }
+            let x1 = x0 + bw
+            let y1 = y0 + bh
+            if x1 < vx + vw && y1 < vy + vh {
+                let overlap = false
+                let pi = 0u64
+                while pi < placed.len() {
+                    let r = placed[pi]
+                    if !(x1 + 2u64 <= r.x0 || x0 >= r.x1 + 2u64 || y1 + 2u64 <= r.y0 || y0 >= r.y1 + 2u64) {
+                        overlap = true
+                        break
+                    }
+                    pi += 1u64
+                }
+                if !overlap {
+                    fb_fill_rect(mut fb, x0, y0, bw, bh, badge_bg)
+                    fb_draw_text(mut fb, x0 + 2u64, y0 + 2u64, lbl, badge_fg)
+                    placed.push(PlacedRect { x0: x0, y0: y0, x1: x1, y1: y1 })
+                    drawn += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+    drawn
 }
 
 fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
@@ -327,6 +448,7 @@ fn render_pane(
         let i0 = mesh.indices[t * 3u64].to_u64()
         let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
         let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        let fid: u32 = if t < mesh.tri_face_ids.len() { mesh.tri_face_ids[t] } else { (t / 2u64).to_u32() + 1u32 }
         if i0 < n_pos && i1 < n_pos && i2 < n_pos {
             let p0 = mesh.positions[i0]
             let p1 = mesh.positions[i1]
@@ -389,7 +511,7 @@ fn render_pane(
                                 let lr = clamp_f64(base_color[0] * (hr + dsum) + spec, 0.0, 1.0)
                                 let lg = clamp_f64(base_color[1] * (hg + dsum) + spec, 0.0, 1.0)
                                 let lb = clamp_f64(base_color[2] * (hb + dsum) + spec, 0.0, 1.0)
-                                fb_set_pixel(mut fb, ux, uy, z, [(lr * 255.0).to_u8(), (lg * 255.0).to_u8(), (lb * 255.0).to_u8()])
+                                fb_set_pixel_with_face(mut fb, ux, uy, z, [(lr * 255.0).to_u8(), (lg * 255.0).to_u8(), (lb * 255.0).to_u8()], fid)
                             }
                         }
                         px += 1i64
@@ -423,7 +545,7 @@ fn render_pane(
             let iy = std.f64.round(ay + (by - ay) * u).to_i64()
             let iz = az + (bz - az) * u - 0.001
             if ix >= min_px && ix <= max_px && iy >= min_py && iy <= max_py {
-                fb_set_pixel(mut fb, ix.to_u64(), iy.to_u64(), iz, edge_col)
+                fb_set_pixel_with_face(mut fb, ix.to_u64(), iy.to_u64(), iz, edge_col, 0u32)
             }
             s += 1i64
         }
@@ -432,8 +554,116 @@ fn render_pane(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Pure-Blood RFC 2083 PNG Encoder + RFC 4648 Base64 Encoder
+// 2. Pure-Blood RFC 1950 / 1951 LZ77 Fixed-Huffman DEFLATE + RFC 2083 PNG
 // ---------------------------------------------------------------------------
+
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u64,
+    nbits: u32,
+}
+
+fn bw_new(cap: u64) -> BitWriter {
+    BitWriter { out: Vec.with_capacity(cap), buf: 0u64, nbits: 0u32 }
+}
+
+fn bw_write_bits_lsb(mut bw: BitWriter, val: u32, count: u32) {
+    bw.buf = bw.buf | (val.to_u64() << bw.nbits.to_u64())
+    bw.nbits += count
+    while bw.nbits >= 8u32 {
+        bw.out.push((bw.buf & 255u64).to_u8())
+        bw.buf = bw.buf >> 8u64
+        bw.nbits -= 8u32
+    }
+}
+
+fn bw_write_bits_msb(mut bw: BitWriter, val: u32, count: u32) {
+    let rev = 0u32
+    let i = 0u32
+    while i < count {
+        rev = (rev << 1u32) | ((val >> i) & 1u32)
+        i += 1u32
+    }
+    bw_write_bits_lsb(mut bw, rev, count)
+}
+
+fn bw_write_fixed_litlen(mut bw: BitWriter, sym: u32) {
+    if sym <= 143u32 {
+        bw_write_bits_msb(mut bw, 48u32 + sym, 8u32)
+    } else if sym <= 255u32 {
+        bw_write_bits_msb(mut bw, 400u32 + (sym - 144u32), 9u32)
+    } else if sym <= 279u32 {
+        bw_write_bits_msb(mut bw, sym - 256u32, 7u32)
+    } else {
+        bw_write_bits_msb(mut bw, 192u32 + (sym - 280u32), 8u32)
+    }
+}
+
+fn bw_finish(move bw: BitWriter) -> Vec<u8> {
+    if bw.nbits > 0u32 {
+        bw.out.push((bw.buf & 255u64).to_u8())
+    }
+    bw.out
+}
+
+fn encode_deflate_length(mut bw: BitWriter, len_in: u64) {
+    let l = len_in.to_u32()
+    if l == 258u32 {
+        bw_write_fixed_litlen(mut bw, 285u32)
+        return
+    }
+    let bases: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32,
+        11u32, 13u32, 15u32, 17u32, 19u32, 23u32, 27u32, 31u32,
+        35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32,
+        131u32, 163u32, 195u32, 227u32, 258u32,
+    ]
+    let extras: [u32; 29] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+        3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 0u32,
+    ]
+    let code = 0u64
+    while code + 1u64 < 28u64 && bases[code + 1u64] <= l {
+        code += 1u64
+    }
+    bw_write_fixed_litlen(mut bw, 257u32 + code.to_u32())
+    if extras[code] > 0u32 {
+        bw_write_bits_lsb(mut bw, l - bases[code], extras[code])
+    }
+}
+
+fn encode_deflate_distance(mut bw: BitWriter, dist_in: u64) {
+    let d = dist_in.to_u32()
+    let bases: [u32; 30] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32,
+        17u32, 25u32, 33u32, 49u32, 65u32, 97u32, 129u32, 193u32,
+        257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32,
+        4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32,
+    ]
+    let extras: [u32; 30] = [
+        0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32,
+        3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+        7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32,
+        11u32, 11u32, 12u32, 12u32, 13u32, 13u32,
+    ]
+    let lo = 0u64
+    let hi = 30u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if bases[mid] <= d { lo = mid } else { hi = mid }
+    }
+    bw_write_bits_msb(mut bw, lo.to_u32(), 5u32)
+    if extras[lo] > 0u32 {
+        bw_write_bits_lsb(mut bw, d - bases[lo], extras[lo])
+    }
+}
+
+fn lz77_hash3(data: [u8], pos: u64) -> u64 {
+    let v = data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64) | (data[pos + 2u64].to_u64() << 16u64)
+    ((v * 506832829u64) >> 17u64) & 32767u64
+}
 
 fn push_be_u32(mut out: Vec<u8>, v: u32) {
     out.push(((v >> 24u32) & 255u32).to_u8())
@@ -473,6 +703,100 @@ fn adler32(data: [u8]) -> u32 {
     (s2 << 16u32) | s1
 }
 
+/// Compresses `data` into a standard RFC 1950 zlib stream using RFC 1951 LZ77 + Fixed-Huffman DEFLATE.
+pub fn zlib_compress_fixed_huffman(data: [u8]) -> Vec<u8> {
+    let win_size = 32768u64
+    let win_mask = 32767u64
+    let max_chain = 24u64
+    let min_match = 3u64
+    let max_match = 258u64
+    let sentinel = 4294967295u32
+
+    let bw = bw_new(data.len() / 4u64 + 64u64)
+    bw_write_bits_lsb(mut bw, 1u32, 1u32) // BFINAL = 1
+    bw_write_bits_lsb(mut bw, 1u32, 2u32) // BTYPE = 01 (Fixed Huffman)
+
+    let head: Vec<u32> = Vec.with_capacity(win_size)
+    let prev: Vec<u32> = Vec.with_capacity(win_size)
+    let init_i = 0u64
+    while init_i < win_size {
+        head.push(sentinel)
+        prev.push(sentinel)
+        init_i += 1u64
+    }
+
+    let len = data.len()
+    let pos = 0u64
+    while pos < len {
+        let best_len = 0u64
+        let best_dist = 0u64
+
+        if pos + min_match <= len {
+            let h = lz77_hash3(data, pos)
+            let cur = head[h]
+            prev[pos & win_mask] = cur
+            head[h] = pos.to_u32()
+
+            let rem = len - pos
+            let max_len = if rem < max_match { rem } else { max_match }
+            let chain = 0u64
+            while cur != sentinel && chain < max_chain {
+                let cpos = cur.to_u64()
+                if pos <= cpos { break }
+                let dist = pos - cpos
+                if dist == 0u64 || dist > win_size { break }
+
+                if best_len == 0u64 || (best_len < max_len && data[cpos + best_len] == data[pos + best_len]) {
+                    let mlen = 0u64
+                    while mlen < max_len && data[cpos + mlen] == data[pos + mlen] {
+                        mlen += 1u64
+                    }
+                    if mlen >= min_match && mlen > best_len {
+                        best_len = mlen
+                        best_dist = dist
+                        if best_len == max_len { break }
+                    }
+                }
+                let next = prev[cpos & win_mask]
+                if next >= cur { break }
+                cur = next
+                chain += 1u64
+            }
+        }
+
+        if best_len >= min_match {
+            encode_deflate_length(mut bw, best_len)
+            encode_deflate_distance(mut bw, best_dist)
+            let ins_lim = if best_len < 24u64 { best_len } else { 24u64 }
+            let step = 1u64
+            while step < ins_lim {
+                let p = pos + step
+                if p + min_match <= len {
+                    let h2 = lz77_hash3(data, p)
+                    prev[p & win_mask] = head[h2]
+                    head[h2] = p.to_u32()
+                }
+                step += 1u64
+            }
+            pos += best_len
+        } else {
+            bw_write_fixed_litlen(mut bw, data[pos].to_u32())
+            pos += 1u64
+        }
+    }
+
+    bw_write_fixed_litlen(mut bw, 256u32) // End-of-block
+    let deflate = bw_finish(move bw)
+
+    let zlib: Vec<u8> = Vec.with_capacity(deflate.len() + 6u64)
+    zlib.push(120u8) // 0x78 CM=8, CINFO=7
+    zlib.push(156u8) // 0x9C (0x789C % 31 == 0)
+    let di = 0u64
+    while di < deflate.len() { zlib.push(deflate[di]); di += 1u64 }
+    push_be_u32(mut zlib, adler32(data))
+    zlib
+}
+
 fn write_png_chunk(mut out: Vec<u8>, chunk_type: [u8; 4], data: [u8]) {
     push_be_u32(mut out, data.len().to_u32())
     let ti = 0u64
@@ -486,7 +810,8 @@ fn write_png_chunk(mut out: Vec<u8>, chunk_type: [u8; 4], data: [u8]) {
     push_be_u32(mut out, crc ^ 4294967295u32)
 }
 
-/// Encodes RGB8 pixel buffer into a valid RFC-2083 PNG byte vector (Zlib stored DEFLATE blocks + Adler32 + CRC32).
+/// Encodes RGB8 pixel buffer into an RFC-2083 PNG using PNG Sub filter type 1 +
+/// RFC 1951 LZ77 Fixed-Huffman DEFLATE compression + Adler-32 + CRC-32.
 pub fn encode_png_rgb(width: u32, height: u32, rgb: [u8]) -> Vec<u8> {
     let w = width.to_u64()
     let h = height.to_u64()
@@ -494,45 +819,22 @@ pub fn encode_png_rgb(width: u32, height: u32, rgb: [u8]) -> Vec<u8> {
     let raw: Vec<u8> = Vec.with_capacity((stride + 1u64) * h)
     let y = 0u64
     while y < h {
-        raw.push(0u8) // Filter type 0: None
+        raw.push(1u8) // PNG Filter Type 1: Sub
         let off = y * stride
         let x = 0u64
         while x < stride {
-            if off + x < rgb.len() { raw.push(rgb[off + x]) } else { raw.push(0u8) }
+            let cur = if off + x < rgb.len() { rgb[off + x] } else { 0u8 }
+            let left = if x >= 3u64 && off + x - 3u64 < rgb.len() { rgb[off + x - 3u64] } else { 0u8 }
+            let diff = ((cur.to_u32() + 256u32 - left.to_u32()) & 255u32).to_u8()
+            raw.push(diff)
             x += 1u64
         }
         y += 1u64
     }
 
-    // RFC 1950 Zlib wrapper over RFC 1951 uncompressed DEFLATE blocks (max 65535 B per block)
-    let zlib: Vec<u8> = Vec.with_capacity(raw.len() + 64u64)
-    zlib.push(120u8) // 0x78
-    zlib.push(1u8)   // 0x01 (0x7801 % 31 == 0)
-    let pos = 0u64
-    let total = raw.len()
-    if total == 0u64 {
-        zlib.push(1u8); zlib.push(0u8); zlib.push(0u8); zlib.push(255u8); zlib.push(255u8)
-    } else {
-        while pos < total {
-            let rem = total - pos
-            let blk = if rem > 65535u64 { 65535u64 } else { rem }
-            let is_final: u8 = if pos + blk >= total { 1u8 } else { 0u8 }
-            zlib.push(is_final) // BFINAL + BTYPE=00
-            let len16 = blk.to_u32()
-            let nlen16 = len16 ^ 65535u32
-            zlib.push((len16 & 255u32).to_u8())
-            zlib.push(((len16 >> 8u32) & 255u32).to_u8())
-            zlib.push((nlen16 & 255u32).to_u8())
-            zlib.push(((nlen16 >> 8u32) & 255u32).to_u8())
-            let k = 0u64
-            while k < blk { zlib.push(raw[pos + k]); k += 1u64 }
-            pos += blk
-        }
-    }
-    push_be_u32(mut zlib, adler32(raw))
+    let zlib = zlib_compress_fixed_huffman(raw)
 
     let out: Vec<u8> = Vec.with_capacity(zlib.len() + 64u64)
-    // PNG signature
     let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     let si = 0u64
     while si < 8u64 { out.push(sig[si]); si += 1u64 }
@@ -573,7 +875,31 @@ pub fn encode_base64(input: [u8]) -> str {
     out.into_str_lossy()
 }
 
-/// Renders a 3D mesh into a crisp headless CAD PNG image (single view or 2x2 Quad engineering layout).
+/// Convenience wrapper matching Rust `render_part_png(...)`.
+pub fn render_part_png(
+    mesh: RenderMeshInput,
+    base_color: [f64; 3],
+    preset: RenderViewPreset,
+    width_in: u32,
+    height_in: u32,
+) -> Vec<u8> {
+    render_part_png_detailed(mesh, base_color, preset, width_in, height_in, RenderOptions.default()).png_bytes
+}
+
+/// Convenience wrapper matching Rust `render_part_png_with_options(...)`.
+pub fn render_part_png_with_options(
+    mesh: RenderMeshInput,
+    base_color: [f64; 3],
+    preset: RenderViewPreset,
+    width_in: u32,
+    height_in: u32,
+    options: RenderOptions,
+) -> Vec<u8> {
+    render_part_png_detailed(mesh, base_color, preset, width_in, height_in, options).png_bytes
+}
+
+/// Renders a 3D mesh into a compressed headless CAD PNG image (single view or 2x2 Quad engineering layout)
+/// with optional 2x2 SSAA and visible `F<id>` B-Rep face-ID badge overlays.
 pub fn render_part_png_detailed(
     mesh: RenderMeshInput,
     base_color: [f64; 3],
@@ -618,11 +944,18 @@ pub fn render_part_png_detailed(
     let hud_bg: [u8; 3] = [32u8, 40u8, 52u8]
     let hud_fg: [u8; 3] = [245u8, 248u8, 252u8]
     let div_col: [u8; 3] = [140u8, 150u8, 165u8]
+    let badges_drawn = 0u64
 
     match preset {
         RenderViewPreset.Quad => {
             let hw = w / 2u64
             let hh = h / 2u64
+            if options.annotate_ids {
+                badges_drawn += draw_visible_face_badges_in_pane(mut fb, 0u64, 0u64, hw, hh)
+                badges_drawn += draw_visible_face_badges_in_pane(mut fb, hw, 0u64, hw, hh)
+                badges_drawn += draw_visible_face_badges_in_pane(mut fb, 0u64, hh, hw, hh)
+                badges_drawn += draw_visible_face_badges_in_pane(mut fb, hw, hh, hw, hh)
+            }
             fb_fill_rect(mut fb, hw, 0u64, 1u64, h, div_col)
             fb_fill_rect(mut fb, 0u64, hh, w, 1u64, div_col)
             fb_fill_rect(mut fb, 6u64, 6u64, 42u64, 13u64, hud_bg)
@@ -635,6 +968,9 @@ pub fn render_part_png_detailed(
             fb_draw_text(mut fb, hw + 9u64, hh + 9u64, "ISO", hud_fg)
         }
         _ => {
+            if options.annotate_ids {
+                badges_drawn += draw_visible_face_badges_in_pane(mut fb, 0u64, 0u64, w, h)
+            }
             fb_fill_rect(mut fb, 6u64, 6u64, 64u64, 13u64, hud_bg)
             fb_draw_text(mut fb, 9u64, 9u64, "HAINBUCH", hud_fg)
         }
@@ -648,5 +984,6 @@ pub fn render_part_png_detailed(
         png_bytes: png,
         base64_png: b64,
         section_fallback: section_fallback,
+        annotated_badge_count: badges_drawn,
     }
 }
