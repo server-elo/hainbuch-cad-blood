@@ -1,6 +1,6 @@
 Package {
     name: "cad_cli"
-    version: "0.1.0"
+    version: "3.0.0"
     entry: "cad_cli.main.main"
     deps: [
         Dep { name: "cad_core" }

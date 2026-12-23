@@ -1,6 +1,6 @@
 Package {
     name: "cad_kernel_ffi"
-    version: "0.1.0"
+    version: "3.0.0"
     ffi: Ffi {
         symbols: ["occt_*"]
     }

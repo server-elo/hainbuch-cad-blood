@@ -11,7 +11,7 @@ pub struct CliOutput {
 
 fn help_text() -> str {
     let b = std.bytes.Bytes.with_capacity(1024u64)
-    b.push_str("hainbuch-cad-cli v2.0.0 (Pure Blood Edition)\n")
+    b.push_str("hainbuch-cad-cli v3.0.0 (Pure Blood Edition)\n")
     b.push_str("Usage: hainbuch-cad-cli <command> [args...]\n\n")
     b.push_str("Commands:\n")
     b.push_str("  version                                 Show version & engine banner\n")
@@ -71,7 +71,7 @@ pub fn dispatch_cli(args: [str]) -> CliOutput {
     if cmd == "version" || cmd == "--version" || cmd == "-V" {
         return CliOutput {
             exit_code: 0i32
-            text: "hainbuch-cad-blood 2.0.0 (Blood 0.0.20, 1:1 parity with Hainbuch CAD v19.0.1)\n"
+            text: "hainbuch-cad-blood 3.0.0 (Blood 0.0.20, 1:1 parity with Hainbuch CAD v19.0.1)\n"
         }
     }
 
