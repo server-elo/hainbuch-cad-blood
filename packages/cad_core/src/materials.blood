@@ -1,0 +1,506 @@
+namespace cad_core.materials
+
+// Material property database and rigid-body mass/inertia geometry primitives.
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`MaterialKind`, `MassProperties`,
+// `InertiaTensor`, `MassInertiaKgMm2`), plus exact analytical solid/hollow cylinder
+// and box mass/inertia constructors for pure-Blood physics verification.
+
+/// 3D double-precision Cartesian vector or point (mm or unitless direction).
+@derive(std.Copy, std.Json)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.norm(v: Vec3) -> f64 {
+    Vec3.dot(v, v).sqrt()
+}
+
+pub fn Vec3.unit_or_none(v: Vec3) -> Option<Vec3> {
+    let n = Vec3.norm(v)
+    if n.is_finite() && n > 1e-12 {
+        .Some(Vec3 { x: v.x / n, y: v.y / n, z: v.z / n })
+    } else {
+        .None
+    }
+}
+
+pub fn Vec3.get(v: Vec3, idx: u64) -> f64 {
+    match idx {
+        0u64 => v.x,
+        1u64 => v.y,
+        _ => v.z,
+    }
+}
+
+/// Linear RGB base color for CAD shading (`[0.0, 1.0]` per channel).
+@derive(std.Copy, std.Json)
+pub struct RgbColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+/// Engineering material catalog matching Hainbuch CAD v19.0.1 (`MaterialKind`).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MaterialKind {
+    AlloySteel42CrMo4,
+    Aluminum6061,
+    Stainless304,
+    TitaniumTi6Al4V,
+    BrassCuZn39Pb3,
+    PomDelrin,
+    CarbonFiberCFRP,
+    Inconel718,
+    MagnesiumAZ91D,
+    CarbonCeramicCCMR,
+    RubberMotorsport,
+}
+
+pub fn MaterialKind.all() -> [MaterialKind; 11] {
+    [
+        MaterialKind.AlloySteel42CrMo4,
+        MaterialKind.Aluminum6061,
+        MaterialKind.Stainless304,
+        MaterialKind.TitaniumTi6Al4V,
+        MaterialKind.BrassCuZn39Pb3,
+        MaterialKind.PomDelrin,
+        MaterialKind.CarbonFiberCFRP,
+        MaterialKind.Inconel718,
+        MaterialKind.MagnesiumAZ91D,
+        MaterialKind.CarbonCeramicCCMR,
+        MaterialKind.RubberMotorsport,
+    ]
+}
+
+fn ascii_trim_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let len = bytes.len()
+    let start = 0u64
+    while start < len && (bytes[start] == 32u8 || bytes[start] == 9u8 || bytes[start] == 10u8 || bytes[start] == 13u8) {
+        start += 1u64
+    }
+    let end = len
+    while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8 || bytes[end - 1u64] == 10u8 || bytes[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+/// Parses a material identifier or common alias (case-insensitive).
+pub fn MaterialKind.from_str_alias(s: str) -> Option<MaterialKind> {
+    let key = ascii_trim_lower(s)
+    if key == "42crmo4" || key == "steel" || key == "alloysteel42crmo4" {
+        return .Some(MaterialKind.AlloySteel42CrMo4)
+    }
+    if key == "6061" || key == "alu" || key == "aluminum" || key == "aluminum6061" {
+        return .Some(MaterialKind.Aluminum6061)
+    }
+    if key == "304" || key == "stainless" || key == "stainless304" {
+        return .Some(MaterialKind.Stainless304)
+    }
+    if key == "ti6al4v" || key == "titanium" || key == "titaniumti6al4v" {
+        return .Some(MaterialKind.TitaniumTi6Al4V)
+    }
+    if key == "brass" || key == "cuzn39pb3" || key == "brasscuzn39pb3" {
+        return .Some(MaterialKind.BrassCuZn39Pb3)
+    }
+    if key == "pom" || key == "delrin" || key == "pomdelrin" {
+        return .Some(MaterialKind.PomDelrin)
+    }
+    if key == "cfrp" || key == "carbon" || key == "carbonfiber" || key == "carbonfibercfrp" || key == "carbon_fiber" || key == "cfk" {
+        return .Some(MaterialKind.CarbonFiberCFRP)
+    }
+    if key == "inconel" || key == "inconel718" || key == "in718" || key == "inconel_718" {
+        return .Some(MaterialKind.Inconel718)
+    }
+    if key == "magnesium" || key == "az91d" || key == "magnesiumaz91d" || key == "mg" {
+        return .Some(MaterialKind.MagnesiumAZ91D)
+    }
+    if key == "ccmr" || key == "ccm-r" || key == "carbonceramic" || key == "carbonceramicccmr" || key == "ceramic" {
+        return .Some(MaterialKind.CarbonCeramicCCMR)
+    }
+    if key == "rubber" || key == "gummi" || key == "rubbermotorsport" || key == "elastomer" || key == "tire" {
+        return .Some(MaterialKind.RubberMotorsport)
+    }
+    .None
+}
+
+/// Human-readable material label with nominal density.
+pub fn MaterialKind.name(m: MaterialKind) -> str {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => "Vergütungsstahl 42CrMo4 (7,85 g/cm³)",
+        MaterialKind.Aluminum6061 => "Aluminium 6061-T6 (2,70 g/cm³)",
+        MaterialKind.Stainless304 => "Edelstahl 1.4301 / V2A (8,00 g/cm³)",
+        MaterialKind.TitaniumTi6Al4V => "Titan Ti-6Al-4V (4,43 g/cm³)",
+        MaterialKind.BrassCuZn39Pb3 => "Messing CuZn39Pb3 (8,47 g/cm³)",
+        MaterialKind.PomDelrin => "POM-C Delrin (1,41 g/cm³)",
+        MaterialKind.CarbonFiberCFRP => "Carbon-Faserverbund CFRP (1,58 g/cm³)",
+        MaterialKind.Inconel718 => "Nickel-Superlegierung Inconel 718 (8,19 g/cm³)",
+        MaterialKind.MagnesiumAZ91D => "Magnesiumguss AZ91D (1,81 g/cm³)",
+        MaterialKind.CarbonCeramicCCMR => "Carbon-Keramik CCM-R (2,45 g/cm³)",
+        MaterialKind.RubberMotorsport => "Motorsport-Elastomer / Gummi (1,15 g/cm³)",
+    }
+}
+
+/// Density in g/cm³ (numerically identical to mg/mm³).
+pub fn MaterialKind.density_g_cm3(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 7.85,
+        MaterialKind.Aluminum6061 => 2.70,
+        MaterialKind.Stainless304 => 8.00,
+        MaterialKind.TitaniumTi6Al4V => 4.43,
+        MaterialKind.BrassCuZn39Pb3 => 8.47,
+        MaterialKind.PomDelrin => 1.41,
+        MaterialKind.CarbonFiberCFRP => 1.58,
+        MaterialKind.Inconel718 => 8.19,
+        MaterialKind.MagnesiumAZ91D => 1.81,
+        MaterialKind.CarbonCeramicCCMR => 2.45,
+        MaterialKind.RubberMotorsport => 1.15,
+    }
+}
+
+/// Linear RGB base color for CAD shading.
+pub fn MaterialKind.base_color(m: MaterialKind) -> RgbColor {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => RgbColor { r: 0.64f32, g: 0.68f32, b: 0.73f32 },
+        MaterialKind.Aluminum6061 => RgbColor { r: 0.78f32, g: 0.81f32, b: 0.85f32 },
+        MaterialKind.Stainless304 => RgbColor { r: 0.74f32, g: 0.75f32, b: 0.77f32 },
+        MaterialKind.TitaniumTi6Al4V => RgbColor { r: 0.58f32, g: 0.56f32, b: 0.54f32 },
+        MaterialKind.BrassCuZn39Pb3 => RgbColor { r: 0.82f32, g: 0.68f32, b: 0.34f32 },
+        MaterialKind.PomDelrin => RgbColor { r: 0.22f32, g: 0.24f32, b: 0.27f32 },
+        MaterialKind.CarbonFiberCFRP => RgbColor { r: 0.16f32, g: 0.17f32, b: 0.19f32 },
+        MaterialKind.Inconel718 => RgbColor { r: 0.62f32, g: 0.59f32, b: 0.53f32 },
+        MaterialKind.MagnesiumAZ91D => RgbColor { r: 0.73f32, g: 0.72f32, b: 0.68f32 },
+        MaterialKind.CarbonCeramicCCMR => RgbColor { r: 0.30f32, g: 0.31f32, b: 0.34f32 },
+        MaterialKind.RubberMotorsport => RgbColor { r: 0.11f32, g: 0.11f32, b: 0.12f32 },
+    }
+}
+
+/// Young's modulus E in MPa (N/mm²).
+pub fn MaterialKind.youngs_modulus_mpa(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 210000.0,
+        MaterialKind.Aluminum6061 => 68900.0,
+        MaterialKind.Stainless304 => 193000.0,
+        MaterialKind.TitaniumTi6Al4V => 113800.0,
+        MaterialKind.BrassCuZn39Pb3 => 97000.0,
+        MaterialKind.PomDelrin => 3100.0,
+        MaterialKind.CarbonFiberCFRP => 70000.0,
+        MaterialKind.Inconel718 => 205000.0,
+        MaterialKind.MagnesiumAZ91D => 45000.0,
+        MaterialKind.CarbonCeramicCCMR => 180000.0,
+        MaterialKind.RubberMotorsport => 50.0,
+    }
+}
+
+/// Poisson's ratio ν.
+pub fn MaterialKind.poissons_ratio(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 0.29,
+        MaterialKind.Aluminum6061 => 0.33,
+        MaterialKind.Stainless304 => 0.29,
+        MaterialKind.TitaniumTi6Al4V => 0.34,
+        MaterialKind.BrassCuZn39Pb3 => 0.34,
+        MaterialKind.PomDelrin => 0.35,
+        MaterialKind.CarbonFiberCFRP => 0.30,
+        MaterialKind.Inconel718 => 0.29,
+        MaterialKind.MagnesiumAZ91D => 0.35,
+        MaterialKind.CarbonCeramicCCMR => 0.20,
+        MaterialKind.RubberMotorsport => 0.48,
+    }
+}
+
+/// Yield strength Rp0.2 in MPa.
+pub fn MaterialKind.yield_strength_mpa(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 650.0,
+        MaterialKind.Aluminum6061 => 276.0,
+        MaterialKind.Stainless304 => 215.0,
+        MaterialKind.TitaniumTi6Al4V => 880.0,
+        MaterialKind.BrassCuZn39Pb3 => 250.0,
+        MaterialKind.PomDelrin => 68.0,
+        MaterialKind.CarbonFiberCFRP => 600.0,
+        MaterialKind.Inconel718 => 1035.0,
+        MaterialKind.MagnesiumAZ91D => 160.0,
+        MaterialKind.CarbonCeramicCCMR => 350.0,
+        MaterialKind.RubberMotorsport => 25.0,
+    }
+}
+
+/// Isotropic linear coefficient of thermal expansion α in 1/K (mm / (mm * K)).
+pub fn MaterialKind.thermal_expansion_per_k(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 11.5e-6,
+        MaterialKind.Aluminum6061 => 23.6e-6,
+        MaterialKind.Stainless304 => 17.3e-6,
+        MaterialKind.TitaniumTi6Al4V => 8.6e-6,
+        MaterialKind.BrassCuZn39Pb3 => 20.5e-6,
+        MaterialKind.PomDelrin => 110.0e-6,
+        MaterialKind.CarbonFiberCFRP => 2.0e-6,
+        MaterialKind.Inconel718 => 13.0e-6,
+        MaterialKind.MagnesiumAZ91D => 26.0e-6,
+        MaterialKind.CarbonCeramicCCMR => 2.5e-6,
+        MaterialKind.RubberMotorsport => 150.0e-6,
+    }
+}
+
+/// Isotropic thermal conductivity k in W / (m * K).
+pub fn MaterialKind.thermal_conductivity_w_mk(m: MaterialKind) -> f64 {
+    match m {
+        MaterialKind.AlloySteel42CrMo4 => 42.0,
+        MaterialKind.Aluminum6061 => 167.0,
+        MaterialKind.Stainless304 => 16.2,
+        MaterialKind.TitaniumTi6Al4V => 6.7,
+        MaterialKind.BrassCuZn39Pb3 => 120.0,
+        MaterialKind.PomDelrin => 0.31,
+        MaterialKind.CarbonFiberCFRP => 7.0,
+        MaterialKind.Inconel718 => 11.4,
+        MaterialKind.MagnesiumAZ91D => 72.0,
+        MaterialKind.CarbonCeramicCCMR => 40.0,
+        MaterialKind.RubberMotorsport => 0.18,
+    }
+}
+
+/// Rigid-body geometric mass properties (mm³, mm², mm).
+@derive(std.Json)
+pub struct MassProperties {
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub center_of_mass: Vec3,
+    pub bbox_min: Vec3,
+    pub bbox_max: Vec3,
+    pub num_faces: u32,
+    pub num_edges: u32,
+    pub num_solids: u32,
+}
+
+/// Physical mass moment of inertia tensor about the center of mass in `kg·mm²`.
+@derive(std.Json)
+pub struct MassInertiaKgMm2 {
+    pub ixx: f64,
+    pub iyy: f64,
+    pub izz: f64,
+    pub ixy: f64,
+    pub ixz: f64,
+    pub iyz: f64,
+    pub i1: f64,
+    pub i2: f64,
+    pub i3: f64,
+    pub p1_dir: Vec3,
+    pub p2_dir: Vec3,
+    pub p3_dir: Vec3,
+    pub valid: bool,
+}
+
+pub fn MassInertiaKgMm2.zero() -> MassInertiaKgMm2 {
+    MassInertiaKgMm2 {
+        ixx: 0.0,
+        iyy: 0.0,
+        izz: 0.0,
+        ixy: 0.0,
+        ixz: 0.0,
+        iyz: 0.0,
+        i1: 0.0,
+        i2: 0.0,
+        i3: 0.0,
+        p1_dir: Vec3.zero(),
+        p2_dir: Vec3.zero(),
+        p3_dir: Vec3.zero(),
+        valid: false,
+    }
+}
+
+/// Geometric central inertia tensor (`mm^5`, unit-density integral) matching OCCT `MatrixOfInertia`.
+/// Off-diagonals follow OCCT convention: `I_ij = -integral(x_i * x_j dV)`.
+@derive(std.Json)
+pub struct InertiaTensor {
+    pub ixx_mm5: f64,
+    pub iyy_mm5: f64,
+    pub izz_mm5: f64,
+    pub ixy_mm5: f64,
+    pub ixz_mm5: f64,
+    pub iyz_mm5: f64,
+    /// Principal moments sorted ascending (`i1_mm5 <= i2_mm5 <= i3_mm5`).
+    pub i1_mm5: f64,
+    pub i2_mm5: f64,
+    pub i3_mm5: f64,
+    /// Right-handed orthonormal principal axes corresponding to `i1_mm5`, `i2_mm5`, `i3_mm5`.
+    pub p1_dir: Vec3,
+    pub p2_dir: Vec3,
+    pub p3_dir: Vec3,
+    pub valid: bool,
+}
+
+pub fn InertiaTensor.invalid() -> InertiaTensor {
+    InertiaTensor {
+        ixx_mm5: 0.0,
+        iyy_mm5: 0.0,
+        izz_mm5: 0.0,
+        ixy_mm5: 0.0,
+        ixz_mm5: 0.0,
+        iyz_mm5: 0.0,
+        i1_mm5: 0.0,
+        i2_mm5: 0.0,
+        i3_mm5: 0.0,
+        p1_dir: Vec3.zero(),
+        p2_dir: Vec3.zero(),
+        p3_dir: Vec3.zero(),
+        valid: false,
+    }
+}
+
+/// Converts geometric inertia (`mm^5`) into physical mass inertia (`kg·mm²`)
+/// given uniform material density in `g/cm³` (`1 g/cm³ = 1e-6 kg/mm³`).
+pub fn InertiaTensor.mass_inertia_kg_mm2(it: InertiaTensor, density_g_cm3: f64) -> MassInertiaKgMm2 {
+    if !it.valid || !density_g_cm3.is_finite() || density_g_cm3 <= 0.0 {
+        return MassInertiaKgMm2.zero()
+    }
+    let rho_kg_mm3 = density_g_cm3 * 1e-6
+    MassInertiaKgMm2 {
+        ixx: it.ixx_mm5 * rho_kg_mm3,
+        iyy: it.iyy_mm5 * rho_kg_mm3,
+        izz: it.izz_mm5 * rho_kg_mm3,
+        ixy: it.ixy_mm5 * rho_kg_mm3,
+        ixz: it.ixz_mm5 * rho_kg_mm3,
+        iyz: it.iyz_mm5 * rho_kg_mm3,
+        i1: it.i1_mm5 * rho_kg_mm3,
+        i2: it.i2_mm5 * rho_kg_mm3,
+        i3: it.i3_mm5 * rho_kg_mm3,
+        p1_dir: it.p1_dir,
+        p2_dir: it.p2_dir,
+        p3_dir: it.p3_dir,
+        valid: true,
+    }
+}
+
+/// Computes principal radii of gyration `Vec3 { x: r1, y: r2, z: r3 }` in `mm` (`sqrt(I_k / V)`),
+/// corresponding to ascending principal moments `(i1_mm5, i2_mm5, i3_mm5)`.
+pub fn InertiaTensor.radii_of_gyration_mm(it: InertiaTensor, volume_mm3: f64) -> Vec3 {
+    if !it.valid || !volume_mm3.is_finite() || volume_mm3 <= 1e-12 {
+        return Vec3.zero()
+    }
+    Vec3 {
+        x: (it.i1_mm5 / volume_mm3).max(0.0).sqrt(),
+        y: (it.i2_mm5 / volume_mm3).max(0.0).sqrt(),
+        z: (it.i3_mm5 / volume_mm3).max(0.0).sqrt(),
+    }
+}
+
+/// Exact analytical `MassProperties` and `InertiaTensor` for a solid right circular cylinder
+/// aligned along the Y-axis (`y in [base_y, base_y + height_mm]`, radial center `(cx, cz)`).
+pub fn analytical_cylinder_y(
+    radius_mm: f64,
+    height_mm: f64,
+    cx: f64,
+    base_y: f64,
+    cz: f64,
+) -> (MassProperties, InertiaTensor) {
+    let pi = std.f64.PI
+    let r2 = radius_mm * radius_mm
+    let h = height_mm
+    let vol = pi * r2 * h
+    let area = 2.0 * pi * radius_mm * (radius_mm + h)
+    let com = Vec3.new(cx, base_y + 0.5 * h, cz)
+    let bmin = Vec3.new(cx - radius_mm, base_y, cz - radius_mm)
+    let bmax = Vec3.new(cx + radius_mm, base_y + h, cz + radius_mm)
+    let i_polar = 0.5 * vol * r2
+    let i_trans = vol * (3.0 * r2 + h * h) / 12.0
+    let (i1, i2, i3, p1, p2, p3) = if i_polar <= i_trans {
+        (
+            i_polar,
+            i_trans,
+            i_trans,
+            Vec3.new(0.0, 1.0, 0.0),
+            Vec3.new(1.0, 0.0, 0.0),
+            Vec3.new(0.0, 0.0, 1.0),
+        )
+    } else {
+        (
+            i_trans,
+            i_trans,
+            i_polar,
+            Vec3.new(1.0, 0.0, 0.0),
+            Vec3.new(0.0, 0.0, 1.0),
+            Vec3.new(0.0, 1.0, 0.0),
+        )
+    }
+    let mp = MassProperties {
+        volume_mm3: vol,
+        surface_area_mm2: area,
+        center_of_mass: com,
+        bbox_min: bmin,
+        bbox_max: bmax,
+        num_faces: 3u32,
+        num_edges: 2u32,
+        num_solids: 1u32,
+    }
+    let it = InertiaTensor {
+        ixx_mm5: i_trans,
+        iyy_mm5: i_polar,
+        izz_mm5: i_trans,
+        ixy_mm5: 0.0,
+        ixz_mm5: 0.0,
+        iyz_mm5: 0.0,
+        i1_mm5: i1,
+        i2_mm5: i2,
+        i3_mm5: i3,
+        p1_dir: p1,
+        p2_dir: p2,
+        p3_dir: p3,
+        valid: radius_mm > 0.0 && h > 0.0 && vol.is_finite(),
+    }
+    (mp, it)
+}

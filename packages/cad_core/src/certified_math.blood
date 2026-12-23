@@ -1,0 +1,648 @@
+namespace cad_core.certified_math
+
+// Certified geometric arithmetic in pure safe Blood:
+// - Exact rounding-free 128-bit & arbitrary-precision IEEE-754 significand sign predicates
+//   (`diff_products_sign`, `orient2d_exact`) immune to catastrophic cancellation and extreme
+//   `±f64.MAX` / subnormal coordinate overflow.
+// - Outward-rounded IEEE-754 interval arithmetic (`Ivl`) using exact bit-level 1-ULP directed
+//   stepping (`next_up` / `next_down`) so every true real value is strictly enclosed.
+// - Fail-closed `ToleranceGrowthReport` and `SurfaceApproximationCertificate`.
+
+const SIGN_MASK: u64 = 0x8000000000000000u64
+const EXP_MASK: u64 = 0x7ff0000000000000u64
+const FRAC_MASK: u64 = 0x000fffffffffffffu64
+const IMPLICIT_BIT: u64 = 0x0010000000000000u64
+const NEG_ZERO_BITS: u64 = 0x8000000000000000u64
+const POS_INF_BITS: u64 = 0x7ff0000000000000u64
+const NEG_INF_BITS: u64 = 0xfff0000000000000u64
+const MAX_FINITE_POS_BITS: u64 = 0x7fefffffffffffffu64
+const MAX_FINITE_NEG_BITS: u64 = 0xffefffffffffffffu64
+
+/// Exact IEEE-754 `next_up`: smallest `f64` strictly greater than `x`.
+pub fn next_up(x: f64) -> f64 {
+    if x.is_nan() {
+        return x
+    }
+    let bits = x.to_bits()
+    if bits == POS_INF_BITS {
+        return x
+    }
+    if bits == NEG_INF_BITS {
+        return std.f64.from_bits(MAX_FINITE_NEG_BITS)
+    }
+    if x == 0.0 {
+        return std.f64.from_bits(1u64)
+    }
+    if (bits & SIGN_MASK) == 0u64 {
+        std.f64.from_bits(bits + 1u64)
+    } else {
+        std.f64.from_bits(bits - 1u64)
+    }
+}
+
+/// Exact IEEE-754 `next_down`: largest `f64` strictly less than `x`.
+pub fn next_down(x: f64) -> f64 {
+    if x.is_nan() {
+        return x
+    }
+    let bits = x.to_bits()
+    if bits == NEG_INF_BITS {
+        return x
+    }
+    if bits == POS_INF_BITS {
+        return std.f64.from_bits(MAX_FINITE_POS_BITS)
+    }
+    if x == 0.0 {
+        return std.f64.from_bits(NEG_ZERO_BITS | 1u64)
+    }
+    if (bits & SIGN_MASK) == 0u64 {
+        std.f64.from_bits(bits - 1u64)
+    } else {
+        std.f64.from_bits(bits + 1u64)
+    }
+}
+
+/// Returns `true` iff the IEEE-754 sign bit of `x` is set (including `-0.0`).
+pub fn is_sign_negative(x: f64) -> bool {
+    (x.to_bits() & SIGN_MASK) != 0u64
+}
+
+/// Exact integer significand and base-2 exponent of a finite `f64`:
+/// `|value| == significand * 2^exponent`.
+pub fn significand_exponent(value: f64) -> (u64, i32) {
+    let bits = value.to_bits()
+    let frac = bits & FRAC_MASK
+    let exp = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    if exp == 0i32 {
+        (frac, -1074i32)
+    } else {
+        (frac | IMPLICIT_BIT, exp - 1075i32)
+    }
+}
+
+@derive(Copy)
+struct SumTerm {
+    u: f64,
+    v: f64,
+    sgn: i32,
+}
+
+@derive(Copy)
+struct NonZeroProd {
+    psign: i32,
+    hi: u64,
+    lo: u64,
+    exp: i32,
+}
+
+fn add_shifted_limb(mut limbs: Vec<u64>, idx: u64, val: u64) {
+    if val == 0u64 {
+        return
+    }
+    let k = idx
+    let carry = val
+    let n = limbs.len()
+    while carry > 0u64 && k < n {
+        let cur = limbs[k]
+        let (sum, c_out) = std.u64.add_carry(cur, carry, 0u64)
+        limbs[k] = sum
+        carry = c_out
+        k = k + 1u64
+    }
+}
+
+/// Exact sign (`-1`, `0`, `+1`) of `sum_i sgn_i * u_i * v_i` computed via arbitrary-precision
+/// scaled little-endian `u64` limbs over exact IEEE-754 significands (zero rounding, zero overflow
+/// across the entire finite `f64` domain `[-f64.MAX, +f64.MAX]` including subnormals).
+fn exact_sum_of_products_sign(terms: [SumTerm]) -> Option<i32> {
+    let nonzero: Vec<NonZeroProd> = Vec.with_capacity(terms.len())
+    let min_exp: i32 = 2147483647i32
+    let max_exp: i32 = -2147483647i32
+
+    for t in terms {
+        if !t.u.is_finite() || !t.v.is_finite() {
+            return .None
+        }
+        if t.sgn == 0i32 {
+            continue
+        }
+        let (su, eu) = significand_exponent(t.u)
+        let (sv, ev) = significand_exponent(t.v)
+        let prod = std.u64.mul_wide(su, sv)
+        if prod.hi == 0u64 && prod.lo == 0u64 {
+            continue
+        }
+        let base_sgn = if t.sgn > 0i32 { 1i32 } else { -1i32 }
+        let psign = if is_sign_negative(t.u) == is_sign_negative(t.v) {
+            base_sgn
+        } else {
+            -base_sgn
+        }
+        let exp = eu + ev
+        if exp < min_exp {
+            min_exp = exp
+        }
+        if exp > max_exp {
+            max_exp = exp
+        }
+        nonzero.push(NonZeroProd { psign, hi: prod.hi, lo: prod.lo, exp })
+    }
+
+    if nonzero.is_empty() {
+        return .Some(0i32)
+    }
+
+    let span_i = max_exp - min_exp
+    let max_shift: u64 = if span_i > 0i32 { span_i.to_u64() } else { 0u64 }
+    let n_limbs = (max_shift + 192u64) / 64u64 + 3u64
+    let pos_limbs: Vec<u64> = Vec.with_capacity(n_limbs)
+    let neg_limbs: Vec<u64> = Vec.with_capacity(n_limbs)
+    for _ in 0u64..n_limbs {
+        pos_limbs.push(0u64)
+        neg_limbs.push(0u64)
+    }
+
+    for nz in nonzero {
+        let bit_shift = (nz.exp - min_exp).to_u64()
+        let word_idx = bit_shift / 64u64
+        let bit_rem = bit_shift % 64u64
+        let lo_w = nz.lo
+        let hi_w = nz.hi
+        if nz.psign > 0i32 {
+            if bit_rem == 0u64 {
+                add_shifted_limb(mut pos_limbs, word_idx, lo_w)
+                add_shifted_limb(mut pos_limbs, word_idx + 1u64, hi_w)
+            } else {
+                let rshift = 64u64 - bit_rem
+                add_shifted_limb(mut pos_limbs, word_idx, lo_w << bit_rem)
+                add_shifted_limb(mut pos_limbs, word_idx + 1u64, (lo_w >> rshift) | (hi_w << bit_rem))
+                add_shifted_limb(mut pos_limbs, word_idx + 2u64, hi_w >> rshift)
+            }
+        } else {
+            if bit_rem == 0u64 {
+                add_shifted_limb(mut neg_limbs, word_idx, lo_w)
+                add_shifted_limb(mut neg_limbs, word_idx + 1u64, hi_w)
+            } else {
+                let rshift = 64u64 - bit_rem
+                add_shifted_limb(mut neg_limbs, word_idx, lo_w << bit_rem)
+                add_shifted_limb(mut neg_limbs, word_idx + 1u64, (lo_w >> rshift) | (hi_w << bit_rem))
+                add_shifted_limb(mut neg_limbs, word_idx + 2u64, hi_w >> rshift)
+            }
+        }
+    }
+
+    let idx = n_limbs
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if pos_limbs[idx] != neg_limbs[idx] {
+            return if pos_limbs[idx] > neg_limbs[idx] { .Some(1i32) } else { .Some(-1i32) }
+        }
+    }
+    .Some(0i32)
+}
+
+@derive(Copy)
+struct ProductKey {
+    sign: i32,
+    exp: i32,
+    hi: u64,
+    lo: u64,
+}
+
+fn product_key(a: f64, b: f64) -> ProductKey {
+    let (sa, ea) = significand_exponent(a)
+    let (sb, eb) = significand_exponent(b)
+    let prod = std.u64.mul_wide(sa, sb)
+    if prod.hi == 0u64 && prod.lo == 0u64 {
+        return ProductKey { sign: 0i32, exp: 0i32, hi: 0u64, lo: 0u64 }
+    }
+    let sign = if is_sign_negative(a) == is_sign_negative(b) { 1i32 } else { -1i32 }
+    let lz = if prod.hi != 0u64 {
+        std.u64.leading_zeros(prod.hi)
+    } else {
+        64u64 + std.u64.leading_zeros(prod.lo)
+    }
+    let (nhi, nlo) = if lz == 0u64 {
+        (prod.hi, prod.lo)
+    } else if lz < 64u64 {
+        ((prod.hi << lz) | (prod.lo >> (64u64 - lz)), prod.lo << lz)
+    } else {
+        (prod.lo << (lz - 64u64), 0u64)
+    }
+    ProductKey { sign, exp: ea + eb + 127i32 - lz.to_i32(), hi: nhi, lo: nlo }
+}
+
+fn cmp_product_mag(p1: ProductKey, p2: ProductKey) -> i32 {
+    if p1.exp != p2.exp {
+        return if p1.exp < p2.exp { -1i32 } else { 1i32 }
+    }
+    if p1.hi != p2.hi {
+        return if p1.hi < p2.hi { -1i32 } else { 1i32 }
+    }
+    if p1.lo != p2.lo {
+        return if p1.lo < p2.lo { -1i32 } else { 1i32 }
+    }
+    0i32
+}
+
+/// Exact rounding-free sign of `a1 * b1 - a2 * b2` (`-1`, `0`, or `+1`) computed in exact 128-bit
+/// significand arithmetic (zero floating-point rounding or underflow/overflow cancellation).
+///
+/// Returns `.None` if any operand is non-finite (`NaN` or `±Inf`).
+pub fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
+    if !a1.is_finite() || !b1.is_finite() || !a2.is_finite() || !b2.is_finite() {
+        return .None
+    }
+    let p1 = product_key(a1, b1)
+    let p2 = product_key(a2, b2)
+    if p1.sign < p2.sign {
+        return .Some(-1i32)
+    }
+    if p1.sign > p2.sign {
+        return .Some(1i32)
+    }
+    let mag_cmp = cmp_product_mag(p1, p2)
+    if mag_cmp < 0i32 {
+        .Some(-p1.sign)
+    } else if mag_cmp > 0i32 {
+        .Some(p1.sign)
+    } else {
+        .Some(0i32)
+    }
+}
+
+/// Exact Two-Diff expansion (`a - b = s + e`, Knuth 1969).
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b
+    let bv = s - a
+    let err = (a - (s - bv)) - (b + bv)
+    (s, err)
+}
+
+/// Outward-rounded closed real interval `[lo, hi]` with 1-ULP directed IEEE-754 rounding.
+@derive(Copy, std.Eq, std.Json)
+pub struct Ivl {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+pub fn Ivl.zero() -> Ivl {
+    Ivl { lo: 0.0, hi: 0.0 }
+}
+
+pub fn Ivl.whole() -> Ivl {
+    Ivl { lo: std.f64.NEG_INFINITY, hi: std.f64.INFINITY }
+}
+
+pub fn Ivl.point(v: f64) -> Ivl {
+    if v.is_finite() {
+        Ivl { lo: v, hi: v }
+    } else {
+        Ivl.whole()
+    }
+}
+
+pub fn Ivl.new(lo: f64, hi: f64) -> Ivl {
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        Ivl { lo, hi }
+    } else {
+        Ivl.whole()
+    }
+}
+
+fn ivl_outward(lo: f64, hi: f64) -> Ivl {
+    if lo.is_finite() && hi.is_finite() && lo <= hi {
+        Ivl { lo: next_down(lo), hi: next_up(hi) }
+    } else {
+        Ivl.whole()
+    }
+}
+
+/// Creates a strictly outward-rounded interval enclosing `[center - radius, center + radius]`.
+pub fn Ivl.ball(center: f64, radius: f64) -> Ivl {
+    if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+        return Ivl.whole()
+    }
+    if radius == 0.0 {
+        return Ivl.point(center)
+    }
+    ivl_outward(center - radius, center + radius)
+}
+
+pub fn Ivl.is_finite(iv: Ivl) -> bool {
+    iv.lo.is_finite() && iv.hi.is_finite() && iv.lo <= iv.hi
+}
+
+pub fn Ivl.clamp_nonneg(iv: Ivl) -> Ivl {
+    if !iv.is_finite() || iv.hi < 0.0 {
+        Ivl.whole()
+    } else {
+        Ivl { lo: if iv.lo > 0.0 { iv.lo } else { 0.0 }, hi: iv.hi }
+    }
+}
+
+pub fn Ivl.width(iv: Ivl) -> f64 {
+    if iv.is_finite() {
+        let w = iv.hi - iv.lo
+        if w > 0.0 { w } else { 0.0 }
+    } else {
+        std.f64.INFINITY
+    }
+}
+
+pub fn Ivl.contains_zero(iv: Ivl) -> bool {
+    !iv.is_finite() || (iv.lo <= 0.0 && iv.hi >= 0.0)
+}
+
+pub fn Ivl.abs_upper(iv: Ivl) -> f64 {
+    if iv.is_finite() {
+        let a = iv.lo.abs()
+        let b = iv.hi.abs()
+        if a > b { a } else { b }
+    } else {
+        std.f64.INFINITY
+    }
+}
+
+pub fn Ivl.add(a: Ivl, b: Ivl) -> Ivl {
+    if !a.is_finite() || !b.is_finite() {
+        return Ivl.whole()
+    }
+    let out = ivl_outward(a.lo + b.lo, a.hi + b.hi)
+    if out.is_finite() {
+        let lo = if a.lo >= 0.0 && b.lo >= 0.0 && out.lo < 0.0 { 0.0 } else { out.lo }
+        let hi = if a.hi <= 0.0 && b.hi <= 0.0 && out.hi > 0.0 { 0.0 } else { out.hi }
+        Ivl { lo, hi }
+    } else {
+        out
+    }
+}
+
+pub fn Ivl.neg(a: Ivl) -> Ivl {
+    if !a.is_finite() {
+        Ivl.whole()
+    } else {
+        Ivl { lo: -a.hi, hi: -a.lo }
+    }
+}
+
+pub fn Ivl.sub(a: Ivl, b: Ivl) -> Ivl {
+    a.add(b.neg())
+}
+
+pub fn Ivl.mul(a: Ivl, b: Ivl) -> Ivl {
+    if !a.is_finite() || !b.is_finite() {
+        return Ivl.whole()
+    }
+    let p0 = a.lo * b.lo
+    let p1 = a.lo * b.hi
+    let p2 = a.hi * b.lo
+    let p3 = a.hi * b.hi
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() || !p3.is_finite() {
+        return Ivl.whole()
+    }
+    let lo = std.f64.min(std.f64.min(p0, p1), std.f64.min(p2, p3))
+    let hi = std.f64.max(std.f64.max(p0, p1), std.f64.max(p2, p3))
+    ivl_outward(lo, hi)
+}
+
+pub fn Ivl.div(a: Ivl, b: Ivl) -> Ivl {
+    if !a.is_finite() || !b.is_finite() || b.contains_zero() {
+        return Ivl.whole()
+    }
+    let q0 = a.lo / b.lo
+    let q1 = a.lo / b.hi
+    let q2 = a.hi / b.lo
+    let q3 = a.hi / b.hi
+    if !q0.is_finite() || !q1.is_finite() || !q2.is_finite() || !q3.is_finite() {
+        return Ivl.whole()
+    }
+    let lo = std.f64.min(std.f64.min(q0, q1), std.f64.min(q2, q3))
+    let hi = std.f64.max(std.f64.max(q0, q1), std.f64.max(q2, q3))
+    ivl_outward(lo, hi)
+}
+
+pub fn Ivl.square(a: Ivl) -> Ivl {
+    if !a.is_finite() {
+        return Ivl.whole()
+    }
+    let min_a = if a.contains_zero() {
+        0.0
+    } else {
+        std.f64.min(a.lo.abs(), a.hi.abs())
+    }
+    let max_a = std.f64.max(a.lo.abs(), a.hi.abs())
+    let lo_raw = next_down(min_a * min_a)
+    let lo = if lo_raw > 0.0 { lo_raw } else { 0.0 }
+    let hi = next_up(max_a * max_a)
+    if lo.is_finite() && hi.is_finite() {
+        Ivl { lo, hi }
+    } else {
+        Ivl.whole()
+    }
+}
+
+pub fn Ivl.sqrt(a: Ivl) -> Ivl {
+    if !a.is_finite() || a.lo < 0.0 {
+        return Ivl.whole()
+    }
+    let lo_raw = next_down(a.lo.sqrt())
+    let lo = if lo_raw > 0.0 { lo_raw } else { 0.0 }
+    let hi = next_up(a.hi.sqrt())
+    Ivl { lo, hi }
+}
+
+pub fn Ivl.sqrt_nonneg(a: Ivl) -> Ivl {
+    a.clamp_nonneg().sqrt()
+}
+
+pub fn Ivl.norm3_upper(vx: Ivl, vy: Ivl, vz: Ivl) -> f64 {
+    vx.square().add(vy.square()).add(vz.square()).sqrt_nonneg().hi
+}
+
+pub fn Ivl.distance3_certified(p: [f64; 3], p_tol: f64, q: [f64; 3], q_tol: f64) -> Ivl {
+    if !p_tol.is_finite() || !q_tol.is_finite() {
+        return Ivl.whole()
+    }
+    let ep = p_tol.abs()
+    let eq = q_tol.abs()
+    let dx = Ivl.ball(p[0], ep).sub(Ivl.ball(q[0], eq))
+    let dy = Ivl.ball(p[1], ep).sub(Ivl.ball(q[1], eq))
+    let dz = Ivl.ball(p[2], ep).sub(Ivl.ball(q[2], eq))
+    dx.square().add(dy.square()).add(dz.square()).sqrt_nonneg()
+}
+
+/// Exact 2D triangle orientation predicate (`sign((b - a) × (c - a))` in `{-1, 0, +1}`).
+///
+/// Overflow-proof across the full finite `f64` range `[-f64.MAX, +f64.MAX]` including subnormals.
+pub fn orient2d_exact(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite()
+        || !b[1].is_finite() || !c[0].is_finite() || !c[1].is_finite()
+    {
+        return .None
+    }
+    let (dx1, ex1) = two_diff(b[0], a[0])
+    let (dy1, ey1) = two_diff(b[1], a[1])
+    let (dx2, ex2) = two_diff(c[0], a[0])
+    let (dy2, ey2) = two_diff(c[1], a[1])
+
+    if !dx1.is_finite() || !ex1.is_finite() || !dy1.is_finite() || !ey1.is_finite()
+        || !dx2.is_finite() || !ex2.is_finite() || !dy2.is_finite() || !ey2.is_finite()
+    {
+        let raw_terms: [SumTerm; 6] = [
+            SumTerm { u: b[0], v: c[1], sgn: 1i32 },
+            SumTerm { u: b[0], v: a[1], sgn: -1i32 },
+            SumTerm { u: a[0], v: c[1], sgn: -1i32 },
+            SumTerm { u: b[1], v: c[0], sgn: -1i32 },
+            SumTerm { u: b[1], v: a[0], sgn: 1i32 },
+            SumTerm { u: a[1], v: c[0], sgn: 1i32 },
+        ]
+        return exact_sum_of_products_sign(raw_terms)
+    }
+
+    if ex1 == 0.0 && ey1 == 0.0 && ex2 == 0.0 && ey2 == 0.0 {
+        return diff_products_sign(dx1, dy2, dy1, dx2)
+    }
+
+    let terms: [SumTerm; 8] = [
+        SumTerm { u: dx1, v: dy2, sgn: 1i32 },
+        SumTerm { u: dx1, v: ey2, sgn: 1i32 },
+        SumTerm { u: ex1, v: dy2, sgn: 1i32 },
+        SumTerm { u: ex1, v: ey2, sgn: 1i32 },
+        SumTerm { u: dy1, v: dx2, sgn: -1i32 },
+        SumTerm { u: dy1, v: ex2, sgn: -1i32 },
+        SumTerm { u: ey1, v: dx2, sgn: -1i32 },
+        SumTerm { u: ey1, v: ex2, sgn: -1i32 },
+    ]
+    let ivl = Ivl.zero()
+    for t in terms {
+        let p = Ivl.point(t.u).mul(Ivl.point(t.v))
+        ivl = if t.sgn > 0i32 { ivl.add(p) } else { ivl.sub(p) }
+    }
+    if ivl.is_finite() {
+        if ivl.lo > 0.0 {
+            return .Some(1i32)
+        }
+        if ivl.hi < 0.0 {
+            return .Some(-1i32)
+        }
+    }
+    exact_sum_of_products_sign(terms)
+}
+
+/// Audit record of B-Rep local tolerance growth across a CAD operation.
+@derive(std.Eq, std.Json)
+pub struct ToleranceGrowthReport {
+    pub before_max_tol_mm: f64,
+    pub after_max_tol_mm: f64,
+    pub delta_max_tol_mm: f64,
+    pub growth_ratio: f64,
+    pub certified_limit_mm: f64,
+    pub within_certified_bound: bool,
+    pub summary_de: str,
+}
+
+pub fn ToleranceGrowthReport.evaluate(
+    before_max_tol_mm: f64,
+    after_max_tol_mm: f64,
+    certified_limit_mm: f64,
+) -> ToleranceGrowthReport {
+    let before = if before_max_tol_mm.is_finite() && before_max_tol_mm >= 0.0 {
+        before_max_tol_mm
+    } else {
+        0.0
+    }
+    let after = if after_max_tol_mm.is_finite() && after_max_tol_mm >= 0.0 {
+        after_max_tol_mm
+    } else {
+        std.f64.INFINITY
+    }
+    let limit_valid = certified_limit_mm.is_finite() && certified_limit_mm > 0.0
+    let limit = if limit_valid { certified_limit_mm } else { std.f64.NAN }
+    let raw_delta = after - before
+    let delta = if raw_delta.is_finite() && raw_delta > 0.0 { raw_delta } else if raw_delta.is_infinite() { std.f64.INFINITY } else { 0.0 }
+    let ratio = if before > 1e-12 {
+        after / before
+    } else if after <= 1e-12 {
+        1.0
+    } else {
+        std.f64.INFINITY
+    }
+    let after_ivl = Ivl.point(after).add(Ivl.point(0.0))
+    let within = limit_valid && after_ivl.is_finite() && after_ivl.hi <= limit
+    let b_str = cad_core.sha256.fmt_f64_fixed(before, 6u64)
+    let a_str = cad_core.sha256.fmt_f64_fixed(after, 6u64)
+    let r_str = cad_core.sha256.fmt_f64_fixed(ratio, 2u64)
+    let l_str = cad_core.sha256.fmt_f64_fixed(limit, 6u64)
+    let summary_de = if !limit_valid {
+        "WARNUNG Toleranzwachstums-Zertifikat ungueltig: certified_limit_mm muss endlich und > 0 sein"
+    } else if within {
+        "Toleranzwachstum zertifiziert: ${b_str} -> ${a_str} mm (Faktor ${r_str}x <= Grenze ${l_str} mm)"
+    } else {
+        "WARNUNG Toleranzwachstum ueberschreitet Zertifikatsgrenze: ${b_str} -> ${a_str} mm (> ${l_str} mm)"
+    }
+    ToleranceGrowthReport {
+        before_max_tol_mm: before,
+        after_max_tol_mm: after,
+        delta_max_tol_mm: delta,
+        growth_ratio: ratio,
+        certified_limit_mm: limit,
+        within_certified_bound: within,
+        summary_de,
+    }
+}
+
+/// Certified upper bound on surface/tessellation approximation error `||S(u,v) - B(u,v)|| <= epsilon_max_mm`.
+@derive(std.Eq, std.Json)
+pub struct SurfaceApproximationCertificate {
+    pub certified_max_error_mm: f64,
+    pub brep_tolerance_bound_mm: f64,
+    pub approximation_sag_mm: f64,
+    pub target_tolerance_mm: f64,
+    pub certificate_proved: bool,
+    pub tolerance_growth: Option<ToleranceGrowthReport>,
+}
+
+pub fn SurfaceApproximationCertificate.certify(
+    brep_tolerance_bound_mm: f64,
+    approximation_sag_mm: f64,
+    target_tolerance_mm: f64,
+    move tolerance_growth: Option<ToleranceGrowthReport>,
+) -> SurfaceApproximationCertificate {
+    let inputs_valid = brep_tolerance_bound_mm.is_finite()
+        && brep_tolerance_bound_mm >= 0.0
+        && approximation_sag_mm.is_finite()
+        && approximation_sag_mm >= 0.0
+    let sum_ivl = if inputs_valid {
+        Ivl.point(brep_tolerance_bound_mm).add(Ivl.point(approximation_sag_mm))
+    } else {
+        Ivl.whole()
+    }
+    let certified_max_error_mm = sum_ivl.hi
+    let growth_ok = match tolerance_growth {
+        .Some(g) => g.within_certified_bound,
+        .None => true,
+    }
+    let certificate_proved = inputs_valid
+        && sum_ivl.is_finite()
+        && target_tolerance_mm.is_finite()
+        && target_tolerance_mm > 0.0
+        && certified_max_error_mm <= target_tolerance_mm
+        && growth_ok
+    SurfaceApproximationCertificate {
+        certified_max_error_mm,
+        brep_tolerance_bound_mm: if brep_tolerance_bound_mm.is_finite() && brep_tolerance_bound_mm >= 0.0 {
+            brep_tolerance_bound_mm
+        } else {
+            std.f64.INFINITY
+        },
+        approximation_sag_mm: if approximation_sag_mm.is_finite() && approximation_sag_mm >= 0.0 {
+            approximation_sag_mm
+        } else {
+            std.f64.INFINITY
+        },
+        target_tolerance_mm,
+        certificate_proved,
+        tolerance_growth,
+    }
+}

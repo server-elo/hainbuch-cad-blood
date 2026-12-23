@@ -1,0 +1,68 @@
+namespace cad_core.history
+
+// Snapshot-based Undo/Redo history with bounded 50-step ring retention.
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/history.rs`).
+
+pub const MAX_UNDO_SNAPSHOTS: u64 = 50u64
+
+/// Generic bounded snapshot history supporting deterministic Undo and Redo.
+pub struct UndoHistory<T> {
+    pub undo_stack: Vec<T>,
+    pub redo_stack: Vec<T>,
+}
+
+pub fn UndoHistory.new<T>() -> UndoHistory<T> {
+    UndoHistory {
+        undo_stack: Vec.new(),
+        redo_stack: Vec.new(),
+    }
+}
+
+pub fn UndoHistory.push<T>(mut h: UndoHistory<T>, move snapshot: T) {
+    h.undo_stack.push(move snapshot)
+    if h.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
+        let evicted = try {
+            Option<T>.Some(h.undo_stack.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option<T>.None,
+        }
+        let _ = evicted
+    }
+    h.redo_stack.clear()
+}
+
+pub fn UndoHistory.undo<T>(mut h: UndoHistory<T>, move current: T) -> Option<T> {
+    try {
+        let prev = h.undo_stack.pop()?
+        h.redo_stack.push(move current)
+        Option<T>.Some(move prev)
+    } catch {
+        std.NotFound { .. } => Option<T>.None,
+    }
+}
+
+pub fn UndoHistory.redo<T>(mut h: UndoHistory<T>, move current: T) -> Option<T> {
+    try {
+        let next = h.redo_stack.pop()?
+        h.undo_stack.push(move current)
+        Option<T>.Some(move next)
+    } catch {
+        std.NotFound { .. } => Option<T>.None,
+    }
+}
+
+pub fn UndoHistory.can_undo<T>(h: UndoHistory<T>) -> bool {
+    !h.undo_stack.is_empty()
+}
+
+pub fn UndoHistory.can_redo<T>(h: UndoHistory<T>) -> bool {
+    !h.redo_stack.is_empty()
+}
+
+pub fn UndoHistory.undo_len<T>(h: UndoHistory<T>) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn UndoHistory.redo_len<T>(h: UndoHistory<T>) -> u64 {
+    h.redo_stack.len()
+}

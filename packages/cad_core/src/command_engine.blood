@@ -1,0 +1,540 @@
+namespace cad_core.command_engine
+
+// Unified Command & Transaction Engine for Hainbuch CAD.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/command_engine.rs`
+// + `apply_verified_geometry_fit_repair` from `document.rs`):
+// - Single authoritative domain command executor enforcing identical input validation, DAG
+//   dependency checks, deterministic execution, dry-run isolation, atomic all-or-nothing batch
+//   rollback, cryptographic SHA-256 before/after document hashes, and provenance-verified
+//   GeometryFit repairs.
+
+// Note: Blood uses fully-qualified module paths (`cad_core.dag.DependencyGraph`, etc.) without `import`.
+
+/// Structured domain error shared identically across CLI, MCP, Web, and Desktop clients.
+@derive(std.Eq, std.Json)
+pub enum CommandError {
+    InvalidInput(str),
+    FeatureNotFound(u64),
+    DagViolation(str),
+    RebuildFailed(Vec<str>),
+}
+
+pub fn CommandError.message_de(e: CommandError) -> str {
+    match e {
+        CommandError.InvalidInput(msg) => "Ungueltige Eingabe: ${msg}",
+        CommandError.FeatureNotFound(id) => "Feature #${id} nicht gefunden",
+        CommandError.DagViolation(msg) => "DAG-Abhaengigkeitsverletzung: ${msg}",
+        CommandError.RebuildFailed(errs) => {
+            let joined = join_semicolon(errs.view_of())
+            "Modell-Neuberechnung fehlgeschlagen: ${joined}"
+        }
+    }
+}
+
+/// Validated parametric domain commands executed atomically through `execute_domain_command`.
+@derive(std.Json)
+pub enum DomainCommand {
+    SetPartName {
+        name: str,
+    },
+    SetMaterial {
+        material: cad_core.materials.MaterialKind,
+    },
+    SetGlobalParameter {
+        name: str,
+        expression: str,
+        unit: str,
+        description: str,
+    },
+    RenameFeature {
+        feature_id: u64,
+        new_name: str,
+    },
+    SetFeatureSuppressed {
+        feature_id: u64,
+        suppressed: bool,
+    },
+    MoveFeature {
+        feature_id: u64,
+        target_index: u64,
+    },
+    DeleteFeature {
+        feature_id: u64,
+    },
+    /// Applies a verified `GeometryFit` repair size bound to a feature with optional
+    /// cryptographic `RepairProvenance` revision hash and target-feature verification.
+    RepairFeatureGeometryFit {
+        feature_id: u64,
+        field_name: str,
+        fit: cad_core.failure.GeometryFit,
+        provenance: Option<cad_core.failure.RepairProvenance>,
+    },
+    /// Atomic all-or-nothing batch of commands: if any step fails, the entire batch rolls back.
+    Batch {
+        commands: Vec<DomainCommand>,
+    },
+}
+
+/// Execution policy governing dry-run evaluation and transactional rollback.
+@derive(std.Copy, std.Json)
+pub struct CommandExecutionOptions {
+    pub dry_run: bool,
+    pub auto_rollback_on_error: bool,
+    pub deflection_mm: f64,
+}
+
+pub fn CommandExecutionOptions.default() -> CommandExecutionOptions {
+    CommandExecutionOptions {
+        dry_run: false,
+        auto_rollback_on_error: true,
+        deflection_mm: 0.2,
+    }
+}
+
+/// Deterministic audit receipt returned after every command execution.
+@derive(std.Json)
+pub struct CommandReceipt {
+    pub committed: bool,
+    pub dry_run: bool,
+    pub rolled_back: bool,
+    pub command_summary: str,
+    pub before_doc_hash: cad_core.sha256.ContentHash,
+    pub after_doc_hash: cad_core.sha256.ContentHash,
+    pub error_count: u64,
+    pub warning_count: u64,
+    pub diagnostics: Vec<str>,
+}
+
+fn join_semicolon(items: [str]) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_str("; ")
+        }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn eq_ignore_ascii(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn validate_identifier(name: str, label: str) fails { CommandError } {
+    let trimmed = name.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    if bytes.is_empty() || bytes.len() > 128u64 {
+        fail CommandError.InvalidInput("${label} muss zwischen 1 und 128 Zeichen lang sein")
+    }
+    for b in bytes {
+        if b < 32u8 || b == 127u8 {
+            fail CommandError.InvalidInput("${label} enthaelt unzulaessige Steuerzeichen")
+        }
+    }
+}
+
+/// Computes canonical SHA-256 content hash of a `PartDesignDocument`.
+pub fn hash_part_document(doc: cad_core.design_table.PartDesignDocument) -> cad_core.sha256.ContentHash {
+    let json = std.json.encode(doc)
+    cad_core.sha256.ContentHash.from_str(json)
+}
+
+fn has_feature(doc: cad_core.design_table.PartDesignDocument, fid: u64) -> bool {
+    for f in doc.features {
+        if f.id == fid { break true }
+    } else { false }
+}
+
+fn feature_index(doc: cad_core.design_table.PartDesignDocument, fid: u64) -> Option<u64> {
+    for i in 0u64..doc.features.len() {
+        if doc.features[i].id == fid {
+            break Option<u64>.Some(i)
+        }
+    } else {
+        Option<u64>.None
+    }
+}
+
+fn expected_fit_measure_for_field(field: str) -> Option<cad_core.failure.FitMeasure> {
+    if field == "radius_mm" {
+        return Option<cad_core.failure.FitMeasure>.Some(cad_core.failure.FitMeasure.Radius)
+    }
+    if field == "distance_mm" || field == "dist1_mm" || field == "dist2_mm" {
+        return Option<cad_core.failure.FitMeasure>.Some(cad_core.failure.FitMeasure.ChamferDistance)
+    }
+    if field == "thickness_mm" {
+        return Option<cad_core.failure.FitMeasure>.Some(cad_core.failure.FitMeasure.WallThickness)
+    }
+    if field == "offset_mm" {
+        return Option<cad_core.failure.FitMeasure>.Some(cad_core.failure.FitMeasure.OffsetDistance)
+    }
+    Option<cad_core.failure.FitMeasure>.None
+}
+
+fn apply_single_command(
+    mut doc: cad_core.design_table.PartDesignDocument,
+    cmd: DomainCommand,
+    current_doc_hash: str,
+) -> str fails { CommandError } {
+    match cmd {
+        DomainCommand.SetPartName { name } => {
+            validate_identifier(name, "Bauteilname")?
+            doc.name = name.trim().clone()
+            let nm = doc.name.clone()
+            "Bauteil umbenannt in '${nm}'"
+        }
+        DomainCommand.SetMaterial { material } => {
+            doc.material = material
+            let mname = cad_core.materials.MaterialKind.name(material)
+            "Werkstoff gesetzt auf ${mname}"
+        }
+        DomainCommand.SetGlobalParameter { name, expression, unit, description } => {
+            validate_identifier(name, "Parametername")?
+            let expr_trim = expression.trim()
+            if expr_trim.is_empty() {
+                fail CommandError.InvalidInput("Parameter-Ausdruck darf nicht leer sein")
+            }
+            if eq_ignore_ascii(expr_trim, "nan")
+                || eq_ignore_ascii(expr_trim, "inf")
+                || eq_ignore_ascii(expr_trim, "-inf")
+            {
+                fail CommandError.InvalidInput("Nicht-endlicher Parameter-Ausdruck '${expr_trim}' abgelehnt")
+            }
+            let pname = name.trim().clone()
+            cad_core.design_table.PartDesignDocument.set_parameter(
+                mut doc,
+                cad_core.params.GlobalParameter {
+                    name: pname.clone(),
+                    expr: expr_trim.clone(),
+                    unit: unit.trim().clone(),
+                    comment: description.trim().clone(),
+                },
+            )
+            let res = cad_core.params.resolve_parameters(doc.parameters.view_of())
+            if !res.errors.is_empty() {
+                let parts: Vec<str> = Vec.new()
+                for pe in res.errors {
+                    let emsg = cad_core.params.ParamError.message_de(pe.error)
+                    let pk = pe.name.clone()
+                    parts.push("${pk}: ${emsg}")
+                }
+                let joined = join_semicolon(parts.view_of())
+                fail CommandError.InvalidInput("Parameter-Auswertung fehlgeschlagen: ${joined}")
+            }
+            match res.values.lookup_str(pname) {
+                .Some(val) => {
+                    if !val.is_finite() {
+                        fail CommandError.InvalidInput("Parameter '${pname}' liefert nicht-endlichen Wert")
+                    }
+                }
+                .None => {}
+            }
+            "Parameter '${pname}' = ${expr_trim}"
+        }
+        DomainCommand.RenameFeature { feature_id, new_name } => {
+            validate_identifier(new_name, "Feature-Name")?
+            let idx = match feature_index(doc, feature_id) {
+                .Some(i) => i,
+                .None => fail CommandError.FeatureNotFound(feature_id),
+            }
+            doc.features[idx].name = new_name.trim().clone()
+            let nn = doc.features[idx].name.clone()
+            "Feature #${feature_id} umbenannt in '${nn}'"
+        }
+        DomainCommand.SetFeatureSuppressed { feature_id, suppressed } => {
+            if !has_feature(doc, feature_id) {
+                fail CommandError.FeatureNotFound(feature_id)
+            }
+            if suppressed {
+                let cascade = cad_core.dag.DependencyGraph.suppression_cascade(doc.features.view_of(), feature_id)
+                let fi = 0u64
+                while fi < doc.features.len() {
+                    let fid = doc.features[fi].id
+                    let in_c = fid == feature_id || for c in cascade {
+                        if c == fid { break true }
+                    } else { false }
+                    if in_c {
+                        doc.features[fi].suppressed = true
+                    }
+                    fi += 1u64
+                }
+                let clen = cascade.len()
+                "Feature #${feature_id} (+ ${clen} abhaengige Features) unterdrueckt"
+            } else {
+                let dag = cad_core.dag.DependencyGraph.build(doc.features.view_of())
+                let ancestors = cad_core.dag.DependencyGraph.ancestors_of(dag, feature_id)
+                for f in doc.features {
+                    if ancestors.contains(f.id) && f.suppressed {
+                        let pid = f.id
+                        let pname = f.name.clone()
+                        fail CommandError.DagViolation(
+                            "Feature #${feature_id} kann nicht aktiviert werden solange Eltern-Feature #${pid} ('${pname}') unterdrueckt ist"
+                        )
+                    }
+                }
+                match feature_index(doc, feature_id) {
+                    .Some(idx) => {
+                        doc.features[idx].suppressed = false
+                    }
+                    .None => {}
+                }
+                "Feature #${feature_id} aktiviert"
+            }
+        }
+        DomainCommand.MoveFeature { feature_id, target_index } => {
+            let from_idx = match feature_index(doc, feature_id) {
+                .Some(i) => i,
+                .None => fail CommandError.FeatureNotFound(feature_id),
+            }
+            try {
+                cad_core.dag.DependencyGraph.can_move(doc.features.view_of(), feature_id, target_index)?
+            } catch {
+                cad_core.dag.DagError { message } => fail CommandError.DagViolation(message),
+            }
+            let node = try {
+                doc.features.remove(from_idx)?
+            } catch {
+                std.NotFound { .. } => fail CommandError.FeatureNotFound(feature_id),
+            }
+            try {
+                doc.features.insert(target_index, move node)?
+            } catch {
+                std.NotFound { .. } => fail CommandError.InvalidInput(
+                    "Ungueltige Zielposition ${target_index} fuer Feature #${feature_id}"
+                ),
+            }
+            "Feature #${feature_id} auf Position ${target_index} verschoben"
+        }
+        DomainCommand.DeleteFeature { feature_id } => {
+            let del_idx = match feature_index(doc, feature_id) {
+                .Some(i) => i,
+                .None => fail CommandError.FeatureNotFound(feature_id),
+            }
+            let blocking = cad_core.dag.DependencyGraph.deletion_blockers(doc.features.view_of(), feature_id)
+            if !blocking.is_empty() {
+                let names: Vec<str> = Vec.new()
+                for b in blocking {
+                    let bn = b.name.clone()
+                    let bid = b.id
+                    names.push("'${bn}' (#${bid})")
+                }
+                let joined = join_semicolon(names.view_of())
+                fail CommandError.DagViolation(
+                    "Löschen blockiert: Feature #${feature_id} wird direkt referenziert von ${joined}"
+                )
+            }
+            try {
+                let _ = doc.features.remove(del_idx)?
+            } catch {
+                std.NotFound { .. } => fail CommandError.FeatureNotFound(feature_id),
+            }
+            // Clean up dependent parameter bindings and configuration suppression lists
+            let kept_bindings: Vec<cad_core.params.ParameterBinding> = Vec.new()
+            for pb in doc.parameter_bindings {
+                if pb.feature_id != feature_id {
+                    kept_bindings.push(pb.clone())
+                }
+            }
+            doc.parameter_bindings = kept_bindings
+            let ci = 0u64
+            while ci < doc.configurations.len() {
+                let kept_sup: Vec<u64> = Vec.new()
+                for sf in doc.configurations[ci].suppressed_features {
+                    if sf != feature_id {
+                        kept_sup.push(sf)
+                    }
+                }
+                doc.configurations[ci].suppressed_features = kept_sup
+                ci += 1u64
+            }
+            "Feature #${feature_id} geloescht"
+        }
+        DomainCommand.RepairFeatureGeometryFit { feature_id, field_name, fit, provenance } => {
+            if !has_feature(doc, feature_id) {
+                fail CommandError.FeatureNotFound(feature_id)
+            }
+            // Verify provenance binding (feature ID + document revision hash + parameter name!)
+            match provenance {
+                .Some(prov) => {
+                    if prov.feature_id != feature_id {
+                        let pid = prov.feature_id
+                        fail CommandError.InvalidInput(
+                            "Reparatur-Provenance zielt auf Feature #${pid}, nicht auf Feature #${feature_id}"
+                        )
+                    }
+                    if prov.doc_hash.hex != current_doc_hash {
+                        fail CommandError.InvalidInput(
+                            "Reparatur-Provenance veraltet: Dokument-Hash stimmt nicht mit dem aktuellen Zustand ueberein"
+                        )
+                    }
+                    if !prov.parameter_name.is_empty() && prov.parameter_name != field_name {
+                        let ppn = prov.parameter_name.clone()
+                        fail CommandError.InvalidInput(
+                            "Reparatur-Provenance bindet Parameter '${ppn}', nicht '${field_name}'"
+                        )
+                    }
+                }
+                .None => {}
+            }
+            // Verify semantic compatibility between target field and GeometryFit measure
+            match expected_fit_measure_for_field(field_name) {
+                .Some(expected_m) => {
+                    if expected_m != fit.measure {
+                        fail CommandError.InvalidInput(
+                            "Geometrie-Reparaturmass passt nicht zu Feld '${field_name}'"
+                        )
+                    }
+                }
+                .None => {
+                    fail CommandError.InvalidInput(
+                        "Feld '${field_name}' unterstuetzt keine zertifizierte GeometryFit-Reparatur"
+                    )
+                }
+            }
+            // Refuse repairing a field actively driven by a parameter binding (would silently overwrite or diverge)
+            for pb in doc.parameter_bindings {
+                if pb.feature_id == feature_id && pb.field == field_name {
+                    let bex = pb.expr.clone()
+                    fail CommandError.InvalidInput(
+                        "Feature #${feature_id} Feld '${field_name}' wird durch Parameterbindung '${bex}' gesteuert — bitte Parameter anpassen"
+                    )
+                }
+            }
+            let repaired = match cad_core.failure.GeometryFit.suggested_repair_value(fit) {
+                .Some(v) => v,
+                .None => {
+                    fail CommandError.InvalidInput(
+                        "Kein gueltiger zertifizierter Reparaturwert innerhalb der geometrischen Grenze"
+                    )
+                }
+            }
+            let key = "${feature_id}:${field_name}"
+            doc.feature_numeric_fields.insert(key, repaired)
+            let vs = cad_core.sha256.fmt_f64_fixed(repaired, 4u64)
+            "Feature #${feature_id} Feld '${field_name}' auf zertifizierten Wert ${vs} mm repariert"
+        }
+        DomainCommand.Batch { commands } => {
+            if commands.is_empty() {
+                fail CommandError.InvalidInput("Leerer Batch-Befehl")
+            }
+            let summaries: Vec<str> = Vec.new()
+            for sub in commands {
+                let cur_hash = hash_part_document(doc).hex
+                let s = apply_single_command(mut doc, sub.clone(), cur_hash)?
+                summaries.push(s)
+            }
+            let cnt = commands.len()
+            let joined = join_semicolon(summaries.view_of())
+            "Batch (${cnt} Schritte): ${joined}"
+        }
+    }
+}
+
+/// Validates structural invariants (DAG acyclicity, parameter evaluation, active binding finiteness)
+/// on a candidate document, returning all error diagnostics.
+fn validate_candidate_document(doc: cad_core.design_table.PartDesignDocument) -> Vec<str> {
+    let errs: Vec<str> = Vec.new()
+    let dag = cad_core.dag.DependencyGraph.build(doc.features.view_of())
+    let cycles = cad_core.dag.DependencyGraph.detect_cycles(dag)
+    if !cycles.is_empty() {
+        let ccount = cycles.len()
+        errs.push("Zyklische Feature-Abhaengigkeit erkannt (${ccount} Zyklus/Zyklen)")
+    }
+    let res = cad_core.params.resolve_parameters(doc.parameters.view_of())
+    for pe in res.errors {
+        let emsg = cad_core.params.ParamError.message_de(pe.error)
+        let pk = pe.name.clone()
+        errs.push("Parameter '${pk}': ${emsg}")
+    }
+    for b in doc.parameter_bindings {
+        let is_sup = for f in doc.features {
+            if f.id == b.feature_id { break f.suppressed }
+        } else { false }
+        if is_sup {
+            continue
+        }
+        let ok = try {
+            let v = cad_core.params.eval_expression(b.expr, res.values)?
+            v.is_finite()
+        } catch {
+            e => {
+                let emsg = cad_core.params.ParamError.message_de(e)
+                let bf = b.field.clone()
+                errs.push("Bindung #${b.feature_id}.${bf}: ${emsg}")
+                false
+            }
+        }
+        if !ok {
+            let bf = b.field.clone()
+            let already = for e in errs {
+                if e.contains(bf) { break true }
+            } else { false }
+            if !already {
+                errs.push("Bindung #${b.feature_id}.${bf}: nicht-endlicher Wert")
+            }
+        }
+    }
+    errs
+}
+
+/// Executes a `DomainCommand` transactionally on `doc` with deterministic validation,
+/// optional `dry_run`, and automatic atomic rollback on error.
+pub fn execute_domain_command(
+    mut doc: cad_core.design_table.PartDesignDocument,
+    cmd: DomainCommand,
+    opts: CommandExecutionOptions,
+) -> CommandReceipt fails { CommandError } {
+    if !opts.deflection_mm.is_finite() || opts.deflection_mm <= 0.0 {
+        fail CommandError.InvalidInput("deflection_mm muss endlich und > 0 sein")
+    }
+
+    let before_doc_hash = hash_part_document(doc)
+    let prev_err_count = if opts.auto_rollback_on_error && !opts.dry_run {
+        validate_candidate_document(doc).len()
+    } else {
+        0u64
+    }
+    let candidate = doc.clone()
+    let summary = apply_single_command(mut candidate, cmd, before_doc_hash.hex)?
+
+    let errors = validate_candidate_document(candidate)
+    let introduced_errors = !errors.is_empty() && errors.len() > prev_err_count
+    if introduced_errors && opts.auto_rollback_on_error && !opts.dry_run {
+        fail CommandError.RebuildFailed(errors)
+    }
+
+    let after_doc_hash = hash_part_document(candidate)
+    let committed = !opts.dry_run
+    if committed {
+        doc = candidate
+    }
+
+    CommandReceipt {
+        committed: committed,
+        dry_run: opts.dry_run,
+        rolled_back: false,
+        command_summary: summary,
+        before_doc_hash: before_doc_hash,
+        after_doc_hash: after_doc_hash,
+        error_count: errors.len(),
+        warning_count: 0u64,
+        diagnostics: errors,
+    }
+}

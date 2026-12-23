@@ -1,0 +1,1834 @@
+namespace cad_core.rotordynamics
+
+// Speed-Dependent Gyroscopic Rotordynamics & Campbell Diagram Engine.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/rotordynamics.rs`):
+// - Coupled 4-DOF overhung Jeffcott / Stodola-Green gyroscopic & orthotropic rotor model
+// - Sturm's Theorem exact distinct-real-root certification (`sturm_distinct_real_root_count`)
+// - Scaled depressed-cubic Cardano/trig root solver + Rolle-interlaced 84-step bisection
+//   quartic solver with tangential double-root upgrade & Vieta sum-of-roots verification
+// - Checked 8x8 real linear system solver for coupled damped anisotropic 1X elliptical orbits
+//   with explicit undamped singular resonance detection (never clamped to fake finite values!)
+// - Bidirectional crossing + golden-section tangential touch detector
+// - API 610 / ISO 21940 separation margin audit without fabricating 100% margins.
+
+/// Configuration for speed-dependent gyroscopic Campbell diagram analysis.
+@derive(std.Json)
+pub struct CampbellConfig {
+    pub spin_axis: cad_core.metrology.BalancingAxis,
+    /// Target operating spindle speed in RPM.
+    pub operating_rpm: f64,
+    /// Upper RPM limit of the Campbell diagram sweep.
+    pub max_rpm: f64,
+    /// Number of RPM sweep samples (`9..=241`).
+    pub rpm_steps: u64,
+    /// Radial spindle-nose bearing stiffness `k_r` in N/mm (`250_000` N/mm = `250` N/um).
+    pub bearing_stiffness_n_mm: f64,
+    /// Effective front-to-rear spindle bearing support span `S` in mm (`k_theta = 0.5 * k_r * S^2`).
+    pub bearing_span_mm: f64,
+    /// Axial overhang `L` from front spindle nose bearing to rotor center of mass in mm.
+    pub overhang_mm: f64,
+    /// Optional cutter flute / jaw-lobe harmonic count (`0` = disabled; e.g. `3` for 3-segment collet).
+    pub harmonic_order: u32,
+    /// Minimum required speed separation margin from critical speeds at `operating_rpm` in `%`.
+    pub min_separation_margin_pct: f64,
+    /// Modal viscous bearing damping ratio `zeta` in `[0.0, 0.7)` (default `0.04`).
+    pub bearing_damping_ratio: f64,
+    /// Orthotropic bearing stiffness ratio `k_minor / k_major` in `[0.2, 1.0]` (`1.0` = isotropic).
+    pub bearing_anisotropy_ratio: f64,
+    /// Optional residual static unbalance `U = m * e` in `g·mm` for synchronous 1X orbit prediction.
+    pub residual_unbalance_g_mm: f64,
+}
+
+pub fn CampbellConfig.default() -> CampbellConfig {
+    CampbellConfig {
+        spin_axis: cad_core.metrology.BalancingAxis.Y,
+        operating_rpm: 8000.0,
+        max_rpm: 24000.0,
+        rpm_steps: 49u64,
+        bearing_stiffness_n_mm: 250000.0,
+        bearing_span_mm: 90.0,
+        overhang_mm: 55.0,
+        harmonic_order: 0u32,
+        min_separation_margin_pct: 20.0,
+        bearing_damping_ratio: 0.04,
+        bearing_anisotropy_ratio: 1.0,
+        residual_unbalance_g_mm: 0.0,
+    }
+}
+
+/// Explicit 3-state verification verdict for rotordynamics Campbell analysis.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum CampbellStatus {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+/// Whirl direction of a gyroscopic rotor mode.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum WhirlDirection {
+    Forward,
+    Backward,
+}
+
+/// One RPM point on the Campbell diagram containing all 4 coupled natural frequency branches.
+@derive(std.Copy, std.Json)
+pub struct CampbellSpeedPoint {
+    pub rpm: f64,
+    pub sync_1x_hz: f64,
+    pub sync_2x_hz: f64,
+    pub mode1_backward_hz: f64,
+    pub mode1_forward_hz: f64,
+    pub mode2_backward_hz: f64,
+    pub mode2_forward_hz: f64,
+}
+
+/// Exact critical speed crossing between a rotor whirl branch and an excitation order line (`order * RPM / 60`).
+@derive(std.Copy, std.Json)
+pub struct CriticalSpeedCrossing {
+    pub mode_number: u8,
+    pub whirl: WhirlDirection,
+    pub excitation_order: u32,
+    pub critical_rpm: f64,
+    pub frequency_hz: f64,
+    pub separation_from_operating_pct: f64,
+}
+
+/// Complete speed-dependent gyroscopic rotordynamics & Campbell diagram report.
+@derive(std.Json)
+pub struct CampbellReport {
+    pub status: CampbellStatus,
+    pub passed: bool,
+    pub rotor_mass_kg: f64,
+    pub polar_inertia_kg_m2: f64,
+    pub transverse_inertia_kg_m2: f64,
+    pub gyroscopic_ratio_ip_over_it: f64,
+    pub static_mode1_hz: f64,
+    pub static_mode2_hz: f64,
+    pub operating_rpm: f64,
+    pub operating_point: CampbellSpeedPoint,
+    pub first_1x_forward_critical_rpm: Option<f64>,
+    pub nearest_critical_rpm: Option<f64>,
+    pub separation_margin_pct: Option<f64>,
+    pub search_max_rpm: f64,
+    pub verified_clearance_above_op_pct: f64,
+    pub min_separation_margin_pct: f64,
+    pub bearing_damping_ratio: f64,
+    pub logarithmic_decrement: f64,
+    pub amplification_factor_q: Option<f64>,
+    pub damped_mode1_forward_hz: f64,
+    pub anisotropic_minor_static_mode1_hz: Option<f64>,
+    pub orbit_singular_resonance: bool,
+    pub synchronous_orbit_amplitude_um: Option<f64>,
+    pub synchronous_orbit_minor_um: Option<f64>,
+    pub synchronous_orbit_backward_whirl: bool,
+    pub resonance_search_complete: bool,
+    pub resonance_search_method: str,
+    pub resonance_residual_max_hz: f64,
+    pub critical_speeds: Vec<CriticalSpeedCrossing>,
+    pub speed_points: Vec<CampbellSpeedPoint>,
+    pub warnings: Vec<str>,
+    pub summary_de: str,
+}
+
+fn cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+fn sort_f64_vec(mut v: Vec<f64>) {
+    v.sort_by(|a, b| cmp_f64_asc(a, b))
+}
+
+fn eval_poly_and_scale(coeffs: [f64], x: f64) -> (f64, f64) {
+    let val = 0.0
+    let mag = 0.0
+    let ax = x.abs()
+    let i = 0u64
+    while i < coeffs.len() {
+        let c = coeffs[i]
+        val = val * x + c
+        mag = mag * ax + c.abs()
+        i += 1u64
+    }
+    (val, mag.max(1e-30))
+}
+
+/// Counts the exact number of distinct real roots of polynomial `coeffs_desc` on the half-open
+/// interval `(a, b]` using Sturm's Theorem with normalized remainder polynomials.
+/// Returns `.None` if coefficients are non-finite or an endpoint sits ambiguously on a root.
+pub fn sturm_distinct_real_root_count(coeffs_desc: [f64], a: f64, b: f64) -> Option<u64> {
+    if !a.is_finite() || !b.is_finite() || b <= a {
+        return .None
+    }
+    let scale: f64 = 0.0
+    let ci = 0u64
+    while ci < coeffs_desc.len() {
+        let c = coeffs_desc[ci]
+        if !c.is_finite() {
+            return .None
+        }
+        scale = scale.max(c.abs())
+        ci += 1u64
+    }
+    if scale <= 0.0 {
+        return .None
+    }
+    let p0: Vec<f64> = Vec.with_capacity(coeffs_desc.len())
+    let si = 0u64
+    while si < coeffs_desc.len() {
+        p0.push(coeffs_desc[si] / scale)
+        si += 1u64
+    }
+    while p0.len() > 1u64 && p0[0u64].abs() <= 1e-14 {
+        let _ = p0.try_remove(0u64)
+    }
+    if p0.len() <= 1u64 {
+        return .Some(0u64)
+    }
+
+    let (fa, ma) = eval_poly_and_scale(p0.view_of(), a)
+    let (fb, mb) = eval_poly_and_scale(p0.view_of(), b)
+    let eps = 1e-11 * (b - a)
+    let a_eval = if fa.abs() <= 1e-13 * ma { a + eps } else { a }
+    let b_eval = if fb.abs() <= 1e-13 * mb { b + eps } else { b }
+    if a_eval >= b_eval {
+        return .None
+    }
+
+    // Build normalized Sturm chain: P_0, P_1 = P_0', P_{k+1} = -rem(P_{k-1}, P_k)
+    let deg0 = p0.len() - 1u64
+    let p1: Vec<f64> = Vec.with_capacity(deg0)
+    let p1_scale: f64 = 0.0
+    let idx = 0u64
+    while idx < deg0 {
+        let v = p0[idx] * (deg0 - idx).to_f64()
+        p1.push(v)
+        p1_scale = p1_scale.max(v.abs())
+        idx += 1u64
+    }
+    if p1_scale <= 0.0 {
+        return .Some(0u64)
+    }
+    let ni = 0u64
+    while ni < p1.len() {
+        p1[ni] = p1[ni] / p1_scale
+        ni += 1u64
+    }
+
+    let chain: Vec<Vec<f64>> = Vec.new()
+    chain.push(move p0)
+    chain.push(move p1)
+
+    while chain[chain.len() - 1u64].len() > 1u64 && chain.len() <= deg0 + 1u64 {
+        let clen = chain.len()
+        let prev = chain[clen - 2u64].clone()
+        let curr = chain[clen - 1u64].clone()
+        if curr[0u64].abs() <= 1e-14 {
+            break
+        }
+        let rem = prev
+        let d_curr = curr.len() - 1u64
+        while rem.len() >= curr.len() {
+            let lead = rem[0u64] / curr[0u64]
+            if !lead.is_finite() {
+                return .None
+            }
+            let j = 0u64
+            while j <= d_curr {
+                rem[j] = rem[j] - lead * curr[j]
+                j += 1u64
+            }
+            let _ = rem.try_remove(0u64)
+        }
+        let rem_scale: f64 = 0.0
+        let ri = 0u64
+        while ri < rem.len() {
+            rem_scale = rem_scale.max(rem[ri].abs())
+            ri += 1u64
+        }
+        if !rem_scale.is_finite() {
+            return .None
+        }
+        if rem_scale <= 1e-14 {
+            break
+        }
+        let next: Vec<f64> = Vec.with_capacity(rem.len())
+        let rj = 0u64
+        while rj < rem.len() {
+            next.push(-rem[rj] / rem_scale)
+            rj += 1u64
+        }
+        while next.len() > 1u64 && next[0u64].abs() <= 1e-13 {
+            let _ = next.try_remove(0u64)
+        }
+        if next.len() == 0u64 {
+            break
+        }
+        chain.push(move next)
+    }
+
+    let va_opt = sturm_sign_variations(chain, a_eval)
+    let vb_opt = sturm_sign_variations(chain, b_eval)
+    match va_opt {
+        .Some(va) => match vb_opt {
+            .Some(vb) => {
+                if va >= vb {
+                    .Some(va - vb)
+                } else {
+                    .Some(0u64)
+                }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn sturm_sign_variations(chain: Vec<Vec<f64>>, x: f64) -> Option<u64> {
+    let prev_sign = 0i8
+    let changes = 0u64
+    let i = 0u64
+    while i < chain.len() {
+        let (v, m) = eval_poly_and_scale(chain[i].view_of(), x)
+        if !v.is_finite() {
+            return .None
+        }
+        if v.abs() > 1e-13 * m {
+            let s = if v > 0.0 { 1i8 } else { -1i8 }
+            if prev_sign != 0i8 && s != prev_sign {
+                changes += 1u64
+            }
+            prev_sign = s
+        }
+        i += 1u64
+    }
+    .Some(changes)
+}
+
+struct CheckedQuarticRoots {
+    roots: Vec<f64>,
+    complete_and_verified: bool,
+}
+
+/// Exact closed-form real roots of `a*x^3 + b*x^2 + c*x + d = 0` via scaled depressed-cubic Cardano/trig.
+pub fn solve_real_cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
+    let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs())
+    if !scale.is_finite() || scale <= 0.0 {
+        return Vec.new()
+    }
+    let aa = a / scale
+    let bb = b / scale
+    let cc = c / scale
+    let dd = d / scale
+    if aa.abs() <= 1e-15 {
+        if bb.abs() <= 1e-15 {
+            let out: Vec<f64> = Vec.new()
+            if cc.abs() > 1e-15 {
+                out.push(-dd / cc)
+            }
+            return out
+        }
+        let disc = cc * cc - 4.0 * bb * dd
+        if disc < 0.0 {
+            return Vec.new()
+        }
+        let sq = disc.sqrt()
+        let q = -0.5 * (cc + if cc >= 0.0 { sq } else { -sq })
+        let out: Vec<f64> = Vec.with_capacity(2u64)
+        if q.abs() > 1e-15 {
+            out.push(q / bb)
+            out.push(dd / q)
+            sort_f64_vec(mut out)
+        } else {
+            out.push((-cc - sq) / (2.0 * bb))
+            out.push((-cc + sq) / (2.0 * bb))
+        }
+        return out
+    }
+    let p_a = bb / aa
+    let p_b = cc / aa
+    let p_c = dd / aa
+    let shift = p_a / 3.0
+    let p = p_b - p_a * p_a / 3.0
+    let q = (2.0 * p_a * p_a * p_a) / 27.0 - (p_a * p_b) / 3.0 + p_c
+    let p3 = p / 3.0
+    let disc = (0.5 * q) * (0.5 * q) + p3 * p3 * p3
+    let ap3 = p3.abs()
+    let disc_scale = (0.25 * q * q + ap3 * ap3 * ap3).max(1.0)
+
+    if disc > 1e-15 * disc_scale {
+        let sq = disc.sqrt()
+        let u = std.f64.cbrt(-0.5 * q + sq)
+        let v = std.f64.cbrt(-0.5 * q - sq)
+        let out: Vec<f64> = Vec.with_capacity(1u64)
+        out.push(u + v - shift)
+        out
+    } else {
+        let r = (-p / 3.0).max(0.0).sqrt()
+        if r <= 1e-15 {
+            let out: Vec<f64> = Vec.with_capacity(1u64)
+            out.push(-shift)
+            out
+        } else {
+            let cos_arg = (-q / (2.0 * r * r * r)).clamp(-1.0, 1.0)
+            let phi = std.f64.acos(cos_arg)
+            let pi = std.f64.PI
+            let out: Vec<f64> = Vec.with_capacity(3u64)
+            out.push(2.0 * r * std.f64.cos(phi / 3.0) - shift)
+            out.push(2.0 * r * std.f64.cos((phi + 2.0 * pi) / 3.0) - shift)
+            out.push(2.0 * r * std.f64.cos((phi + 4.0 * pi) / 3.0) - shift)
+            sort_f64_vec(mut out)
+            out
+        }
+    }
+}
+
+fn solve_positive_cubic_roots(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
+    let raw = solve_real_cubic_roots(a, b, c, d)
+    let out: Vec<f64> = Vec.new()
+    let i = 0u64
+    while i < raw.len() {
+        let x = raw[i]
+        if x.is_finite() && x > 0.0 {
+            out.push(x)
+        }
+        i += 1u64
+    }
+    sort_f64_vec(mut out)
+    out
+}
+
+fn push_quartic_root(mut distinct: Vec<f64>, mut with_mult: Vec<f64>, tau: f64, mult: u64) {
+    if !tau.is_finite() || tau <= 0.0 {
+        return
+    }
+    let tol = 1e-8 * tau.max(1.0)
+    let prev_idx_opt: Option<u64> = {
+        let idx = 0u64
+        let found: Option<u64> = .None
+        while idx < distinct.len() {
+            if (distinct[idx] - tau).abs() <= tol {
+                found = .Some(idx)
+                break
+            }
+            idx += 1u64
+        }
+        found
+    }
+    match prev_idx_opt {
+        .Some(prev_idx) => {
+            if mult > 1u64 {
+                let prev_tau = distinct[prev_idx]
+                let existing_count = 0u64
+                let wi = 0u64
+                while wi < with_mult.len() {
+                    if (with_mult[wi] - prev_tau).abs() <= tol {
+                        existing_count += 1u64
+                    }
+                    wi += 1u64
+                }
+                let k = existing_count
+                while k < mult {
+                    with_mult.push(prev_tau)
+                    k += 1u64
+                }
+            }
+        }
+        .None => {
+            distinct.push(tau)
+            let k = 0u64
+            while k < mult {
+                with_mult.push(tau)
+                k += 1u64
+            }
+        }
+    }
+}
+
+/// Solves all positive real roots of `c4*t^4 + c3*t^3 + c2*t^2 + c1*t + c0 = 0` using exact variable
+/// scaling `t = s * tau`, Rolle-interlaced Cardano cubic derivative brackets, 84-step bisection,
+/// explicit polynomial-residual verification, and Sturm's Theorem root-count certification.
+fn solve_positive_quartic_roots_checked(
+    c4: f64,
+    c3: f64,
+    c2: f64,
+    c1: f64,
+    c0: f64,
+    window_max_t: Option<f64>,
+    include_double_root_multiplicity: bool,
+) -> CheckedQuarticRoots {
+    if !c4.is_finite() || !c3.is_finite() || !c2.is_finite() || !c1.is_finite() || !c0.is_finite() {
+        return CheckedQuarticRoots { roots: Vec.new(), complete_and_verified: false }
+    }
+    let quartic_degenerate = if c4 == 0.0 {
+        true
+    } else if c3 != 0.0 {
+        let s3 = (c2 / c3).abs()
+            .max((c1 / c3).abs().sqrt())
+            .max(std.f64.cbrt((c0 / c3).abs()))
+            .max(1e-30)
+        c4.abs() * s3 <= 1e-12 * c3.abs()
+    } else {
+        false
+    }
+    if quartic_degenerate {
+        let raw_roots = solve_positive_cubic_roots(c3, c2, c1, c0)
+        let distinct_roots: Vec<f64> = Vec.with_capacity(raw_roots.len())
+        let ri = 0u64
+        while ri < raw_roots.len() {
+            let r = raw_roots[ri]
+            let dup = for p in distinct_roots {
+                if (p - r).abs() <= 1e-9 * r.max(1.0) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                distinct_roots.push(r)
+            }
+            ri += 1u64
+        }
+        let coeffs = [c3, c2, c1, c0]
+        let residuals_ok = for r in distinct_roots {
+            let (v, m) = eval_poly_and_scale(coeffs, r)
+            if !v.is_finite() || v.abs() > 1e-6 * m {
+                break false
+            }
+        } else {
+            true
+        }
+        let sturm_ok = match window_max_t {
+            .Some(umax) => {
+                let sc: Vec<f64> = Vec.new()
+                let s_scale = 1.0
+                if c3.abs() > 1e-30 {
+                    let s3 = (c2 / c3).abs()
+                        .max((c1 / c3).abs().sqrt())
+                        .max(std.f64.cbrt((c0 / c3).abs()))
+                        .max(1.0)
+                    sc.push(c3)
+                    sc.push(c2 / s3)
+                    sc.push(c1 / (s3 * s3))
+                    sc.push(c0 / (s3 * s3 * s3))
+                    s_scale = s3
+                } else if c2.abs() > 1e-30 {
+                    let s2 = (c1 / c2).abs().max((c0 / c2).abs().sqrt()).max(1.0)
+                    sc.push(c2)
+                    sc.push(c1 / s2)
+                    sc.push(c0 / (s2 * s2))
+                    s_scale = s2
+                } else {
+                    let s1 = (c0 / c1.abs().max(1e-30)).abs().max(1.0)
+                    sc.push(c1)
+                    sc.push(c0 / s1)
+                    s_scale = s1
+                }
+                let found_in_win = 0u64
+                let fi = 0u64
+                while fi < distinct_roots.len() {
+                    let r = distinct_roots[fi]
+                    if r > 0.0 && r <= umax + 1e-10 * umax.max(1.0) {
+                        found_in_win += 1u64
+                    }
+                    fi += 1u64
+                }
+                match sturm_distinct_real_root_count(sc.view_of(), 0.0, umax / s_scale) {
+                    .Some(exp) => exp == found_in_win,
+                    .None => false,
+                }
+            }
+            .None => true,
+        }
+        let roots_out = if include_double_root_multiplicity {
+            raw_roots
+        } else {
+            distinct_roots
+        }
+        return CheckedQuarticRoots {
+            roots: roots_out,
+            complete_and_verified: residuals_ok && sturm_ok,
+        }
+    }
+
+    // Normalize monic: t^4 + a*t^3 + b*t^2 + c*t + d = 0
+    let a = c3 / c4
+    let b = c2 / c4
+    let c = c1 / c4
+    let d = c0 / c4
+
+    let s = a.abs()
+        .max(b.abs().sqrt())
+        .max(std.f64.cbrt(c.abs()))
+        .max(std.f64.pow(d.abs(), 0.25))
+        .max(1.0)
+    let a1 = a / s
+    let b1 = b / (s * s)
+    let c1s = c / (s * s * s)
+    let d1 = d / (s * s * s * s)
+    let scaled_coeffs: [f64; 5] = [1.0, a1, b1, c1s, d1]
+
+    // Exact closed-form real roots of derivative p'(tau) = 4*tau^3 + 3*a1*tau^2 + 2*b1*tau + c1s = 0
+    let raw_crit = solve_real_cubic_roots(4.0, 3.0 * a1, 2.0 * b1, c1s)
+    let crit_pts: Vec<f64> = Vec.new()
+    let ci = 0u64
+    while ci < raw_crit.len() {
+        let r = raw_crit[ci]
+        if r.is_finite() && r > 0.0 {
+            crit_pts.push(r)
+        }
+        ci += 1u64
+    }
+    sort_f64_vec(mut crit_pts)
+
+    let tau_max = 1.0 + a1.abs().max(b1.abs()).max(c1s.abs()).max(d1.abs()) + 0.5
+    let brackets: Vec<f64> = Vec.with_capacity(crit_pts.len() + 2u64)
+    brackets.push(0.0)
+    let bi = 0u64
+    while bi < crit_pts.len() {
+        let r = crit_pts[bi]
+        let last = brackets[brackets.len() - 1u64]
+        if r < tau_max && r > last + 1e-13 {
+            brackets.push(r)
+        }
+        bi += 1u64
+    }
+    brackets.push(tau_max)
+
+    let distinct_taus: Vec<f64> = Vec.with_capacity(4u64)
+    let roots_with_mult: Vec<f64> = Vec.with_capacity(4u64)
+
+    // Pass 1: exact sign-change bisection across every Rolle-monotone bracket
+    let wi = 0u64
+    while wi + 1u64 < brackets.len() {
+        let lo = brackets[wi]
+        let hi = brackets[wi + 1u64]
+        let flo = (((lo + a1) * lo + b1) * lo + c1s) * lo + d1
+        let fhi = (((hi + a1) * hi + b1) * hi + c1s) * hi + d1
+        if flo.is_finite() && fhi.is_finite() {
+            if flo == 0.0 && lo > 0.0 {
+                push_quartic_root(mut distinct_taus, mut roots_with_mult, lo, 1u64)
+            } else if fhi == 0.0 {
+                push_quartic_root(mut distinct_taus, mut roots_with_mult, hi, 1u64)
+            } else if (flo > 0.0 && fhi < 0.0) || (flo < 0.0 && fhi > 0.0) {
+                let flo_pos = flo > 0.0
+                let step = 0u64
+                while step < 84u64 {
+                    let mid = 0.5 * (lo + hi)
+                    let fm = (((mid + a1) * mid + b1) * mid + c1s) * mid + d1
+                    if (fm > 0.0) == flo_pos {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                    step += 1u64
+                }
+                push_quartic_root(mut distinct_taus, mut roots_with_mult, 0.5 * (lo + hi), 1u64)
+            }
+        }
+        wi += 1u64
+    }
+
+    // Pass 2: interior extrema tangential even-multiplicity (double) roots
+    if roots_with_mult.len() < 4u64 {
+        let k = 1u64
+        while k + 1u64 < brackets.len() {
+            let r = brackets[k]
+            let bp = brackets[k - 1u64]
+            let bn = brackets[k + 1u64]
+            let f_prev = (((bp + a1) * bp + b1) * bp + c1s) * bp + d1
+            let f_curr = (((r + a1) * r + b1) * r + c1s) * r + d1
+            let f_next = (((bn + a1) * bn + b1) * bn + c1s) * bn + d1
+            let same_outer_sign = (f_prev > 0.0 && f_next > 0.0) || (f_prev < 0.0 && f_next < 0.0)
+            if same_outer_sign {
+                let p2 = (12.0 * r * r + 6.0 * a1 * r + 2.0 * b1).abs() * r * r
+                if f_curr.abs() <= 1e-10 * p2.max(1e-12) {
+                    let mult = if include_double_root_multiplicity { 2u64 } else { 1u64 }
+                    push_quartic_root(mut distinct_taus, mut roots_with_mult, r, mult)
+                }
+            }
+            k += 1u64
+        }
+    }
+    sort_f64_vec(mut roots_with_mult)
+
+    let residuals_ok = for tau in distinct_taus {
+        let (v, m) = eval_poly_and_scale(scaled_coeffs, tau)
+        if !v.is_finite() || v.abs() > 1e-6 * m {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let tau_upper = match window_max_t {
+        .Some(umax) => {
+            if umax.is_finite() && umax > 0.0 {
+                (umax / s).min(tau_max)
+            } else {
+                tau_max
+            }
+        }
+        .None => tau_max,
+    }
+    let found_distinct_in_upper = 0u64
+    let fi = 0u64
+    while fi < distinct_taus.len() {
+        let tau = distinct_taus[fi]
+        if tau > 0.0 && tau <= tau_upper + 1e-10 * tau_upper.max(1.0) {
+            found_distinct_in_upper += 1u64
+        }
+        fi += 1u64
+    }
+    let sturm_ok = match sturm_distinct_real_root_count(scaled_coeffs, 0.0, tau_upper) {
+        .Some(expected) => expected == found_distinct_in_upper,
+        .None => false,
+    }
+
+    let out_taus = if include_double_root_multiplicity {
+        roots_with_mult
+    } else {
+        distinct_taus
+    }
+    let roots: Vec<f64> = Vec.with_capacity(out_taus.len())
+    let oi = 0u64
+    while oi < out_taus.len() {
+        roots.push(out_taus[oi] * s)
+        oi += 1u64
+    }
+    sort_f64_vec(mut roots)
+
+    CheckedQuarticRoots {
+        roots: roots,
+        complete_and_verified: residuals_ok && sturm_ok,
+    }
+}
+
+/// Solves an `8 x 8` real linear system `A x = b` (row-major `[f64; 64]`) via Gaussian elimination
+/// with partial pivoting, returning `.None` if singular or ill-conditioned (`min_pivot <= 1e-11 * max_entry`).
+pub fn solve_8x8_checked(mut a: [f64; 64], mut b: [f64; 8]) -> Option<[f64; 8]> {
+    let max_entry: f64 = 0.0
+    let idx = 0u64
+    while idx < 64u64 {
+        let v = a[idx]
+        if !v.is_finite() {
+            return .None
+        }
+        max_entry = max_entry.max(v.abs())
+        idx += 1u64
+    }
+    if max_entry <= 0.0 {
+        return .None
+    }
+    let pivot_tol = max_entry * 1e-11
+
+    let col = 0u64
+    while col < 8u64 {
+        let pivot = col
+        let max_abs = a[col * 8u64 + col].abs()
+        let row = col + 1u64
+        while row < 8u64 {
+            let av = a[row * 8u64 + col].abs()
+            if av > max_abs {
+                max_abs = av
+                pivot = row
+            }
+            row += 1u64
+        }
+        if !max_abs.is_finite() || max_abs <= pivot_tol {
+            return .None
+        }
+        if pivot != col {
+            let k = 0u64
+            while k < 8u64 {
+                let tmp = a[col * 8u64 + k]
+                a[col * 8u64 + k] = a[pivot * 8u64 + k]
+                a[pivot * 8u64 + k] = tmp
+                k += 1u64
+            }
+            let tmp_b = b[col]
+            b[col] = b[pivot]
+            b[pivot] = tmp_b
+        }
+        let diag = a[col * 8u64 + col]
+        let r2 = col + 1u64
+        while r2 < 8u64 {
+            let factor = a[r2 * 8u64 + col] / diag
+            a[r2 * 8u64 + col] = 0.0
+            let k = col + 1u64
+            while k < 8u64 {
+                a[r2 * 8u64 + k] = a[r2 * 8u64 + k] - factor * a[col * 8u64 + k]
+                k += 1u64
+            }
+            b[r2] = b[r2] - factor * b[col]
+            r2 += 1u64
+        }
+        col += 1u64
+    }
+
+    let x: [f64; 8] = [0.0; 8]
+    let rev = 8u64
+    while rev > 0u64 {
+        let row = rev - 1u64
+        let sum = b[row]
+        let k = row + 1u64
+        while k < 8u64 {
+            sum -= a[row * 8u64 + k] * x[k]
+            k += 1u64
+        }
+        let val = sum / a[row * 8u64 + row]
+        if !val.is_finite() {
+            return .None
+        }
+        x[row] = val
+        rev -= 1u64
+    }
+    .Some(x)
+}
+
+@derive(std.Copy)
+struct RotorSi {
+    m: f64,
+    ip: f64,
+    it: f64,
+    k11: f64,
+    k12: f64,
+    k22: f64,
+    alpha_k: f64,
+}
+
+@derive(std.Copy)
+enum CoupledOrbitResult {
+    ZeroUnbalance,
+    SingularResonance,
+    Elliptical {
+        major_um: f64,
+        minor_um: f64,
+        backward_whirl: bool,
+    },
+}
+
+fn RotorSi.is_isotropic(r: RotorSi) -> bool {
+    r.alpha_k >= 0.999999
+}
+
+fn RotorSi.char_poly(r: RotorSi, omega: f64, spin_omega: f64, sign: f64) -> f64 {
+    let a = r.k11 - r.m * omega * omega
+    let b = r.k22 - r.it * omega * omega + sign * r.ip * spin_omega * omega
+    a * b - r.k12 * r.k12
+}
+
+fn RotorSi.solve_whirl_pair(r: RotorSi, spin_omega: f64, sign: f64) -> Result<(f64, f64), str> {
+    let omega_a = (r.k11 / r.m).sqrt()
+    if !omega_a.is_finite() || omega_a <= 0.0 {
+        return Result.Err("Isotroper Rotor: degenerierte Translationsfrequenz.")
+    }
+    if r.k12.abs() <= 1e-12 * r.k11.max(1.0) {
+        let ipw = r.ip * spin_omega
+        let disc = (ipw * ipw + 4.0 * r.it * r.k22).max(0.0)
+        let omega_tilt = (sign * r.ip * spin_omega + disc.sqrt()) / (2.0 * r.it)
+        if !omega_tilt.is_finite() || omega_tilt <= 0.0 {
+            return Result.Err("Isotroper Rotor: Kipp-Eigenfrequenz nicht positiv/endlich.")
+        }
+        return if omega_a <= omega_tilt {
+            Result.Ok((omega_a, omega_tilt))
+        } else {
+            Result.Ok((omega_tilt, omega_a))
+        }
+    }
+
+    let lo1 = 0.0
+    let hi1 = omega_a
+    if RotorSi.char_poly(r, lo1, spin_omega, sign) <= 0.0 || RotorSi.char_poly(r, hi1, spin_omega, sign) > 0.0 {
+        return Result.Err("Isotroper Rotor: Mode-1-Eigenfrequenz konnte nicht eingeklammert werden.")
+    }
+    let s1 = 0u64
+    while s1 < 72u64 {
+        let mid = 0.5 * (lo1 + hi1)
+        if RotorSi.char_poly(r, mid, spin_omega, sign) > 0.0 {
+            lo1 = mid
+        } else {
+            hi1 = mid
+        }
+        s1 += 1u64
+    }
+    let w1 = 0.5 * (lo1 + hi1)
+
+    let lo2 = omega_a
+    let hi2 = (omega_a * 2.0) + (r.k22 / r.it).sqrt() * 2.0 + (r.ip * spin_omega / r.it).abs() + 10.0
+    while RotorSi.char_poly(r, hi2, spin_omega, sign) <= 0.0 && hi2 < 1e9 {
+        hi2 *= 2.0
+    }
+    if RotorSi.char_poly(r, hi2, spin_omega, sign) <= 0.0 {
+        return Result.Err("Isotroper Rotor: Mode-2-Eigenfrequenz ueberschreitet Suchklammer.")
+    }
+    let s2 = 0u64
+    while s2 < 72u64 {
+        let mid = 0.5 * (lo2 + hi2)
+        if RotorSi.char_poly(r, mid, spin_omega, sign) < 0.0 {
+            lo2 = mid
+        } else {
+            hi2 = mid
+        }
+        s2 += 1u64
+    }
+    let w2 = 0.5 * (lo2 + hi2)
+    if !w1.is_finite() || !w2.is_finite() || w1 <= 0.0 || w2 <= 0.0 {
+        return Result.Err("Isotroper Rotor: nicht-endliche Eigenfrequenzen.")
+    }
+    Result.Ok((w1, w2))
+}
+
+fn RotorSi.solve_coupled_4dof_freqs(r: RotorSi, spin_omega: f64) -> Result<[f64; 4], str> {
+    if RotorSi.is_isotropic(r) {
+        let bwd = match RotorSi.solve_whirl_pair(r, spin_omega, -1.0) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(e),
+        }
+        let fwd = match RotorSi.solve_whirl_pair(r, spin_omega, 1.0) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return Result.Err(e),
+        }
+        return Result.Ok([bwd.0, fwd.0, bwd.1, fwd.1])
+    }
+    let k11x = r.k11
+    let k12x = r.k12
+    let k22x = r.k22
+    let k11y = r.alpha_k * r.k11
+    let k12y = r.alpha_k * r.k12
+    let k22y = r.alpha_k * r.k22
+
+    let dx2 = r.m * r.it
+    let dx1 = -(r.m * k22x + r.it * k11x)
+    let dx0 = k11x * k22x - k12x * k12x
+
+    let dy2 = r.m * r.it
+    let dy1 = -(r.m * k22y + r.it * k11y)
+    let dy0 = k11y * k22y - k12y * k12y
+
+    let gc = spin_omega * spin_omega * r.ip * r.ip
+    let c4 = dx2 * dy2
+    let c3 = dx2 * dy1 + dx1 * dy2 - gc * r.m * r.m
+    let c2 = dx2 * dy0 + dx1 * dy1 + dx0 * dy2 + gc * r.m * (k11x + k11y)
+    let c1 = dx1 * dy0 + dx0 * dy1 - gc * k11x * k11y
+    let c0 = dx0 * dy0
+
+    let checked = solve_positive_quartic_roots_checked(c4, c3, c2, c1, c0, .None, true)
+    if !checked.complete_and_verified || checked.roots.len() != 4u64 {
+        let n_found = checked.roots.len()
+        let comp = checked.complete_and_verified
+        let w_s = cad_core.sha256.fmt_f64_fixed(spin_omega, 2u64)
+        return Result.Err("Gekoppelter 4-DOF-Eigenwertloeser fand nur ${n_found} von 4 verifizierten Eigenwerten (complete=${comp}) bei Omega=${w_s} rad/s — keine kuenstliche Ergaenzung zulaessig.")
+    }
+    let expected_sum = -c3 / c4
+    let actual_sum = checked.roots[0u64] + checked.roots[1u64] + checked.roots[2u64] + checked.roots[3u64]
+    if !expected_sum.is_finite() || !actual_sum.is_finite() || (actual_sum - expected_sum).abs() > 1e-4 * expected_sum.abs().max(1.0) {
+        let a_s = cad_core.sha256.fmt_f64_sci(actual_sum, 6u64)
+        let e_s = cad_core.sha256.fmt_f64_sci(expected_sum, 6u64)
+        return Result.Err("4-DOF-Eigenwert-Vieta-Pruefung fehlgeschlagen (sum=${a_s} vs erwartet ${e_s}).")
+    }
+    let freqs = [
+        checked.roots[0u64].sqrt(),
+        checked.roots[1u64].sqrt(),
+        checked.roots[2u64].sqrt(),
+        checked.roots[3u64].sqrt(),
+    ]
+    if !freqs[0u64].is_finite() || freqs[0u64] <= 0.0
+        || !freqs[1u64].is_finite() || freqs[1u64] <= 0.0
+        || !freqs[2u64].is_finite() || freqs[2u64] <= 0.0
+        || !freqs[3u64].is_finite() || freqs[3u64] <= 0.0
+    {
+        return Result.Err("4-DOF-Eigenfrequenzen enthalten nicht-endliche oder <= 0 Werte.")
+    }
+    Result.Ok(freqs)
+}
+
+fn RotorSi.analytical_critical_rpms_iso(r: RotorSi, order: u32, sign: f64) -> (Vec<f64>, bool) {
+    let n = order.to_f64()
+    let n2 = n * n
+    let g_eff = r.it * n2 - sign * r.ip * n
+    let a = r.m * n2 * g_eff
+    let b = r.m * n2 * r.k22 + r.k11 * g_eff
+    let c = r.k11 * r.k22 - r.k12 * r.k12
+
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return (Vec.new(), false)
+    }
+    let omega_sq_roots: Vec<f64> = Vec.new()
+    if a == 0.0 || (b != 0.0 && 4.0 * (a * c).abs() <= 1e-12 * b * b) {
+        if b.abs() > 1e-30 {
+            let x = c / b
+            if x.is_finite() && x > 0.0 {
+                omega_sq_roots.push(x)
+            }
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c
+        if !disc.is_finite() {
+            return (Vec.new(), false)
+        }
+        if disc >= 0.0 {
+            let sq = disc.sqrt()
+            let (x1, x2) = if b >= 0.0 {
+                let denom = b + sq
+                (
+                    if denom > 1e-30 { 2.0 * c / denom } else { 0.0 },
+                    denom / (2.0 * a),
+                )
+            } else {
+                let denom = b - sq
+                (
+                    denom / (2.0 * a),
+                    if denom.abs() > 1e-30 { 2.0 * c / denom } else { 0.0 },
+                )
+            }
+            if x1.is_finite() && x1 > 0.0 {
+                omega_sq_roots.push(x1)
+            }
+            if x2.is_finite() && x2 > 0.0 {
+                omega_sq_roots.push(x2)
+            }
+        }
+    }
+
+    let residuals_ok = for x in omega_sq_roots {
+        let val = a * x * x - b * x + c
+        let mag = (a.abs() * x * x + b.abs() * x + c.abs()).max(1e-30)
+        if !val.is_finite() || val.abs() > 1e-6 * mag {
+            break false
+        }
+    } else {
+        true
+    }
+    let rpms: Vec<f64> = Vec.with_capacity(omega_sq_roots.len())
+    let pi = std.f64.PI
+    let i = 0u64
+    while i < omega_sq_roots.len() {
+        let rpm = omega_sq_roots[i].sqrt() * 60.0 / (2.0 * pi)
+        if rpm.is_finite() && rpm > 0.0 {
+            rpms.push(rpm)
+        }
+        i += 1u64
+    }
+    sort_f64_vec(mut rpms)
+    (rpms, residuals_ok)
+}
+
+fn RotorSi.analytical_coupled_critical_rpms_checked(
+    r: RotorSi,
+    order: u32,
+    search_max_rpm: f64,
+) -> (Vec<f64>, bool) {
+    let pi = std.f64.PI
+    let w_max = 2.0 * pi * search_max_rpm / 60.0
+    let u_max = w_max * w_max
+    if RotorSi.is_isotropic(r) {
+        let (rpms, ok_bwd) = RotorSi.analytical_critical_rpms_iso(r, order, -1.0)
+        let (fwd, ok_fwd) = RotorSi.analytical_critical_rpms_iso(r, order, 1.0)
+        let i = 0u64
+        while i < fwd.len() {
+            rpms.push(fwd[i])
+            i += 1u64
+        }
+        sort_f64_vec(mut rpms)
+        return (rpms, ok_bwd && ok_fwd)
+    }
+    let n = order.to_f64()
+    let n2 = n * n
+    let n4 = n2 * n2
+    let n6 = n4 * n2
+    let n8 = n4 * n4
+
+    let k11x = r.k11
+    let k12x = r.k12
+    let k22x = r.k22
+    let k11y = r.alpha_k * r.k11
+    let k12y = r.alpha_k * r.k12
+    let k22y = r.alpha_k * r.k22
+
+    let dx2 = r.m * r.it
+    let dx1 = -(r.m * k22x + r.it * k11x)
+    let dx0 = k11x * k22x - k12x * k12x
+
+    let dy2 = r.m * r.it
+    let dy1 = -(r.m * k22y + r.it * k11y)
+    let dy0 = k11y * k22y - k12y * k12y
+
+    let ip2 = r.ip * r.ip
+    let q4 = dx2 * dy2 * n8 - ip2 * r.m * r.m * n6
+    let q3 = (dx2 * dy1 + dx1 * dy2) * n6 + ip2 * r.m * (k11x + k11y) * n4
+    let q2 = (dx2 * dy0 + dx1 * dy1 + dx0 * dy2) * n4 - ip2 * k11x * k11y * n2
+    let q1 = (dx1 * dy0 + dx0 * dy1) * n2
+    let q0 = dx0 * dy0
+
+    let checked = solve_positive_quartic_roots_checked(q4, q3, q2, q1, q0, .Some(u_max), false)
+    let rpms: Vec<f64> = Vec.with_capacity(checked.roots.len())
+    let i = 0u64
+    while i < checked.roots.len() {
+        let rpm = checked.roots[i].sqrt() * 60.0 / (2.0 * pi)
+        if rpm.is_finite() && rpm > 0.0 {
+            rpms.push(rpm)
+        }
+        i += 1u64
+    }
+    sort_f64_vec(mut rpms)
+    (rpms, checked.complete_and_verified)
+}
+
+fn RotorSi.solve_coupled_synchronous_orbit(
+    r: RotorSi,
+    spin_omega: f64,
+    zeta: f64,
+    unbalance_kg_m: f64,
+    omega1_ref_rad_s: f64,
+    is_exact_undamped_resonance: bool,
+) -> CoupledOrbitResult {
+    if unbalance_kg_m <= 0.0 {
+        return CoupledOrbitResult.ZeroUnbalance
+    }
+    if is_exact_undamped_resonance && zeta <= 1e-9 {
+        return CoupledOrbitResult.SingularResonance
+    }
+
+    let beta_c = if zeta > 0.0 && omega1_ref_rad_s > 1e-9 {
+        2.0 * zeta / omega1_ref_rad_s
+    } else {
+        0.0
+    }
+    let w = spin_omega
+    let w2 = w * w
+
+    if RotorSi.is_isotropic(r) {
+        let r00 = r.k11 - r.m * w2
+        let r01 = r.k12
+        let r11 = r.k22 - (r.it - r.ip) * w2
+        let i00 = w * beta_c * r.k11
+        let i01 = w * beta_c * r.k12
+        let i11 = w * beta_c * r.k22
+        let dr = (r00 * r11 - i00 * i11) - (r01 * r01 - i01 * i01)
+        let di = (r00 * i11 + i00 * r11) - 2.0 * r01 * i01
+        let det_sq = dr * dr + di * di
+        let scale_sq = (r00.abs() + i00.abs() + r.k11) * (r11.abs() + i11.abs() + r.k22)
+        let tol = 1e-11 * scale_sq
+        if !det_sq.is_finite() || det_sq <= tol * tol {
+            return CoupledOrbitResult.SingularResonance
+        }
+        let f_mag = unbalance_kg_m * w2
+        let num_r = r11 * f_mag
+        let num_i = i11 * f_mag
+        let xr = (num_r * dr + num_i * di) / det_sq
+        let xi = (num_i * dr - num_r * di) / det_sq
+        let amp_m = std.f64.hypot(xr, xi)
+        if !amp_m.is_finite() {
+            return CoupledOrbitResult.SingularResonance
+        }
+        return CoupledOrbitResult.Elliptical {
+            major_um: amp_m * 1.0e6,
+            minor_um: amp_m * 1.0e6,
+            backward_whirl: false,
+        }
+    }
+
+    let k11x = r.k11
+    let k12x = r.k12
+    let k22x = r.k22
+    let k11y = r.alpha_k * r.k11
+    let k12y = r.alpha_k * r.k12
+    let k22y = r.alpha_k * r.k22
+
+    let r_mat: [f64; 16] = [0.0; 16]
+    r_mat[0u64] = k11x - r.m * w2
+    r_mat[1u64] = k12x
+    r_mat[4u64] = k12x
+    r_mat[5u64] = k22x - r.it * w2
+    r_mat[10u64] = k11y - r.m * w2
+    r_mat[11u64] = k12y
+    r_mat[14u64] = k12y
+    r_mat[15u64] = k22y - r.it * w2
+
+    let i_mat: [f64; 16] = [0.0; 16]
+    i_mat[0u64] = w * beta_c * k11x
+    i_mat[1u64] = w * beta_c * k12x
+    i_mat[4u64] = w * beta_c * k12x
+    i_mat[5u64] = w * beta_c * k22x
+    i_mat[10u64] = w * beta_c * k11y
+    i_mat[11u64] = w * beta_c * k12y
+    i_mat[14u64] = w * beta_c * k12y
+    i_mat[15u64] = w * beta_c * k22y
+    i_mat[7u64] = i_mat[7u64] + w2 * r.ip
+    i_mat[13u64] = i_mat[13u64] - w2 * r.ip
+
+    let mat8: [f64; 64] = [0.0; 64]
+    let rr = 0u64
+    while rr < 4u64 {
+        let cc = 0u64
+        while cc < 4u64 {
+            let rv = r_mat[rr * 4u64 + cc]
+            let iv = i_mat[rr * 4u64 + cc]
+            mat8[rr * 8u64 + cc] = rv
+            mat8[rr * 8u64 + (cc + 4u64)] = -iv
+            mat8[(rr + 4u64) * 8u64 + cc] = iv
+            mat8[(rr + 4u64) * 8u64 + (cc + 4u64)] = rv
+            cc += 1u64
+        }
+        rr += 1u64
+    }
+    let f_mag = unbalance_kg_m * w2
+    let rhs8: [f64; 8] = [0.0; 8]
+    rhs8[0u64] = f_mag
+    rhs8[6u64] = -f_mag
+
+    let sol = match solve_8x8_checked(mut mat8, mut rhs8) {
+        .Some(s) => s,
+        .None => return CoupledOrbitResult.SingularResonance,
+    }
+    let xr = sol[0u64]
+    let xi = sol[4u64]
+    let yr = sol[2u64]
+    let yi = sol[6u64]
+    let r_fwd = 0.5 * std.f64.hypot(xr - yi, xi + yr)
+    let r_bwd = 0.5 * std.f64.hypot(xr + yi, xi - yr)
+    let major_m = r_fwd + r_bwd
+    let minor_m = (r_fwd - r_bwd).abs()
+    if !major_m.is_finite() || !minor_m.is_finite() {
+        return CoupledOrbitResult.SingularResonance
+    }
+    CoupledOrbitResult.Elliptical {
+        major_um: major_m * 1.0e6,
+        minor_um: minor_m * 1.0e6,
+        backward_whirl: r_bwd > r_fwd + 1e-12,
+    }
+}
+
+fn RotorSi.eval_point(r: RotorSi, rpm: f64) -> Result<CampbellSpeedPoint, str> {
+    let pi = std.f64.PI
+    let spin_omega = 2.0 * pi * rpm / 60.0
+    let freqs = match RotorSi.solve_coupled_4dof_freqs(r, spin_omega) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err(e),
+    }
+    let inv_2pi = 1.0 / (2.0 * pi)
+    Result.Ok(CampbellSpeedPoint {
+        rpm: rpm,
+        sync_1x_hz: rpm / 60.0,
+        sync_2x_hz: 2.0 * rpm / 60.0,
+        mode1_backward_hz: freqs[0u64] * inv_2pi,
+        mode1_forward_hz: freqs[1u64] * inv_2pi,
+        mode2_backward_hz: freqs[2u64] * inv_2pi,
+        mode2_forward_hz: freqs[3u64] * inv_2pi,
+    })
+}
+
+fn push_unique_crossing(mut roots: Vec<f64>, root: f64, merge_tol: f64) {
+    if !root.is_finite() {
+        return
+    }
+    let dup = for r in roots {
+        if (r - root).abs() <= merge_tol {
+            break true
+        }
+    } else {
+        false
+    }
+    if !dup {
+        roots.push(root)
+    }
+}
+
+/// Bidirectional adaptive crossing & near-tangential touch finder on `[x_min, x_max]`.
+/// Detects BOTH `+ -> -` and `- -> +` sign crossings (50-step bisection) as well as
+/// near-tangential local minima where `|f(x)|` approaches zero (40-step golden-section search).
+pub fn find_bidirectional_crossings(
+    f: |f64| -> f64,
+    x_min: f64,
+    x_max: f64,
+    samples: u64,
+) -> Vec<f64> {
+    if !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+        return Vec.new()
+    }
+    let steps = if samples < 32u64 {
+        32u64
+    } else if samples > 4096u64 {
+        4096u64
+    } else {
+        samples
+    }
+    let xs: Vec<f64> = Vec.with_capacity(steps + 1u64)
+    let ys: Vec<f64> = Vec.with_capacity(steps + 1u64)
+    let max_abs_y: f64 = 0.0
+    let k = 0u64
+    while k <= steps {
+        let x = x_min + (x_max - x_min) * k.to_f64() / steps.to_f64()
+        let y = f(x)
+        if y.is_finite() {
+            max_abs_y = max_abs_y.max(y.abs())
+        }
+        xs.push(x)
+        ys.push(y)
+        k += 1u64
+    }
+
+    let roots: Vec<f64> = Vec.new()
+    let merge_tol = ((x_max - x_min) * 1e-4).max(1e-3)
+
+    let i = 0u64
+    while i < steps {
+        let y0 = ys[i]
+        let y1 = ys[i + 1u64]
+        if y0.is_finite() && y1.is_finite() {
+            if y0 == 0.0 {
+                push_unique_crossing(mut roots, xs[i], merge_tol)
+            } else if (y0 > 0.0 && y1 <= 0.0) || (y0 < 0.0 && y1 >= 0.0) {
+                let a = xs[i]
+                let b = xs[i + 1u64]
+                let fa = y0
+                let bi = 0u64
+                while bi < 50u64 {
+                    let m = 0.5 * (a + b)
+                    let fm = f(m)
+                    if (fa > 0.0 && fm > 0.0) || (fa < 0.0 && fm < 0.0) {
+                        a = m
+                    } else {
+                        b = m
+                    }
+                    bi += 1u64
+                }
+                push_unique_crossing(mut roots, 0.5 * (a + b), merge_tol)
+            }
+        }
+        i += 1u64
+    }
+
+    // Check interior local minima of |f(x)| for tangential touches (no sign flip)
+    let tangent_tol = (max_abs_y * 1e-3).max(1e-4)
+    let inv_phi = 0.6180339887498949
+    let j = 1u64
+    while j < steps {
+        let ym = ys[j].abs()
+        if ym < ys[j - 1u64].abs() && ym <= ys[j + 1u64].abs() && ym < (max_abs_y * 0.05).max(1.0) {
+            let a = xs[j - 1u64]
+            let b = xs[j + 1u64]
+            let gi = 0u64
+            while gi < 40u64 {
+                let c = b - (b - a) * inv_phi
+                let d = a + (b - a) * inv_phi
+                if f(c).abs() < f(d).abs() {
+                    b = d
+                } else {
+                    a = c
+                }
+                gi += 1u64
+            }
+            let x_star = 0.5 * (a + b)
+            if f(x_star).abs() <= tangent_tol {
+                push_unique_crossing(mut roots, x_star, merge_tol)
+            }
+        }
+        j += 1u64
+    }
+
+    sort_f64_vec(mut roots)
+    roots
+}
+
+fn branch_freq(pt: CampbellSpeedPoint, branch_idx: u64) -> f64 {
+    match branch_idx {
+        0u64 => pt.mode1_backward_hz,
+        1u64 => pt.mode1_forward_hz,
+        2u64 => pt.mode2_backward_hz,
+        _ => pt.mode2_forward_hz,
+    }
+}
+
+fn branch_mode_and_whirl(branch_idx: u64) -> (u8, WhirlDirection) {
+    match branch_idx {
+        0u64 => (1u8, WhirlDirection.Backward),
+        1u64 => (1u8, WhirlDirection.Forward),
+        2u64 => (2u8, WhirlDirection.Backward),
+        _ => (2u8, WhirlDirection.Forward),
+    }
+}
+
+fn make_invalid_campbell_report(cfg: CampbellConfig, msg: str) -> CampbellReport {
+    let w: Vec<str> = Vec.with_capacity(1u64)
+    w.push(msg.clone())
+    CampbellReport {
+        status: CampbellStatus.NotVerified,
+        passed: false,
+        rotor_mass_kg: 0.0,
+        polar_inertia_kg_m2: 0.0,
+        transverse_inertia_kg_m2: 0.0,
+        gyroscopic_ratio_ip_over_it: 0.0,
+        static_mode1_hz: 0.0,
+        static_mode2_hz: 0.0,
+        operating_rpm: if cfg.operating_rpm.is_finite() { cfg.operating_rpm } else { 0.0 },
+        operating_point: CampbellSpeedPoint {
+            rpm: 0.0,
+            sync_1x_hz: 0.0,
+            sync_2x_hz: 0.0,
+            mode1_backward_hz: 0.0,
+            mode1_forward_hz: 0.0,
+            mode2_backward_hz: 0.0,
+            mode2_forward_hz: 0.0,
+        },
+        first_1x_forward_critical_rpm: .None,
+        nearest_critical_rpm: .None,
+        separation_margin_pct: .None,
+        search_max_rpm: 0.0,
+        verified_clearance_above_op_pct: 0.0,
+        min_separation_margin_pct: cfg.min_separation_margin_pct,
+        bearing_damping_ratio: 0.0,
+        logarithmic_decrement: 0.0,
+        amplification_factor_q: .None,
+        damped_mode1_forward_hz: 0.0,
+        anisotropic_minor_static_mode1_hz: .None,
+        orbit_singular_resonance: false,
+        synchronous_orbit_amplitude_um: .None,
+        synchronous_orbit_minor_um: .None,
+        synchronous_orbit_backward_whirl: false,
+        resonance_search_complete: false,
+        resonance_search_method: "Unverified",
+        resonance_residual_max_hz: 0.0,
+        critical_speeds: Vec.new(),
+        speed_points: Vec.new(),
+        warnings: w,
+        summary_de: "NOT_VERIFIED: ${msg}",
+    }
+}
+
+/// Computes a full speed-dependent gyroscopic Campbell diagram from rigid-body mass & inertia properties.
+pub fn compute_campbell_diagram(
+    mp: cad_core.materials.MassProperties,
+    inertia: cad_core.materials.InertiaTensor,
+    density_g_cm3: f64,
+    cfg: CampbellConfig,
+) -> CampbellReport {
+    if !density_g_cm3.is_finite() || density_g_cm3 <= 0.0 || !mp.volume_mm3.is_finite() || mp.volume_mm3 <= 1e-6 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Bauteilmasse oder Dichte fuer Rotordynamik.")
+    }
+    if !inertia.valid {
+        return make_invalid_campbell_report(cfg, "Ungueltiger Traegheitstensor (OCCT InertiaTensor invalid).")
+    }
+    if !cfg.operating_rpm.is_finite() || cfg.operating_rpm <= 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Betriebsdrehzahl: operating_rpm muss endlich und > 0 sein.")
+    }
+    if !cfg.max_rpm.is_finite() || cfg.max_rpm <= 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Maximaldrehzahl: max_rpm muss endlich und > 0 sein.")
+    }
+    if !cfg.bearing_stiffness_n_mm.is_finite() || cfg.bearing_stiffness_n_mm <= 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Lagersteifigkeit: bearing_stiffness_n_mm muss > 0 N/mm sein.")
+    }
+    if !cfg.bearing_span_mm.is_finite() || cfg.bearing_span_mm <= 1.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltiger Lagerabstand: bearing_span_mm muss > 1 mm sein.")
+    }
+    if !cfg.overhang_mm.is_finite() || cfg.overhang_mm < 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Auskragung: overhang_mm muss >= 0 mm sein.")
+    }
+    if !cfg.min_separation_margin_pct.is_finite() || cfg.min_separation_margin_pct < 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltiger Sicherheitsabstand: min_separation_margin_pct muss >= 0% sein.")
+    }
+    if !cfg.bearing_damping_ratio.is_finite() || cfg.bearing_damping_ratio < 0.0 || cfg.bearing_damping_ratio >= 0.7 {
+        return make_invalid_campbell_report(cfg, "Ungueltiges Lager-Daempfungsmass: bearing_damping_ratio muss in [0.0, 0.7) liegen.")
+    }
+    if !cfg.bearing_anisotropy_ratio.is_finite() || cfg.bearing_anisotropy_ratio < 0.2 || cfg.bearing_anisotropy_ratio > 1.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltiges Lager-Anisotropieverhaeltnis: bearing_anisotropy_ratio muss in [0.2, 1.0] liegen.")
+    }
+    if !cfg.residual_unbalance_g_mm.is_finite() || cfg.residual_unbalance_g_mm < 0.0 {
+        return make_invalid_campbell_report(cfg, "Ungueltige Restunwucht: residual_unbalance_g_mm muss endlich und >= 0 sein.")
+    }
+
+    let rotor_mass_kg = mp.volume_mm3 * density_g_cm3 * 1.0e-6
+    let mi = cad_core.materials.InertiaTensor.mass_inertia_kg_mm2(inertia, density_g_cm3)
+    let (ip_kg_m2, it_kg_m2) = match cfg.spin_axis {
+        cad_core.metrology.BalancingAxis.X => (mi.ixx * 1.0e-6, 0.5 * (mi.iyy + mi.izz) * 1.0e-6),
+        cad_core.metrology.BalancingAxis.Y => (mi.iyy * 1.0e-6, 0.5 * (mi.ixx + mi.izz) * 1.0e-6),
+        cad_core.metrology.BalancingAxis.Z => (mi.izz * 1.0e-6, 0.5 * (mi.ixx + mi.iyy) * 1.0e-6),
+    }
+    if !ip_kg_m2.is_finite() || ip_kg_m2 <= 1e-12 || !it_kg_m2.is_finite() || it_kg_m2 <= 1e-12 {
+        return make_invalid_campbell_report(cfg, "Traegheitsmomente I_p / I_t sind degeneriert oder nicht endlich.")
+    }
+
+    let k_r = cfg.bearing_stiffness_n_mm * 1000.0
+    let span_m = cfg.bearing_span_mm * 1.0e-3
+    let overhang_m = cfg.overhang_mm * 1.0e-3
+    let k_theta = 0.5 * k_r * span_m * span_m
+    let rotor = RotorSi {
+        m: rotor_mass_kg,
+        ip: ip_kg_m2,
+        it: it_kg_m2,
+        k11: k_r,
+        k12: -k_r * overhang_m,
+        k22: k_r * overhang_m * overhang_m + k_theta,
+        alpha_k: cfg.bearing_anisotropy_ratio,
+    }
+
+    let sweep_max = cfg.max_rpm.max(cfg.operating_rpm * 1.25)
+    let steps = if cfg.rpm_steps < 9u64 {
+        9u64
+    } else if cfg.rpm_steps > 241u64 {
+        241u64
+    } else {
+        cfg.rpm_steps
+    }
+    let speed_points: Vec<CampbellSpeedPoint> = Vec.with_capacity(steps)
+    let si = 0u64
+    while si < steps {
+        let rpm = sweep_max * si.to_f64() / (steps - 1u64).to_f64()
+        match RotorSi.eval_point(rotor, rpm) {
+            Result.Ok(pt) => speed_points.push(pt),
+            Result.Err(err) => {
+                let rpm_s = cad_core.sha256.fmt_f64_fixed(rpm, 1u64)
+                return make_invalid_campbell_report(cfg, "Eigenfrequenzloesung bei ${rpm_s} rpm fehlgeschlagen: ${err}")
+            }
+        }
+        si += 1u64
+    }
+
+    let static_pt = speed_points[0u64]
+    let operating_point = match RotorSi.eval_point(rotor, cfg.operating_rpm) {
+        Result.Ok(pt) => pt,
+        Result.Err(err) => {
+            let op_s = cad_core.sha256.fmt_f64_fixed(cfg.operating_rpm, 1u64)
+            return make_invalid_campbell_report(cfg, "Eigenfrequenzloesung bei Betriebsdrehzahl ${op_s} rpm fehlgeschlagen: ${err}")
+        }
+    }
+    let anisotropic_minor_static_mode1_hz: Option<f64> = if !RotorSi.is_isotropic(rotor) {
+        .Some(static_pt.mode1_backward_hz)
+    } else {
+        .None
+    }
+
+    let search_max_rpm = sweep_max.max(cfg.operating_rpm * 2.5)
+    let orders: Vec<u32> = Vec.new()
+    orders.push(1u32)
+    orders.push(2u32)
+    if cfg.harmonic_order >= 3u32 {
+        orders.push(cfg.harmonic_order)
+    }
+
+    let critical_speeds: Vec<CriticalSpeedCrossing> = Vec.new()
+    let resonance_search_complete = true
+    let resonance_residual_max_hz = 0.0
+    let search_warnings: Vec<str> = Vec.new()
+
+    let oi = 0u64
+    while oi < orders.len() {
+        let order = orders[oi]
+        let ord_f = order.to_f64()
+        let (all_analytical, order_complete) =
+            RotorSi.analytical_coupled_critical_rpms_checked(rotor, order, search_max_rpm)
+        if !order_complete {
+            resonance_search_complete = false
+            search_warnings.push("Vollstaendigkeitsnachweis (Sturm-Kette / Residuum) der kritischen Drehzahlsuche fuer Ordnung ${order}X fehlgeschlagen (NOT_VERIFIED).")
+        }
+        let analytical_rpms: Vec<f64> = Vec.new()
+        let ai = 0u64
+        while ai < all_analytical.len() {
+            let ar = all_analytical[ai]
+            if ar > 0.0 && ar <= search_max_rpm {
+                analytical_rpms.push(ar)
+            }
+            ai += 1u64
+        }
+        let matched_analytical: Vec<bool> = Vec.with_capacity(analytical_rpms.len())
+        let mi_idx = 0u64
+        while mi_idx < analytical_rpms.len() {
+            matched_analytical.push(false)
+            mi_idx += 1u64
+        }
+
+        let b_idx = 0u64
+        while b_idx < 4u64 {
+            let (mode_num, whirl) = branch_mode_and_whirl(b_idx)
+            let cand_rpms = analytical_rpms.clone()
+            let scanned = find_bidirectional_crossings(
+                |rpm| match RotorSi.eval_point(rotor, rpm) {
+                    Result.Ok(p) => branch_freq(p, b_idx) - ord_f * rpm / 60.0,
+                    Result.Err(_) => std.f64.NAN,
+                },
+                0.0,
+                search_max_rpm,
+                320u64,
+            )
+            let sci = 0u64
+            while sci < scanned.len() {
+                cand_rpms.push(scanned[sci])
+                sci += 1u64
+            }
+            sort_f64_vec(mut cand_rpms)
+
+            let ci = 0u64
+            while ci < cand_rpms.len() {
+                let crit_rpm = cand_rpms[ci]
+                if crit_rpm > 0.0 && crit_rpm <= search_max_rpm {
+                    let already_found = for c in critical_speeds {
+                        if c.mode_number == mode_num && c.whirl == whirl && c.excitation_order == order && (c.critical_rpm - crit_rpm).abs() < 0.5 {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !already_found {
+                        match RotorSi.eval_point(rotor, crit_rpm) {
+                            Result.Err(_) => {
+                                resonance_search_complete = false
+                            }
+                            Result.Ok(pt) => {
+                                let branch_hz = branch_freq(pt, b_idx)
+                                let exc_hz = ord_f * crit_rpm / 60.0
+                                let res_hz = (branch_hz - exc_hz).abs()
+                                let res_tol = (exc_hz * 1e-3).max(0.05)
+                                if res_hz <= res_tol {
+                                    if res_hz > resonance_residual_max_hz {
+                                        resonance_residual_max_hz = res_hz
+                                    }
+                                    let aidx = 0u64
+                                    while aidx < analytical_rpms.len() {
+                                        let a_rpm = analytical_rpms[aidx]
+                                        if (a_rpm - crit_rpm).abs() <= (a_rpm * 1e-3).max(0.5) {
+                                            matched_analytical[aidx] = true
+                                        }
+                                        aidx += 1u64
+                                    }
+                                    let sep_pct = ((crit_rpm - cfg.operating_rpm).abs() / cfg.operating_rpm) * 100.0
+                                    critical_speeds.push(CriticalSpeedCrossing {
+                                        mode_number: mode_num,
+                                        whirl: whirl,
+                                        excitation_order: order,
+                                        critical_rpm: crit_rpm,
+                                        frequency_hz: exc_hz,
+                                        separation_from_operating_pct: sep_pct,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                ci += 1u64
+            }
+            b_idx += 1u64
+        }
+
+        let any_unmatched = for m in matched_analytical {
+            if !m {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_unmatched {
+            resonance_search_complete = false
+            search_warnings.push("Analytische kritische Drehzahl fuer Ordnung ${order}X konnte keinem Eigenfrequenz-Ast zugeordnet werden (NOT_VERIFIED).")
+        }
+        oi += 1u64
+    }
+    critical_speeds.sort_by(|a, b| cmp_f64_asc(a.critical_rpm, b.critical_rpm))
+
+    // Exact modal damping & coupled 4-DOF complex synchronous 1X unbalance orbit response
+    let pi = std.f64.PI
+    let zeta = cfg.bearing_damping_ratio
+    let damp_root = (1.0 - zeta * zeta).max(1e-6).sqrt()
+    let logarithmic_decrement = (2.0 * pi * zeta) / damp_root
+    let amplification_factor_q: Option<f64> = if zeta > 1e-9 {
+        .Some(1.0 / (2.0 * zeta))
+    } else {
+        .None
+    }
+    let damped_mode1_forward_hz = operating_point.mode1_forward_hz * damp_root
+
+    let is_exact_undamped_1x_resonance = if zeta <= 1e-9 && cfg.residual_unbalance_g_mm > 0.0 {
+        for c in critical_speeds {
+            if c.excitation_order == 1u32
+                && c.separation_from_operating_pct < 0.05
+                && (!RotorSi.is_isotropic(rotor) || c.whirl == WhirlDirection.Forward)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let omega_op = 2.0 * pi * cfg.operating_rpm / 60.0
+    let omega1_ref = match RotorSi.solve_whirl_pair(rotor, 0.0, 1.0) {
+        Result.Ok(pair) => pair.0,
+        Result.Err(err) => return make_invalid_campbell_report(cfg, err),
+    }
+    let u_kg_m = cfg.residual_unbalance_g_mm * 1.0e-6
+    let (
+        orbit_singular_resonance,
+        synchronous_orbit_amplitude_um,
+        synchronous_orbit_minor_um,
+        synchronous_orbit_backward_whirl,
+    ) = match RotorSi.solve_coupled_synchronous_orbit(
+        rotor,
+        omega_op,
+        zeta,
+        u_kg_m,
+        omega1_ref,
+        is_exact_undamped_1x_resonance,
+    ) {
+        CoupledOrbitResult.ZeroUnbalance => (false, Option<f64>.Some(0.0), Option<f64>.Some(0.0), false),
+        CoupledOrbitResult.SingularResonance => (true, Option<f64>.None, Option<f64>.None, false),
+        CoupledOrbitResult.Elliptical { major_um, minor_um, backward_whirl } => (
+            false,
+            Option<f64>.Some(major_um),
+            Option<f64>.Some(minor_um),
+            backward_whirl,
+        ),
+    }
+
+    let first_1x_forward_critical_rpm: Option<f64> = for c in critical_speeds {
+        if c.excitation_order == 1u32 && c.whirl == WhirlDirection.Forward {
+            break .Some(c.critical_rpm)
+        }
+    } else {
+        .None
+    }
+
+    // Nearest crossing (NEVER fabricate 100% separation margin when none exists in window!)
+    let nearest_idx_opt: Option<u64> = if critical_speeds.len() == 0u64 {
+        .None
+    } else {
+        let best_i = 0u64
+        let best_sep = critical_speeds[0u64].separation_from_operating_pct
+        let ni = 1u64
+        while ni < critical_speeds.len() {
+            let s = critical_speeds[ni].separation_from_operating_pct
+            if s < best_sep {
+                best_sep = s
+                best_i = ni
+            }
+            ni += 1u64
+        }
+        .Some(best_i)
+    }
+
+    let (nearest_critical_rpm, separation_margin_pct): (Option<f64>, Option<f64>) = match nearest_idx_opt {
+        .Some(idx) => (
+            .Some(critical_speeds[idx].critical_rpm),
+            .Some(critical_speeds[idx].separation_from_operating_pct),
+        ),
+        .None => (.None, .None),
+    }
+    let verified_clearance_above_op_pct = ((search_max_rpm - cfg.operating_rpm) / cfg.operating_rpm * 100.0).max(0.0)
+
+    let margin_ok = !orbit_singular_resonance && match separation_margin_pct {
+        .Some(sm) => sm >= cfg.min_separation_margin_pct,
+        .None => verified_clearance_above_op_pct >= cfg.min_separation_margin_pct,
+    }
+    let (status, passed) = if !resonance_search_complete {
+        (CampbellStatus.NotVerified, false)
+    } else if margin_ok {
+        (CampbellStatus.Pass, true)
+    } else {
+        (CampbellStatus.Fail, false)
+    }
+    let resonance_search_method = if RotorSi.is_isotropic(rotor) {
+        "ClosedFormQuadratic+ResidualVerified+BidirectionalScan"
+    } else {
+        "ScaledRolleQuartic+SturmTheoremCertified+BidirectionalScan"
+    }
+
+    let warnings = search_warnings
+    if orbit_singular_resonance {
+        let op_s = cad_core.sha256.fmt_f64_fixed(cfg.operating_rpm, 0u64)
+        let z_s = cad_core.sha256.fmt_f64_fixed(zeta, 4u64)
+        warnings.push("SINGULAERE RESONANZ bei ${op_s} rpm (ungedaempft, zeta=${z_s}): Stationaeres lineares Modell ist mathematisch singulaer — keine endliche Orbit-Amplitude berechenbar.")
+    }
+    match nearest_idx_opt {
+        .Some(idx) => {
+            let c = critical_speeds[idx]
+            if c.separation_from_operating_pct < cfg.min_separation_margin_pct {
+                let dir_lbl = match c.whirl {
+                    WhirlDirection.Forward => "Vorwaerts-Gleichlauf",
+                    WhirlDirection.Backward => "Rueckwaerts-Gegenlauf",
+                }
+                let op_s = cad_core.sha256.fmt_f64_fixed(cfg.operating_rpm, 0u64)
+                let cr_s = cad_core.sha256.fmt_f64_fixed(c.critical_rpm, 0u64)
+                let fr_s = cad_core.sha256.fmt_f64_fixed(c.frequency_hz, 1u64)
+                let sep_s = cad_core.sha256.fmt_f64_fixed(c.separation_from_operating_pct, 1u64)
+                let min_s = cad_core.sha256.fmt_f64_fixed(cfg.min_separation_margin_pct, 1u64)
+                let mn = c.mode_number
+                let eo = c.excitation_order
+                warnings.push("Kritische Resonanznaehe bei ${op_s} rpm: Mode ${mn} (${dir_lbl}, ${eo}X) liegt bei ${cr_s} rpm (${fr_s} Hz) -> Abstand ${sep_s}% < ${min_s}%.")
+            }
+        }
+        .None => {
+            let sm_s = cad_core.sha256.fmt_f64_fixed(search_max_rpm, 0u64)
+            let cl_s = cad_core.sha256.fmt_f64_fixed(verified_clearance_above_op_pct, 1u64)
+            warnings.push("Keine Resonanzkreuzung im Suchbereich 0..${sm_s} rpm gefunden (Abstand zum Suchfensterende >=${cl_s}%; Sicherheitsabstand nicht erfunden).")
+        }
+    }
+
+    let gyro_ratio = ip_kg_m2 / it_kg_m2
+    let margin_txt = match separation_margin_pct {
+        .Some(sm) => {
+            let sm_s = cad_core.sha256.fmt_f64_fixed(sm, 1u64)
+            "${sm_s}%"
+        }
+        .None => {
+            let smax_s = cad_core.sha256.fmt_f64_fixed(search_max_rpm, 0u64)
+            "keine Kreuzung <= ${smax_s} rpm"
+        }
+    }
+    let st_lbl = match status {
+        CampbellStatus.Pass => "PASS",
+        CampbellStatus.Fail => "FAIL",
+        CampbellStatus.NotVerified => "NOT_VERIFIED",
+    }
+    let m_s = cad_core.sha256.fmt_f64_fixed(rotor_mass_kg, 2u64)
+    let gr_s = cad_core.sha256.fmt_f64_fixed(gyro_ratio, 2u64)
+    let f10_s = cad_core.sha256.fmt_f64_fixed(static_pt.mode1_forward_hz, 1u64)
+    let bwd_s = cad_core.sha256.fmt_f64_fixed(operating_point.mode1_backward_hz, 1u64)
+    let fwd_s = cad_core.sha256.fmt_f64_fixed(operating_point.mode1_forward_hz, 1u64)
+    let op_s = cad_core.sha256.fmt_f64_fixed(cfg.operating_rpm, 0u64)
+    let n_crit = critical_speeds.len()
+    let min_s = cad_core.sha256.fmt_f64_fixed(cfg.min_separation_margin_pct, 0u64)
+    let summary_de =
+        "${st_lbl}: m=${m_s} kg, I_p/I_t=${gr_s}, f_1(0)=${f10_s} Hz -> [${bwd_s} BWD / ${fwd_s} FWD Hz bei ${op_s} rpm], ${n_crit} kritische Kreuzung(en), Sicherheitsabstand=${margin_txt} (Soll >= ${min_s}%)."
+
+    CampbellReport {
+        status: status,
+        passed: passed,
+        rotor_mass_kg: rotor_mass_kg,
+        polar_inertia_kg_m2: ip_kg_m2,
+        transverse_inertia_kg_m2: it_kg_m2,
+        gyroscopic_ratio_ip_over_it: gyro_ratio,
+        static_mode1_hz: static_pt.mode1_forward_hz,
+        static_mode2_hz: static_pt.mode2_forward_hz,
+        operating_rpm: cfg.operating_rpm,
+        operating_point: operating_point,
+        first_1x_forward_critical_rpm: first_1x_forward_critical_rpm,
+        nearest_critical_rpm: nearest_critical_rpm,
+        separation_margin_pct: separation_margin_pct,
+        search_max_rpm: search_max_rpm,
+        verified_clearance_above_op_pct: verified_clearance_above_op_pct,
+        min_separation_margin_pct: cfg.min_separation_margin_pct,
+        bearing_damping_ratio: zeta,
+        logarithmic_decrement: logarithmic_decrement,
+        amplification_factor_q: amplification_factor_q,
+        damped_mode1_forward_hz: damped_mode1_forward_hz,
+        anisotropic_minor_static_mode1_hz: anisotropic_minor_static_mode1_hz,
+        orbit_singular_resonance: orbit_singular_resonance,
+        synchronous_orbit_amplitude_um: synchronous_orbit_amplitude_um,
+        synchronous_orbit_minor_um: synchronous_orbit_minor_um,
+        synchronous_orbit_backward_whirl: synchronous_orbit_backward_whirl,
+        resonance_search_complete: resonance_search_complete,
+        resonance_search_method: resonance_search_method,
+        resonance_residual_max_hz: resonance_residual_max_hz,
+        critical_speeds: critical_speeds,
+        speed_points: speed_points,
+        warnings: warnings,
+        summary_de: summary_de,
+    }
+}

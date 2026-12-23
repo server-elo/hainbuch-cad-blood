@@ -1,0 +1,191 @@
+namespace cad_core.evidence_workholding_tests
+
+// Exhaustive parity tests for Engineering Evidence Graph & Multi-Fidelity Workholding Optimizer
+// mirroring every test invariant in Rust `evidence.rs` and `workholding.rs`.
+
+test "evidence_graph_incremental_reuse_invalidation_and_policy_hmac_security" {
+    let sym_params = cad_core.workholding.WorkholdingCandidateParams {
+        candidate_id: "SYM01",
+        outer_diameter_mm: 96.0,
+        body_length_mm: 52.0,
+        bore_diameter_mm: 44.0,
+        wedge_angle_deg: 15.0,
+        axial_draw_force_kn: 42.0,
+        overhang_mm: 45.0,
+        bolt_circle_dia_mm: 70.0,
+        bolt_circle_hole_count: 6u64,
+        bolt_hole_dia_mm: 8.4,
+    }
+    let snap = cad_core.workholding.build_workholding_geometry_snapshot(
+        sym_params,
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+    )
+    let sc = cad_core.engineering.EngineeringScenario.default()
+
+    let g = cad_core.evidence.EngineeringEvidenceGraph.build(snap, sc)
+    assert g.overall_verdict == cad_core.engineering.VerificationVerdict.Pass
+    assert g.release_allowed
+    assert std.bytes.of_str(g.graph_certificate_sha256).len() == 64u64
+    assert g.nodes.len() == 12u64
+    assert cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_integrity(g)
+    let cert_initial = g.graph_certificate_sha256.clone()
+
+    // 1. Zero-change refresh MUST reuse ALL 6 analysis + gate nodes
+    let r_noop = cad_core.evidence.EngineeringEvidenceGraph.refresh_incremental(mut g, snap, sc)
+    assert r_noop.changed_roots.is_empty()
+    assert r_noop.recomputed_ids.is_empty()
+    assert r_noop.reused_ids.len() == 6u64
+    assert g.graph_certificate_sha256 == cert_initial
+
+    // 2. Thermal-only change (+20K -> +45K) MUST reuse wall_thickness, balancing, rotordynamics
+    //    and recompute ONLY clamping, monte_carlo, release_gate!
+    sc.delta_temp_k = cad_core.engineering.TemperatureDeltaK.new(45.0)
+    let r_temp = cad_core.evidence.EngineeringEvidenceGraph.refresh_incremental(mut g, snap, sc)
+    assert r_temp.changed_roots.len() == 1u64
+    assert r_temp.changed_roots[0u64] == cad_core.evidence.NODE_THERMAL
+    let reused_wt = for x in r_temp.reused_ids {
+        if x == cad_core.evidence.NODE_WALL_THICKNESS { break true }
+    } else { false }
+    let reused_bal = for x in r_temp.reused_ids {
+        if x == cad_core.evidence.NODE_BALANCING { break true }
+    } else { false }
+    let recomp_clamp = for x in r_temp.recomputed_ids {
+        if x == cad_core.evidence.NODE_CLAMPING { break true }
+    } else { false }
+    assert reused_wt && reused_bal && recomp_clamp
+    assert g.graph_certificate_sha256 != cert_initial
+
+    // 3. Concept policy passes, safety-critical production policy blocks software-only evidence!
+    let concept = cad_core.evidence.EngineeringEvidenceGraph.evaluate_policy(
+        g,
+        cad_core.evidence.ValidationPolicy.concept_design(),
+    )
+    assert concept.compliant
+
+    let prod_before = cad_core.evidence.EngineeringEvidenceGraph.evaluate_policy(
+        g,
+        cad_core.evidence.ValidationPolicy.safety_critical_production(),
+    )
+    assert !prod_before.compliant
+
+    // 4. Physical validation sign-off upgrades clamping, balancing, and Monte-Carlo
+    cad_core.evidence.EngineeringEvidenceGraph.record_physical_validation(
+        mut g,
+        cad_core.evidence.PhysicalValidationInput {
+            node_id: cad_core.evidence.NODE_CLAMPING,
+            test_report_ref: "DIN6386-RIG-2026-041",
+            measured_uncertainty: Option<f64>.Some(120.0),
+            unit: Option<str>.Some("N"),
+            passed_physical_test: true,
+        },
+    )?
+    cad_core.evidence.EngineeringEvidenceGraph.record_physical_validation(
+        mut g,
+        cad_core.evidence.PhysicalValidationInput {
+            node_id: cad_core.evidence.NODE_BALANCING,
+            test_report_ref: "SCHENCK-ISO21940-2026-041",
+            measured_uncertainty: Option<f64>.Some(0.05),
+            unit: Option<str>.Some("mm/s"),
+            passed_physical_test: true,
+        },
+    )?
+    cad_core.evidence.EngineeringEvidenceGraph.record_physical_validation(
+        mut g,
+        cad_core.evidence.PhysicalValidationInput {
+            node_id: cad_core.evidence.NODE_MONTE_CARLO,
+            test_report_ref: "ZEISS-CMM-LOT-2026-041",
+            measured_uncertainty: Option<f64>.Some(0.8),
+            unit: Option<str>.Some("um"),
+            passed_physical_test: true,
+        },
+    )?
+    assert cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_integrity(g)
+    let prod_after = cad_core.evidence.EngineeringEvidenceGraph.evaluate_policy(
+        g,
+        cad_core.evidence.ValidationPolicy.safety_critical_production(),
+    )
+    assert prod_after.compliant
+
+    // 5. HMAC-SHA256 signing catches even forged re-hashed tampering!
+    let secret = std.bytes.of_str("hainbuch-qa-test-signing-key-2026")
+    let wrong = std.bytes.of_str("wrong-secret-key-2026")
+    let _ = cad_core.evidence.EngineeringEvidenceGraph.sign_certificate_hmac(mut g, "QA-LAB-01", secret)?
+    assert cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_signature(g, secret)
+    assert !cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_signature(g, wrong)
+
+    let forged = g.clone()
+    forged.release_allowed = !forged.release_allowed
+    assert !cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_integrity(forged)
+    forged.graph_certificate_sha256 = cad_core.evidence.EngineeringEvidenceGraph.compute_certificate_sha256(forged)
+    assert cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_integrity(forged)
+    assert !cad_core.evidence.EngineeringEvidenceGraph.verify_certificate_signature(forged, secret)
+
+    // 6. FIX-03 Strict Invariant: positive physical report NEVER erases SolverError!
+    let err_g = g.clone()
+    match err_g.nodes.lookup_str(cad_core.evidence.NODE_CLAMPING) {
+        .Some(cn) => {
+            let cn2 = cn.clone()
+            cn2.solver_verdict = cad_core.engineering.VerificationVerdict.SolverError
+            cn2.verdict = cad_core.engineering.VerificationVerdict.SolverError
+            cn2.status = cad_core.evidence.EvidenceStatus.SolverError
+            err_g.nodes.insert(cad_core.evidence.NODE_CLAMPING.clone(), move cn2)
+        }
+        .None => {}
+    }
+    cad_core.evidence.EngineeringEvidenceGraph.recompute_certificate(mut err_g)
+    cad_core.evidence.EngineeringEvidenceGraph.record_physical_validation(
+        mut err_g,
+        cad_core.evidence.PhysicalValidationInput {
+            node_id: cad_core.evidence.NODE_CLAMPING,
+            test_report_ref: "DIN6386-OVERRIDE-ATTEMPT",
+            measured_uncertainty: Option<f64>.Some(50.0),
+            unit: Option<str>.Some("N"),
+            passed_physical_test: true,
+        },
+    )?
+    let dec = cad_core.evidence.EngineeringEvidenceGraph.evaluate_release(
+        err_g,
+        cad_core.evidence.ValidationPolicy.concept_design(),
+    )
+    assert !dec.release_allowed
+    assert dec.verdict == cad_core.engineering.VerificationVerdict.SolverError
+}
+
+test "workholding_multi_fidelity_optimizer_4corner_al_in_steel_and_pareto_frontier" {
+    let req = cad_core.workholding.WorkholdingRequirements.default()
+    let rep = cad_core.workholding.optimize_workholding_system(req)?
+    assert rep.stage1_generated == 144u64
+    assert rep.stage1_passed_geometry > 0u64
+    assert rep.stage2_passed_physics > 0u64
+    assert rep.stage3_brep_evaluated > 0u64
+    assert rep.stage3_verified_count >= 1u64
+    assert !rep.pareto_frontier_ids.is_empty()
+    assert !rep.summary_de.contains("{")
+
+    let best = rep.finalists[0u64].clone()
+    assert best.release_allowed
+    assert best.exact_mass_kg <= req.max_mass_kg
+    assert best.radial_clamping_force_kn >= req.min_clamping_force_kn
+    assert best.min_wall_thickness_mm >= req.min_wall_thickness_mm.value
+    assert best.worst_case_grip_sf >= 1.25 && best.worst_case_grip_sf <= best.conservative_grip_sf + 1e-6
+    assert best.is_pareto_optimal
+    assert std.bytes.of_str(best.evidence_graph.graph_certificate_sha256).len() == 64u64
+
+    // FIX-06 Regression: Aluminum workpiece in Steel chuck -> -15K cold corner MUST govern!
+    let al_req = cad_core.workholding.WorkholdingRequirements.default()
+    al_req.workpiece_material = cad_core.materials.MaterialKind.Aluminum6061
+    al_req.chuck_material = cad_core.materials.MaterialKind.AlloySteel42CrMo4
+    al_req.delta_temp_k = cad_core.engineering.TemperatureDeltaK.new(0.0)
+    al_req.max_brep_finalists = 2u64
+    let al_rep = cad_core.workholding.optimize_workholding_system(al_req)?
+    assert al_rep.stage3_verified_count >= 1u64
+    assert al_rep.finalists[0u64].worst_case_corner_label.contains("-15K")
+
+    // Exceeding manufacturer speed ceiling MUST immediately reject with 0 verified finalists
+    let unsafe_req = cad_core.workholding.WorkholdingRequirements.default()
+    unsafe_req.operating_rpm = cad_core.engineering.Rpm.new(12_000.0)
+    unsafe_req.manufacturer_max_rpm = cad_core.engineering.Rpm.new(10_000.0)
+    let rejected = cad_core.workholding.optimize_workholding_system(unsafe_req)?
+    assert rejected.stage3_verified_count == 0u64
+    assert rejected.best_candidate_id.is_none()
+}

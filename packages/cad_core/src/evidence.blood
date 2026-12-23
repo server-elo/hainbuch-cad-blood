@@ -1,0 +1,2400 @@
+namespace cad_core.evidence
+
+// Engineering Evidence Graph — Strict Input Provenance, Dependency Invalidation & Release Gates.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/evidence.rs`):
+// - 12-node provenance DAG (6 root inputs + 5 analysis nodes + 1 release gate)
+// - Transitive staleness propagation (`invalidate_nodes`) leaving unaffected branches intact
+// - Incremental refresh (`refresh_incremental`) reusing valid unaffected nodes & artifacts
+// - Append-only SHA-256 hash-chained `physical_validation_history` with PASS-after-FAIL conflict detection
+// - Preserved `solver_verdict` invariant (positive physical report NEVER erases `SolverError` or `Fail`)
+// - Canonical SHA-256 certificate + RFC 2104 HMAC-SHA256 signing & constant-time verification
+// - Governance `ValidationPolicy` presets (`concept_design`, `industrial_release`,
+//   `safety_critical_production`, `digital_twin_release`) & unified `evaluate_release_with_key`.
+
+pub const NODE_GEOMETRY: str = "input.geometry_brep"
+pub const NODE_MATERIAL: str = "input.material_spec"
+pub const NODE_THERMAL: str = "input.scenario_thermal"
+pub const NODE_KINEMATICS: str = "input.scenario_kinematics"
+pub const NODE_CLAMPING_LOADS: str = "input.scenario_clamping_loads"
+pub const NODE_REQUIREMENTS: str = "input.scenario_requirements"
+
+pub const NODE_WALL_THICKNESS: str = "analysis.wall_thickness"
+pub const NODE_BALANCING: str = "analysis.balancing_2plane"
+pub const NODE_ROTORDYNAMICS: str = "analysis.rotordynamics_campbell"
+pub const NODE_CLAMPING: str = "analysis.clamping_envelope"
+pub const NODE_MONTE_CARLO: str = "analysis.tolerance_monte_carlo_3d"
+pub const NODE_RELEASE_GATE: str = "gate.workholding_release"
+
+pub const HAINBUCH_ENGINE_VERSION: str = "19.0.1-blood"
+
+/// Stable hierarchical identifier for an evidence node inside an `EngineeringEvidenceGraph`.
+@derive(std.Eq, std.Json)
+pub struct EvidenceId {
+    pub id: str,
+}
+
+pub fn EvidenceId.new(id: str) -> EvidenceId {
+    EvidenceId { id: id.clone() }
+}
+
+/// Identifies the exact solver/engine implementation and version that produced an evidence node.
+@derive(std.Eq, std.Json)
+pub struct SolverIdentity {
+    pub name: str,
+    pub engine_version: str,
+    pub method: str,
+}
+
+/// Quantified uncertainty budget attached to an engineering evidence record.
+@derive(std.Json)
+pub struct UncertaintyBudget {
+    pub expanded_uncertainty: Option<f64>,
+    pub unit: str,
+    pub coverage_factor_k: f64,
+    pub sources: Vec<str>,
+}
+
+/// Explicit modeling assumption documented alongside an evidence record.
+@derive(std.Eq, std.Json)
+pub struct ModelAssumption {
+    pub id: str,
+    pub description: str,
+    pub conservative: bool,
+}
+
+/// Distinguishes the evidentiary rigor backing a computed engineering result.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ValidationLevel {
+    AnalyticalEstimate,
+    NumericalSimulation,
+    IndependentlyBenchmarked,
+    PhysicallyValidated,
+}
+
+pub fn ValidationLevel.rank(v: ValidationLevel) -> u64 {
+    match v {
+        ValidationLevel.AnalyticalEstimate => 0u64,
+        ValidationLevel.NumericalSimulation => 1u64,
+        ValidationLevel.IndependentlyBenchmarked => 2u64,
+        ValidationLevel.PhysicallyValidated => 3u64,
+    }
+}
+
+pub fn ValidationLevel.label(v: ValidationLevel) -> str {
+    match v {
+        ValidationLevel.AnalyticalEstimate => "AnalyticalEstimate",
+        ValidationLevel.NumericalSimulation => "NumericalSimulation",
+        ValidationLevel.IndependentlyBenchmarked => "IndependentlyBenchmarked",
+        ValidationLevel.PhysicallyValidated => "PhysicallyValidated",
+    }
+}
+
+pub fn ValidationLevel.min_of(a: ValidationLevel, b: ValidationLevel) -> ValidationLevel {
+    if ValidationLevel.rank(a) <= ValidationLevel.rank(b) { a } else { b }
+}
+
+pub fn ValidationLevel.max_of(a: ValidationLevel, b: ValidationLevel) -> ValidationLevel {
+    if ValidationLevel.rank(a) >= ValidationLevel.rank(b) { a } else { b }
+}
+
+/// Lifecycle state of an evidence node in the dependency graph.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum EvidenceStatus {
+    Valid,
+    Stale,
+    NotVerified,
+    Failed,
+    SolverError,
+}
+
+pub fn EvidenceStatus.label(s: EvidenceStatus) -> str {
+    match s {
+        EvidenceStatus.Valid => "Valid",
+        EvidenceStatus.Stale => "Stale",
+        EvidenceStatus.NotVerified => "NotVerified",
+        EvidenceStatus.Failed => "Failed",
+        EvidenceStatus.SolverError => "SolverError",
+    }
+}
+
+/// Wall thickness evaluation report attached to `NODE_WALL_THICKNESS`.
+@derive(std.Json)
+pub struct WallThicknessEvidenceReport {
+    pub min_thickness_mm: f64,
+    pub required_min_mm: f64,
+    pub uncertainty_mm: f64,
+    pub area_coverage_pct: f64,
+    pub sampling_coverage_pct: f64,
+    pub verdict: cad_core.engineering.VerificationVerdict,
+    pub summary_de: str,
+}
+
+/// Typed, provenance-carrying engineering evidence record.
+@derive(std.Json)
+pub struct EngineeringEvidence<T> {
+    pub id: EvidenceId,
+    pub result: T,
+    pub input_hash: cad_core.sha256.ContentHash,
+    pub model_hash: cad_core.sha256.ContentHash,
+    pub solver: SolverIdentity,
+    pub dependencies: Vec<EvidenceId>,
+    pub uncertainty: UncertaintyBudget,
+    pub assumptions: Vec<ModelAssumption>,
+    pub validation: ValidationLevel,
+    pub status: EvidenceStatus,
+    pub verdict: cad_core.engineering.VerificationVerdict,
+    pub summary_de: str,
+}
+
+/// Immutable physical test-rig evidence attached alongside a simulation node.
+@derive(std.Json)
+pub struct PhysicalValidationRecord {
+    pub sequence: u64,
+    pub prev_record_sha256: Option<str>,
+    pub test_report_ref: str,
+    pub passed_physical_test: bool,
+    pub measured_uncertainty: Option<f64>,
+    pub unit: str,
+    pub bound_input_hash: cad_core.sha256.ContentHash,
+}
+
+/// Input request for `EngineeringEvidenceGraph.record_physical_validation`.
+@derive(std.Json)
+pub struct PhysicalValidationInput {
+    pub node_id: str,
+    pub test_report_ref: str,
+    pub measured_uncertainty: Option<f64>,
+    pub unit: Option<str>,
+    pub passed_physical_test: bool,
+}
+
+/// Cryptographic manifest entry binding one stored artifact into `graph_certificate_sha256`.
+@derive(std.Eq, std.Json)
+pub struct ArtifactManifestEntry {
+    pub node_id: str,
+    pub input_hash: cad_core.sha256.ContentHash,
+    pub output_hash: cad_core.sha256.ContentHash,
+    pub solver_name: str,
+    pub solver_version: str,
+    pub status: EvidenceStatus,
+}
+
+/// Serializable summary of one node inside `EngineeringEvidenceGraph`.
+@derive(std.Json)
+pub struct EvidenceNodeRecord {
+    pub id: EvidenceId,
+    pub input_hash: cad_core.sha256.ContentHash,
+    pub model_hash: cad_core.sha256.ContentHash,
+    pub solver: SolverIdentity,
+    pub dependencies: Vec<EvidenceId>,
+    pub uncertainty: UncertaintyBudget,
+    pub assumptions: Vec<ModelAssumption>,
+    pub validation: ValidationLevel,
+    pub status: EvidenceStatus,
+    pub solver_verdict: cad_core.engineering.VerificationVerdict,
+    pub verdict: cad_core.engineering.VerificationVerdict,
+    pub key_metrics: Map<str, f64>,
+    pub physical_validation: Option<PhysicalValidationRecord>,
+    pub physical_validation_history: Vec<PhysicalValidationRecord>,
+    pub summary_de: str,
+}
+
+/// Summary of an incremental graph refresh showing reused vs. recomputed nodes.
+@derive(std.Json)
+pub struct IncrementalRefreshReport {
+    pub changed_roots: Vec<str>,
+    pub invalidated_ids: Vec<str>,
+    pub reused_ids: Vec<str>,
+    pub recomputed_ids: Vec<str>,
+    pub overall_verdict: cad_core.engineering.VerificationVerdict,
+    pub release_allowed: bool,
+    pub graph_certificate_sha256: str,
+}
+
+/// Governance policy defining minimum evidentiary rigor, staleness, signing, and uncertainty rules.
+@derive(std.Json)
+pub struct ValidationPolicy {
+    pub name: str,
+    pub min_validation_level: ValidationLevel,
+    pub per_node_min_level: Map<str, ValidationLevel>,
+    pub require_all_pass: bool,
+    pub forbid_stale: bool,
+    pub require_valid_certificate: bool,
+    pub max_node_uncertainty: Map<str, f64>,
+    pub require_signed_certificate: bool,
+    pub require_manufacturer_spec: bool,
+}
+
+pub fn ValidationPolicy.concept_design() -> ValidationPolicy {
+    ValidationPolicy {
+        name: "concept_design",
+        min_validation_level: ValidationLevel.AnalyticalEstimate,
+        per_node_min_level: Map.new(),
+        require_all_pass: true,
+        forbid_stale: true,
+        require_valid_certificate: true,
+        max_node_uncertainty: Map.new(),
+        require_signed_certificate: false,
+        require_manufacturer_spec: false,
+    }
+}
+
+pub fn ValidationPolicy.industrial_release() -> ValidationPolicy {
+    ValidationPolicy {
+        name: "industrial_release",
+        min_validation_level: ValidationLevel.IndependentlyBenchmarked,
+        per_node_min_level: Map.new(),
+        require_all_pass: true,
+        forbid_stale: true,
+        require_valid_certificate: true,
+        max_node_uncertainty: Map.new(),
+        require_signed_certificate: false,
+        require_manufacturer_spec: false,
+    }
+}
+
+pub fn ValidationPolicy.safety_critical_production() -> ValidationPolicy {
+    let per_node: Map<str, ValidationLevel> = Map.new()
+    per_node.insert(NODE_CLAMPING.clone(), ValidationLevel.PhysicallyValidated)
+    per_node.insert(NODE_BALANCING.clone(), ValidationLevel.PhysicallyValidated)
+    ValidationPolicy {
+        name: "safety_critical_production",
+        min_validation_level: ValidationLevel.IndependentlyBenchmarked,
+        per_node_min_level: per_node,
+        require_all_pass: true,
+        forbid_stale: true,
+        require_valid_certificate: true,
+        max_node_uncertainty: Map.new(),
+        require_signed_certificate: false,
+        require_manufacturer_spec: false,
+    }
+}
+
+pub fn ValidationPolicy.digital_twin_release() -> ValidationPolicy {
+    ValidationPolicy {
+        name: "digital_twin_release",
+        min_validation_level: ValidationLevel.IndependentlyBenchmarked,
+        per_node_min_level: Map.new(),
+        require_all_pass: true,
+        forbid_stale: true,
+        require_valid_certificate: true,
+        max_node_uncertainty: Map.new(),
+        require_signed_certificate: true,
+        require_manufacturer_spec: true,
+    }
+}
+
+/// One concrete rule violation found when auditing an Evidence Graph against a `ValidationPolicy`.
+@derive(std.Eq, std.Json)
+pub struct PolicyViolation {
+    pub node_id: str,
+    pub code: str,
+    pub message_de: str,
+}
+
+/// Result of evaluating an Evidence Graph against a `ValidationPolicy`.
+@derive(std.Eq, std.Json)
+pub struct PolicyEvaluationReport {
+    pub policy_name: str,
+    pub compliant: bool,
+    pub certificate_intact: bool,
+    pub lowest_validation_level: ValidationLevel,
+    pub violations: Vec<PolicyViolation>,
+    pub summary_de: str,
+}
+
+/// Authoritative unified release decision produced by `evaluate_release_with_key`.
+@derive(std.Eq, std.Json)
+pub struct ReleaseDecision {
+    pub verdict: cad_core.engineering.VerificationVerdict,
+    pub release_allowed: bool,
+    pub policy_report: PolicyEvaluationReport,
+}
+
+/// Structured error returned by signing or physical validation recording operations.
+@derive(std.Eq, std.Json)
+pub struct EvidenceError {
+    pub message: str,
+}
+
+/// Snapshot of active solid geometry + mass/inertia + measured wall thickness feeding the Evidence Graph.
+@derive(std.Json)
+pub struct EvidenceGeometrySnapshot {
+    pub part_name: str,
+    pub material: cad_core.materials.MaterialKind,
+    pub geometry_fingerprint: str,
+    pub has_solid: bool,
+    pub mass_props: cad_core.materials.MassProperties,
+    pub inertia: cad_core.materials.InertiaTensor,
+    pub min_wall_mm: f64,
+    pub wall_uncertainty_mm: f64,
+    pub wall_area_coverage_pct: f64,
+    pub wall_sampling_coverage_pct: f64,
+    pub geometry_stale: bool,
+    pub blocked_feature_count: u64,
+}
+
+/// Cached typed payloads held alongside the provenance DAG for zero-recompute incremental reuse.
+@derive(std.Json)
+pub struct EvidenceArtifactStore {
+    pub wall_thickness: Option<EngineeringEvidence<WallThicknessEvidenceReport>>,
+    pub balancing: Option<EngineeringEvidence<cad_core.metrology.BalancingReport>>,
+    pub rotordynamics: Option<EngineeringEvidence<cad_core.rotordynamics.CampbellReport>>,
+    pub clamping: Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>,
+    pub monte_carlo_3d: Option<EngineeringEvidence<cad_core.metrology.MonteCarlo3DReport>>,
+}
+
+pub fn EvidenceArtifactStore.empty() -> EvidenceArtifactStore {
+    EvidenceArtifactStore {
+        wall_thickness: Option<EngineeringEvidence<WallThicknessEvidenceReport>>.None,
+        balancing: Option<EngineeringEvidence<cad_core.metrology.BalancingReport>>.None,
+        rotordynamics: Option<EngineeringEvidence<cad_core.rotordynamics.CampbellReport>>.None,
+        clamping: Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>.None,
+        monte_carlo_3d: Option<EngineeringEvidence<cad_core.metrology.MonteCarlo3DReport>>.None,
+    }
+}
+
+/// Full Engineering Evidence Graph tracking root inputs, analysis nodes, transitive staleness,
+/// uncertainty budgets, documented limitations, and cryptographic release-gate provenance.
+@derive(std.Json)
+pub struct EngineeringEvidenceGraph {
+    pub part_name: str,
+    pub model_hash: cad_core.sha256.ContentHash,
+    pub nodes: Map<str, EvidenceNodeRecord>,
+    pub overall_verdict: cad_core.engineering.VerificationVerdict,
+    pub release_allowed: bool,
+    pub limiting_factors: Vec<str>,
+    pub documented_limitations: Vec<str>,
+    pub graph_certificate_sha256: str,
+    pub certificate_hmac_sha256: Option<str>,
+    pub signature_key_id: Option<str>,
+    pub artifact_manifest: Map<str, ArtifactManifestEntry>,
+    pub manufacturer_spec: Option<cad_core.engineering.ManufacturerSpecBinding>,
+    pub artifacts: EvidenceArtifactStore,
+}
+
+struct RootHashes {
+    geometry: cad_core.sha256.ContentHash,
+    material: cad_core.sha256.ContentHash,
+    thermal: cad_core.sha256.ContentHash,
+    kinematics: cad_core.sha256.ContentHash,
+    clamping_loads: cad_core.sha256.ContentHash,
+    requirements: cad_core.sha256.ContentHash,
+}
+
+fn verdict_label(v: cad_core.engineering.VerificationVerdict) -> str {
+    match v {
+        cad_core.engineering.VerificationVerdict.Pass => "Pass",
+        cad_core.engineering.VerificationVerdict.Fail => "Fail",
+        cad_core.engineering.VerificationVerdict.NotVerified => "NotVerified",
+        cad_core.engineering.VerificationVerdict.SolverError => "SolverError",
+    }
+}
+
+fn verdict_to_status(v: cad_core.engineering.VerificationVerdict) -> EvidenceStatus {
+    match v {
+        cad_core.engineering.VerificationVerdict.Pass => EvidenceStatus.Valid,
+        cad_core.engineering.VerificationVerdict.Fail => EvidenceStatus.Failed,
+        cad_core.engineering.VerificationVerdict.NotVerified => EvidenceStatus.NotVerified,
+        cad_core.engineering.VerificationVerdict.SolverError => EvidenceStatus.SolverError,
+    }
+}
+
+fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > key {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+fn hash_f64(v: f64) -> str {
+    cad_core.sha256.fmt_f64_fixed(v, 9u64)
+}
+
+fn compute_root_hashes(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+) -> RootHashes {
+    let mp = snap.mass_props
+    let v_str = hash_f64((mp.volume_mm3 * 1e6).round())
+    let a_str = hash_f64((mp.surface_area_mm2 * 1e6).round())
+    let wall_str = hash_f64(snap.min_wall_mm)
+    let geom_s = "fp=${snap.geometry_fingerprint};solid=${snap.has_solid};v=${v_str};a=${a_str};w=${wall_str};stale=${snap.geometry_stale};blk=${snap.blocked_feature_count}"
+
+    let m = snap.material
+    let mat_name = cad_core.materials.MaterialKind.name(m)
+    let rho = hash_f64(cad_core.materials.MaterialKind.density_g_cm3(m))
+    let ym = hash_f64(cad_core.materials.MaterialKind.youngs_modulus_mpa(m))
+    let nu = hash_f64(cad_core.materials.MaterialKind.poissons_ratio(m))
+    let re = hash_f64(cad_core.materials.MaterialKind.yield_strength_mpa(m))
+    let cte = hash_f64(cad_core.materials.MaterialKind.thermal_expansion_per_k(m))
+    let mat_s = "m=${mat_name};rho=${rho};E=${ym};nu=${nu};Re=${re};cte=${cte}"
+
+    let dt = hash_f64(scenario.delta_temp_k.value)
+    let thermal_s = "dT=${dt}"
+
+    let rpm_s = hash_f64(scenario.operating_rpm.value)
+    let eff_max = match cad_core.engineering.EngineeringScenario.effective_manufacturer_max_rpm(scenario) {
+        .Some(r) => hash_f64(r),
+        .None => "none",
+    }
+    let spec_s = std.json.encode(scenario.manufacturer_spec)
+    let axis_s = std.json.encode(scenario.spin_axis)
+    let kb_s = hash_f64(scenario.bearing_stiffness_n_mm)
+    let oh_s = hash_f64(scenario.overhang.value)
+    let kin_s = "rpm=${rpm_s};max=${eff_max};spec=${spec_s};axis=${axis_s};kb=${kb_s};oh=${oh_s}"
+
+    let fdraw = hash_f64(scenario.axial_draw_force.value)
+    let cone = hash_f64(scenario.cone_half_angle_deg)
+    let torq = hash_f64(scenario.cutting_torque.value)
+    let fax = hash_f64(scenario.axial_cutting_force.value)
+    let wp_od = hash_f64(scenario.workpiece_od.value)
+    let wp_id = hash_f64(scenario.workpiece_id.value)
+    let wp_mat = cad_core.materials.MaterialKind.name(scenario.workpiece_material)
+    let wp_mu = hash_f64(scenario.workpiece_friction_mu)
+    let fric_u = hash_f64(scenario.friction_uncertainty_pct)
+    let loads_s = "f=${fdraw};cone=${cone};t=${torq};fax=${fax};od=${wp_od};id=${wp_id};wpm=${wp_mat};mu=${wp_mu};fu=${fric_u};spec=${spec_s}"
+
+    let mw = hash_f64(scenario.min_wall.value)
+    let tir = hash_f64(scenario.target_max_tir_um)
+    let req_s = "mw=${mw};tir=${tir}"
+
+    RootHashes {
+        geometry: cad_core.sha256.ContentHash.from_str(geom_s),
+        material: cad_core.sha256.ContentHash.from_str(mat_s),
+        thermal: cad_core.sha256.ContentHash.from_str(thermal_s),
+        kinematics: cad_core.sha256.ContentHash.from_str(kin_s),
+        clamping_loads: cad_core.sha256.ContentHash.from_str(loads_s),
+        requirements: cad_core.sha256.ContentHash.from_str(req_s),
+    }
+}
+
+fn combine_hashes(keys: [str], hashes: [cad_core.sha256.ContentHash]) -> cad_core.sha256.ContentHash {
+    let buf: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < keys.len() && i < hashes.len() {
+        buf.push_str(keys[i])
+        buf.push(61u8)
+        buf.push_str(hashes[i].hex)
+        buf.push(59u8)
+        i += 1u64
+    }
+    let s = std.bytes.Bytes.from_vec(move buf).into_str_lossy()
+    cad_core.sha256.ContentHash.from_str(s)
+}
+
+fn make_root_node(
+    id: str,
+    hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+    desc: str,
+) -> EvidenceNodeRecord {
+    EvidenceNodeRecord {
+        id: EvidenceId.new(id),
+        input_hash: hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: SolverIdentity {
+            name: "cad_core.input",
+            engine_version: HAINBUCH_ENGINE_VERSION,
+            method: "Canonical SHA-256 input fingerprint",
+        },
+        dependencies: Vec.new(),
+        uncertainty: UncertaintyBudget {
+            expanded_uncertainty: Option<f64>.None,
+            unit: "exact",
+            coverage_factor_k: 2.0,
+            sources: Vec.new(),
+        },
+        assumptions: Vec.new(),
+        validation: ValidationLevel.AnalyticalEstimate,
+        status: EvidenceStatus.Valid,
+        solver_verdict: cad_core.engineering.VerificationVerdict.Pass,
+        verdict: cad_core.engineering.VerificationVerdict.Pass,
+        key_metrics: Map.new(),
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: desc.clone(),
+    }
+}
+
+fn insert_manifest_entry<T: std.Json>(
+    mut manifest: Map<str, ArtifactManifestEntry>,
+    node_id: str,
+    art: EngineeringEvidence<T>,
+) {
+    let out_hash = cad_core.sha256.ContentHash.from_str(std.json.encode(art))
+    manifest.insert(
+        node_id.clone(),
+        ArtifactManifestEntry {
+            node_id: node_id.clone(),
+            input_hash: art.input_hash.clone(),
+            output_hash: out_hash,
+            solver_name: art.solver.name.clone(),
+            solver_version: art.solver.engine_version.clone(),
+            status: art.status,
+        },
+    )
+}
+
+fn compute_live_artifact_manifest(artifacts: EvidenceArtifactStore) -> Map<str, ArtifactManifestEntry> {
+    let manifest: Map<str, ArtifactManifestEntry> = Map.new()
+    match artifacts.wall_thickness {
+        .Some(a) => insert_manifest_entry(mut manifest, NODE_WALL_THICKNESS, a),
+        .None => {}
+    }
+    match artifacts.balancing {
+        .Some(a) => insert_manifest_entry(mut manifest, NODE_BALANCING, a),
+        .None => {}
+    }
+    match artifacts.rotordynamics {
+        .Some(a) => insert_manifest_entry(mut manifest, NODE_ROTORDYNAMICS, a),
+        .None => {}
+    }
+    match artifacts.clamping {
+        .Some(a) => insert_manifest_entry(mut manifest, NODE_CLAMPING, a),
+        .None => {}
+    }
+    match artifacts.monte_carlo_3d {
+        .Some(a) => insert_manifest_entry(mut manifest, NODE_MONTE_CARLO, a),
+        .None => {}
+    }
+    manifest
+}
+
+fn manifest_maps_equal(
+    a: Map<str, ArtifactManifestEntry>,
+    b: Map<str, ArtifactManifestEntry>,
+) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let keys = a.keys()
+    for k in keys {
+        let va = match a.lookup_str(k) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let vb = match b.lookup_str(k) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if va != vb {
+            return false
+        }
+    }
+    true
+}
+
+fn analysis_node_ids() -> [str; 5] {
+    [
+        NODE_WALL_THICKNESS,
+        NODE_BALANCING,
+        NODE_ROTORDYNAMICS,
+        NODE_CLAMPING,
+        NODE_MONTE_CARLO,
+    ]
+}
+
+fn serialize_node_canonical(rec: EvidenceNodeRecord) -> str {
+    let metric_keys = rec.key_metrics.keys()
+    sort_strings_asc(mut metric_keys)
+    let m_buf: Vec<u8> = Vec.new()
+    for mk in metric_keys {
+        let mv = rec.key_metrics.lookup_str(mk) ?? 0.0
+        let mvs = hash_f64(mv)
+        m_buf.push_str("${mk}=${mvs};")
+    }
+    let m_str = std.bytes.Bytes.from_vec(move m_buf).into_str_lossy()
+    let deps_s = std.json.encode(rec.dependencies)
+    let unc_s = std.json.encode(rec.uncertainty)
+    let asm_s = std.json.encode(rec.assumptions)
+    let pv_s = std.json.encode(rec.physical_validation)
+    let pvh_s = std.json.encode(rec.physical_validation_history)
+    let slv_s = std.json.encode(rec.solver)
+    let vl = ValidationLevel.label(rec.validation)
+    let st = EvidenceStatus.label(rec.status)
+    let sv = verdict_label(rec.solver_verdict)
+    let vv = verdict_label(rec.verdict)
+    "id=${rec.id.id}|ih=${rec.input_hash.hex}|mh=${rec.model_hash.hex}|slv=${slv_s}|deps=${deps_s}|unc=${unc_s}|asm=${asm_s}|vl=${vl}|st=${st}|sv=${sv}|vv=${vv}|km=${m_str}|pv=${pv_s}|pvh=${pvh_s}|sum=${rec.summary_de}"
+}
+
+/// Builds canonical deterministic byte payload hashed by both SHA-256 integrity & HMAC-SHA256.
+fn canonical_certificate_payload_str(g: EngineeringEvidenceGraph) -> str {
+    let live_manifest = compute_live_artifact_manifest(g.artifacts)
+    let m_keys = live_manifest.keys()
+    sort_strings_asc(mut m_keys)
+    let mf_buf: Vec<u8> = Vec.new()
+    for mk in m_keys {
+        match live_manifest.lookup_str(mk) {
+            .Some(entry) => {
+                let es = std.json.encode(entry)
+                mf_buf.push_str("${mk}=${es};")
+            }
+            .None => {}
+        }
+    }
+    let mf_str = std.bytes.Bytes.from_vec(move mf_buf).into_str_lossy()
+
+    let n_keys = g.nodes.keys()
+    sort_strings_asc(mut n_keys)
+    let nd_buf: Vec<u8> = Vec.new()
+    for nk in n_keys {
+        match g.nodes.lookup_str(nk) {
+            .Some(rec) => {
+                let ns = serialize_node_canonical(rec)
+                nd_buf.push_str("[${nk}:${ns}]")
+            }
+            .None => {}
+        }
+    }
+    let nd_str = std.bytes.Bytes.from_vec(move nd_buf).into_str_lossy()
+
+    let ov = verdict_label(g.overall_verdict)
+    let lim_s = std.json.encode(g.limiting_factors)
+    let doc_s = std.json.encode(g.documented_limitations)
+    let spec_s = std.json.encode(g.manufacturer_spec)
+    "ver=${HAINBUCH_ENGINE_VERSION}|part=${g.part_name}|mh=${g.model_hash.hex}|ov=${ov}|rel=${g.release_allowed}|lim=${lim_s}|doc=${doc_s}|spec=${spec_s}|mf=${mf_str}|nodes=${nd_str}"
+}
+
+pub fn EngineeringEvidenceGraph.compute_certificate_sha256(g: EngineeringEvidenceGraph) -> str {
+    let payload = canonical_certificate_payload_str(g)
+    cad_core.sha256.sha256_hex(std.bytes.of_str(payload))
+}
+
+pub fn EngineeringEvidenceGraph.recompute_certificate(mut g: EngineeringEvidenceGraph) {
+    g.artifact_manifest = compute_live_artifact_manifest(g.artifacts)
+    let next = EngineeringEvidenceGraph.compute_certificate_sha256(g)
+    if next != g.graph_certificate_sha256 {
+        g.certificate_hmac_sha256 = Option<str>.None
+        g.signature_key_id = Option<str>.None
+    }
+    g.graph_certificate_sha256 = next
+}
+
+pub fn EngineeringEvidenceGraph.verify_certificate_integrity(g: EngineeringEvidenceGraph) -> bool {
+    let live_manifest = compute_live_artifact_manifest(g.artifacts)
+    std.bytes.of_str(g.graph_certificate_sha256).len() == 64u64
+        && manifest_maps_equal(g.artifact_manifest, live_manifest)
+        && g.graph_certificate_sha256 == EngineeringEvidenceGraph.compute_certificate_sha256(g)
+}
+
+/// Cryptographically seals the complete canonical evidence payload using RFC 2104 HMAC-SHA256.
+pub fn EngineeringEvidenceGraph.sign_certificate_hmac(
+    mut g: EngineeringEvidenceGraph,
+    key_id: str,
+    secret_key: [u8],
+) -> str fails { EvidenceError } {
+    let kid = key_id.trim()
+    if kid.is_empty() {
+        fail EvidenceError {
+            message: "signature key_id darf nicht leer sein.",
+        }
+    }
+    if secret_key.len() < 16u64 {
+        fail EvidenceError {
+            message: "Signaturschluessel muss mindestens 16 Bytes lang sein.",
+        }
+    }
+    EngineeringEvidenceGraph.recompute_certificate(mut g)
+    let payload = canonical_certificate_payload_str(g)
+    let signed_msg = "${kid}:${payload}"
+    let mac = cad_core.sha256.hmac_sha256_hex(secret_key, std.bytes.of_str(signed_msg))
+    g.signature_key_id = Option<str>.Some(kid.clone())
+    g.certificate_hmac_sha256 = Option<str>.Some(mac.clone())
+    mac
+}
+
+/// Verifies BOTH canonical SHA-256 integrity AND keyed HMAC-SHA256 authenticity in constant time.
+pub fn EngineeringEvidenceGraph.verify_certificate_signature(
+    g: EngineeringEvidenceGraph,
+    secret_key: [u8],
+) -> bool {
+    if !EngineeringEvidenceGraph.verify_certificate_integrity(g) {
+        return false
+    }
+    let kid = match g.signature_key_id {
+        .Some(k) => k.clone(),
+        .None => return false,
+    }
+    let stored_mac = match g.certificate_hmac_sha256 {
+        .Some(m) => m.clone(),
+        .None => return false,
+    }
+    let stored_bytes = std.bytes.of_str(stored_mac)
+    if stored_bytes.len() != 64u64 || secret_key.is_empty() {
+        return false
+    }
+    let payload = canonical_certificate_payload_str(g)
+    let signed_msg = "${kid}:${payload}"
+    let expected = cad_core.sha256.hmac_sha256_hex(secret_key, std.bytes.of_str(signed_msg))
+    let exp_bytes = std.bytes.of_str(expected)
+    if exp_bytes.len() != 64u64 {
+        return false
+    }
+    let diff = 0u8
+    let i = 0u64
+    while i < 64u64 {
+        diff = diff | (stored_bytes[i] ^ exp_bytes[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+/// Marks the given root/node IDs and ALL transitively dependent downstream nodes as `Stale`.
+pub fn EngineeringEvidenceGraph.invalidate_nodes(
+    mut g: EngineeringEvidenceGraph,
+    changed_ids: [str],
+) -> Vec<str> {
+    let rev_children: Map<str, Vec<str>> = Map.new()
+    let all_keys = g.nodes.keys()
+    for nid in all_keys {
+        match g.nodes.lookup_str(nid) {
+            .Some(rec) => {
+                for dep in rec.dependencies {
+                    let list = match rev_children.lookup_str(dep.id) {
+                        .Some(prev) => prev.clone(),
+                        .None => Vec.new(),
+                    }
+                    list.push(nid.clone())
+                    rev_children.insert(dep.id.clone(), move list)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = Vec.new()
+    for cid in changed_ids {
+        if g.nodes.contains_str(cid) && visited.insert(cid.clone()) {
+            queue.push(cid.clone())
+        }
+    }
+
+    let head = 0u64
+    while head < queue.len() {
+        let curr = queue[head].clone()
+        head += 1u64
+        match g.nodes.lookup_str(curr) {
+            .Some(rec) => {
+                let updated = rec.clone()
+                updated.status = EvidenceStatus.Stale
+                g.nodes.insert(curr.clone(), move updated)
+            }
+            .None => {}
+        }
+        match rev_children.lookup_str(curr) {
+            .Some(children) => {
+                for ch in children {
+                    if visited.insert(ch.clone()) {
+                        queue.push(ch.clone())
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if !visited.is_empty() {
+        g.release_allowed = false
+        g.overall_verdict = cad_core.engineering.VerificationVerdict.NotVerified
+        EngineeringEvidenceGraph.recompute_certificate(mut g)
+    }
+    let out = visited.items()
+    sort_strings_asc(mut out)
+    out
+}
+
+fn can_reuse_node(
+    g: EngineeringEvidenceGraph,
+    id: str,
+    expected_input: cad_core.sha256.ContentHash,
+) -> bool {
+    let rec = match g.nodes.lookup_str(id) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if rec.input_hash != expected_input || rec.status == EvidenceStatus.Stale {
+        return false
+    }
+    for d in rec.dependencies {
+        let dep_ok = match g.nodes.lookup_str(d.id) {
+            .Some(dn) => dn.status != EvidenceStatus.Stale,
+            .None => false,
+        }
+        if !dep_ok {
+            return false
+        }
+    }
+    true
+}
+
+fn insert_preserving_history(
+    mut g: EngineeringEvidenceGraph,
+    key: str,
+    move rec: EvidenceNodeRecord,
+) {
+    let final_rec = move rec
+    match g.nodes.lookup_str(key) {
+        .Some(prev) => {
+            final_rec.physical_validation_history = prev.physical_validation_history.clone()
+        }
+        .None => {}
+    }
+    g.nodes.insert(key.clone(), move final_rec)
+}
+
+fn compute_wall_thickness_node(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+    input_hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+) -> (EvidenceNodeRecord, Option<EngineeringEvidence<WallThicknessEvidenceReport>>) {
+    let deps: Vec<EvidenceId> = Vec.new()
+    deps.push(EvidenceId.new(NODE_GEOMETRY))
+    deps.push(EvidenceId.new(NODE_REQUIREMENTS))
+
+    let solver = SolverIdentity {
+        name: "cad_core.wall_thickness.analyze",
+        engine_version: HAINBUCH_ENGINE_VERSION,
+        method: "Analytical radial/chordal ligament + conservative ISO 14253-1 guard-band check",
+    }
+    let assumptions: Vec<ModelAssumption> = Vec.new()
+    assumptions.push(ModelAssumption {
+        id: "ASM-WT-COVERAGE",
+        description: "Globales PASS nur bei >=99% Stichproben-, >=80% Flaechenabdeckung und positivem Unsicherheits-Guard-Band.",
+        conservative: true,
+    })
+
+    if !snap.has_solid || !snap.min_wall_mm.is_finite() || snap.min_wall_mm <= 0.0 {
+        let srcs: Vec<str> = Vec.new()
+        srcs.push("Kein aktiver Koerper")
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId.new(NODE_WALL_THICKNESS),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver: solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: Option<f64>.None,
+                unit: "mm",
+                coverage_factor_k: 2.0,
+                sources: srcs,
+            },
+            assumptions: assumptions,
+            validation: ValidationLevel.IndependentlyBenchmarked,
+            status: EvidenceStatus.NotVerified,
+            solver_verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            key_metrics: Map.new(),
+            physical_validation: Option<PhysicalValidationRecord>.None,
+            physical_validation_history: Vec.new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger Koerper vorhanden.",
+        }
+        return (rec, Option<EngineeringEvidence<WallThicknessEvidenceReport>>.None)
+    }
+
+    let unc = if snap.wall_uncertainty_mm.is_finite() && snap.wall_uncertainty_mm >= 0.0 {
+        snap.wall_uncertainty_mm
+    } else {
+        0.02
+    }
+    let req_min = scenario.min_wall.value
+    let coverage_ok = snap.wall_sampling_coverage_pct >= 99.0 && snap.wall_area_coverage_pct >= 80.0
+    let verdict = if !coverage_ok {
+        cad_core.engineering.VerificationVerdict.NotVerified
+    } else {
+        cad_core.engineering.evaluate_lower_limit(snap.min_wall_mm, unc, req_min)
+    }
+    let status = verdict_to_status(verdict)
+    let vl = verdict_label(verdict)
+    let ms = cad_core.sha256.fmt_f64_fixed(snap.min_wall_mm, 2u64)
+    let rs = cad_core.sha256.fmt_f64_fixed(req_min, 2u64)
+    let us = cad_core.sha256.fmt_f64_fixed(unc, 3u64)
+    let summary = "${vl}: t_min=${ms} mm (Grenze >= ${rs} mm, U=${us} mm)"
+
+    let wt = WallThicknessEvidenceReport {
+        min_thickness_mm: snap.min_wall_mm,
+        required_min_mm: req_min,
+        uncertainty_mm: unc,
+        area_coverage_pct: snap.wall_area_coverage_pct,
+        sampling_coverage_pct: snap.wall_sampling_coverage_pct,
+        verdict: verdict,
+        summary_de: summary.clone(),
+    }
+
+    let srcs: Vec<str> = Vec.new()
+    srcs.push("Analytical ligament + B-Rep chordal tolerance")
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Option<f64>.Some(unc),
+        unit: "mm",
+        coverage_factor_k: 2.0,
+        sources: srcs,
+    }
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("min_thickness_mm", snap.min_wall_mm)
+    metrics.insert("uncertainty_mm", unc)
+    metrics.insert("area_coverage_pct", snap.wall_area_coverage_pct)
+    metrics.insert("sampling_coverage_pct", snap.wall_sampling_coverage_pct)
+
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId.new(NODE_WALL_THICKNESS),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        solver_verdict: verdict,
+        verdict: verdict,
+        key_metrics: metrics,
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: summary.clone(),
+    }
+    let art = EngineeringEvidence {
+        id: EvidenceId.new(NODE_WALL_THICKNESS),
+        result: wt,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver,
+        dependencies: deps,
+        uncertainty: uncertainty,
+        assumptions: assumptions,
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        verdict: verdict,
+        summary_de: summary,
+    }
+    (rec, Option<EngineeringEvidence<WallThicknessEvidenceReport>>.Some(art))
+}
+
+fn compute_balancing_node(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+    input_hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+) -> (EvidenceNodeRecord, Option<EngineeringEvidence<cad_core.metrology.BalancingReport>>) {
+    let deps: Vec<EvidenceId> = Vec.new()
+    deps.push(EvidenceId.new(NODE_GEOMETRY))
+    deps.push(EvidenceId.new(NODE_MATERIAL))
+    deps.push(EvidenceId.new(NODE_KINEMATICS))
+
+    let solver = SolverIdentity {
+        name: "cad_core.metrology.compute_balancing_report",
+        engine_version: HAINBUCH_ENGINE_VERSION,
+        method: "3x3 inertia tensor + ISO 21940-11 2-plane static & couple balance",
+    }
+    let assumptions: Vec<ModelAssumption> = Vec.new()
+    assumptions.push(ModelAssumption {
+        id: "ASM-BAL-RIGID",
+        description: "Starrer Rotor nach ISO 21940-11 bei homogener Werkstoffdichte.",
+        conservative: true,
+    })
+
+    if !snap.has_solid {
+        let srcs: Vec<str> = Vec.new()
+        srcs.push("Kein aktiver Koerper")
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId.new(NODE_BALANCING),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver: solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: Option<f64>.None,
+                unit: "mm/s",
+                coverage_factor_k: 2.0,
+                sources: srcs,
+            },
+            assumptions: assumptions,
+            validation: ValidationLevel.IndependentlyBenchmarked,
+            status: EvidenceStatus.NotVerified,
+            solver_verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            key_metrics: Map.new(),
+            physical_validation: Option<PhysicalValidationRecord>.None,
+            physical_validation_history: Vec.new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger Koerper vorhanden.",
+        }
+        return (rec, Option<EngineeringEvidence<cad_core.metrology.BalancingReport>>.None)
+    }
+
+    let target_grade = cad_core.metrology.Iso1940Grade.G2_5
+    let density = cad_core.materials.MaterialKind.density_g_cm3(snap.material)
+    let rep = cad_core.metrology.compute_balancing_report(
+        snap.mass_props,
+        snap.inertia,
+        density,
+        scenario.spin_axis,
+        cad_core.materials.Vec3.zero(),
+        scenario.operating_rpm.value,
+        target_grade,
+        Option<f64>.None,
+    )
+    let verdict = match rep.status {
+        cad_core.metrology.MetrologyStatus.Pass => cad_core.engineering.VerificationVerdict.Pass,
+        cad_core.metrology.MetrologyStatus.Fail => cad_core.engineering.VerificationVerdict.Fail,
+        cad_core.metrology.MetrologyStatus.NotVerified => cad_core.engineering.VerificationVerdict.NotVerified,
+    }
+    let status = verdict_to_status(verdict)
+    let g_unc_mm_s = (rep.numerical_uncertainty_um * 1e-3) * rep.omega_rad_s
+    let srcs: Vec<str> = Vec.new()
+    srcs.push("Volume/inertia integration numerical tolerance")
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Option<f64>.Some(g_unc_mm_s),
+        unit: "mm/s",
+        coverage_factor_k: 2.0,
+        sources: srcs,
+    }
+    let limit = cad_core.metrology.Iso1940Grade.max_mm_s(target_grade)
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("mass_kg", rep.mass_kg)
+    metrics.insert("dynamic_g_value_mm_s", rep.dynamic_g_value_mm_s)
+    metrics.insert("g_limit_mm_s", limit)
+    metrics.insert("numerical_uncertainty_um", rep.numerical_uncertainty_um)
+
+    let vl = verdict_label(verdict)
+    let gd = cad_core.sha256.fmt_f64_fixed(rep.dynamic_g_value_mm_s, 3u64)
+    let gl = cad_core.sha256.fmt_f64_fixed(limit, 2u64)
+    let mk = cad_core.sha256.fmt_f64_fixed(rep.mass_kg, 3u64)
+    let summary = "${vl}: G_dyn=${gd} mm/s (Grenze ${gl} mm/s, Masse ${mk} kg)"
+
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId.new(NODE_BALANCING),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        solver_verdict: verdict,
+        verdict: verdict,
+        key_metrics: metrics,
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: summary.clone(),
+    }
+    let art = EngineeringEvidence {
+        id: EvidenceId.new(NODE_BALANCING),
+        result: rep,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver,
+        dependencies: deps,
+        uncertainty: uncertainty,
+        assumptions: assumptions,
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        verdict: verdict,
+        summary_de: summary,
+    }
+    (rec, Option<EngineeringEvidence<cad_core.metrology.BalancingReport>>.Some(art))
+}
+
+fn compute_rotordynamics_node(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+    input_hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+) -> (EvidenceNodeRecord, Option<EngineeringEvidence<cad_core.rotordynamics.CampbellReport>>) {
+    let deps: Vec<EvidenceId> = Vec.new()
+    deps.push(EvidenceId.new(NODE_GEOMETRY))
+    deps.push(EvidenceId.new(NODE_MATERIAL))
+    deps.push(EvidenceId.new(NODE_KINEMATICS))
+
+    let solver = SolverIdentity {
+        name: "cad_core.rotordynamics.compute_campbell_diagram",
+        engine_version: HAINBUCH_ENGINE_VERSION,
+        method: "4-DOF gyroscopic rigid-rotor eigenvalue quartic + Sturm-certified crossing search",
+    }
+    let assumptions: Vec<ModelAssumption> = Vec.new()
+    assumptions.push(ModelAssumption {
+        id: "ASM-ROTOR-4DOF",
+        description: "4-DOF-Kreiselmodell mit isotroper Lagersteifigkeit ohne innere Strukturdaempfung.",
+        conservative: false,
+    })
+
+    if !snap.has_solid {
+        let srcs: Vec<str> = Vec.new()
+        srcs.push("Kein aktiver Koerper")
+        let rec = EvidenceNodeRecord {
+            id: EvidenceId.new(NODE_ROTORDYNAMICS),
+            input_hash: input_hash.clone(),
+            model_hash: model_hash.clone(),
+            solver: solver,
+            dependencies: deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: Option<f64>.None,
+                unit: "Hz",
+                coverage_factor_k: 2.0,
+                sources: srcs,
+            },
+            assumptions: assumptions,
+            validation: ValidationLevel.IndependentlyBenchmarked,
+            status: EvidenceStatus.NotVerified,
+            solver_verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+            key_metrics: Map.new(),
+            physical_validation: Option<PhysicalValidationRecord>.None,
+            physical_validation_history: Vec.new(),
+            summary_de: "NOT_VERIFIED: Kein gueltiger Koerper vorhanden.",
+        }
+        return (rec, Option<EngineeringEvidence<cad_core.rotordynamics.CampbellReport>>.None)
+    }
+
+    let op_rpm = scenario.operating_rpm.value
+    let mfg_rpm = cad_core.engineering.EngineeringScenario.effective_manufacturer_max_rpm(scenario) ?? (op_rpm * 2.0)
+    let max_rpm = if mfg_rpm > op_rpm * 2.0 { mfg_rpm } else { op_rpm * 2.0 }
+    let camp_cfg = cad_core.rotordynamics.CampbellConfig.default()
+    camp_cfg.spin_axis = scenario.spin_axis
+    camp_cfg.operating_rpm = op_rpm
+    camp_cfg.max_rpm = max_rpm
+    camp_cfg.bearing_stiffness_n_mm = scenario.bearing_stiffness_n_mm
+    camp_cfg.overhang_mm = scenario.overhang.value
+
+    let density = cad_core.materials.MaterialKind.density_g_cm3(snap.material)
+    let cb = cad_core.rotordynamics.compute_campbell_diagram(
+        snap.mass_props,
+        snap.inertia,
+        density,
+        camp_cfg,
+    )
+    let verdict = match cb.status {
+        cad_core.rotordynamics.CampbellStatus.Pass => cad_core.engineering.VerificationVerdict.Pass,
+        cad_core.rotordynamics.CampbellStatus.Fail => cad_core.engineering.VerificationVerdict.Fail,
+        cad_core.rotordynamics.CampbellStatus.NotVerified => cad_core.engineering.VerificationVerdict.NotVerified,
+    }
+    let status = verdict_to_status(verdict)
+    let srcs: Vec<str> = Vec.new()
+    srcs.push("Bearing stiffness uncertainty (+/-10% k -> ~5% f_n)")
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Option<f64>.Some(cb.operating_point.mode1_backward_hz * 0.05),
+        unit: "Hz",
+        coverage_factor_k: 2.0,
+        sources: srcs,
+    }
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("rotor_mass_kg", cb.rotor_mass_kg)
+    metrics.insert("mode1_bwd_hz", cb.operating_point.mode1_backward_hz)
+    metrics.insert("mode1_fwd_hz", cb.operating_point.mode1_forward_hz)
+    metrics.insert("verified_clearance_pct", cb.verified_clearance_above_op_pct)
+    match cb.separation_margin_pct {
+        .Some(m) => metrics.insert("separation_margin_pct", m),
+        .None => {}
+    }
+    let summary = cb.summary_de.clone()
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId.new(NODE_ROTORDYNAMICS),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        solver_verdict: verdict,
+        verdict: verdict,
+        key_metrics: metrics,
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: summary.clone(),
+    }
+    let art = EngineeringEvidence {
+        id: EvidenceId.new(NODE_ROTORDYNAMICS),
+        result: cb,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver,
+        dependencies: deps,
+        uncertainty: uncertainty,
+        assumptions: assumptions,
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        verdict: verdict,
+        summary_de: summary,
+    }
+    (rec, Option<EngineeringEvidence<cad_core.rotordynamics.CampbellReport>>.Some(art))
+}
+
+fn compute_clamping_node(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+    input_hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+) -> (EvidenceNodeRecord, Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>) {
+    let deps: Vec<EvidenceId> = Vec.new()
+    deps.push(EvidenceId.new(NODE_GEOMETRY))
+    deps.push(EvidenceId.new(NODE_MATERIAL))
+    deps.push(EvidenceId.new(NODE_THERMAL))
+    deps.push(EvidenceId.new(NODE_KINEMATICS))
+    deps.push(EvidenceId.new(NODE_CLAMPING_LOADS))
+
+    let solver = SolverIdentity {
+        name: "cad_core.clamping.analyze_clamping_system",
+        engine_version: HAINBUCH_ENGINE_VERSION,
+        method: "DIN 6386 wedge + centrifugal loss + Lamé thick-wall elasticity + operating envelope",
+    }
+    let fu_str = cad_core.sha256.fmt_f64_fixed(scenario.friction_uncertainty_pct, 1u64)
+    let assumptions: Vec<ModelAssumption> = Vec.new()
+    assumptions.push(ModelAssumption {
+        id: "ASM-CLAMP-FRIC",
+        description: "Konservative Reibwert-Unsicherheit +/-${fu_str}% im unteren Grenzsicherheitsfaktor beruecksichtigt.",
+        conservative: true,
+    })
+    assumptions.push(ModelAssumption {
+        id: "ASM-CLAMP-LAME",
+        description: "Achsensymmetrische ebene Lamé-Pressung am zylindrischen Werkstueck.",
+        conservative: false,
+    })
+
+    let eff_mfg_rpm = cad_core.engineering.EngineeringScenario.effective_manufacturer_max_rpm(scenario)
+    let ccfg = cad_core.clamping.infer_clamping_config_from_mass_props(snap.mass_props, snap.material)
+    ccfg.axial_draw_force_n = scenario.axial_draw_force.value
+    ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg
+    ccfg.operating_rpm = scenario.operating_rpm.value
+    ccfg.manufacturer_max_rpm = eff_mfg_rpm
+    let max_rpm = match eff_mfg_rpm {
+        .Some(r) => {
+            let a = r * 1.25
+            let b = scenario.operating_rpm.value * 1.5
+            if a > b { a } else { b }
+        }
+        .None => {
+            let a = scenario.operating_rpm.value * 2.0
+            if a > 12_000.0 { a } else { 12_000.0 }
+        }
+    }
+    ccfg.max_rpm = max_rpm
+    ccfg.workpiece_od_mm = scenario.workpiece_od.value
+    ccfg.workpiece_id_mm = scenario.workpiece_id.value
+    ccfg.workpiece_friction_mu = scenario.workpiece_friction_mu
+    ccfg.friction_uncertainty_pct = scenario.friction_uncertainty_pct
+    ccfg.cutting_torque_nm = scenario.cutting_torque.value
+    ccfg.axial_cutting_force_n = scenario.axial_cutting_force.value
+    ccfg.delta_temp_c = scenario.delta_temp_k.value
+    ccfg.chuck_material = snap.material
+    ccfg.workpiece_material = scenario.workpiece_material
+
+    let spec_violations: Vec<str> = match scenario.manufacturer_spec {
+        .Some(spec) => cad_core.engineering.ManufacturerSpecBinding.check_scenario_compliance(spec, scenario),
+        .None => Vec.new(),
+    }
+
+    let rep_opt: Option<cad_core.clamping.ClampingAnalysisReport> = try {
+        Option<cad_core.clamping.ClampingAnalysisReport>.Some(
+            cad_core.clamping.analyze_clamping_system(ccfg)?
+        )
+    } catch {
+        cad_core.clamping.ClampingError { message } => {
+            let srcs: Vec<str> = Vec.new()
+            srcs.push(message.clone())
+            let rec = EvidenceNodeRecord {
+                id: EvidenceId.new(NODE_CLAMPING),
+                input_hash: input_hash.clone(),
+                model_hash: model_hash.clone(),
+                solver: solver,
+                dependencies: deps,
+                uncertainty: UncertaintyBudget {
+                    expanded_uncertainty: Option<f64>.None,
+                    unit: "N",
+                    coverage_factor_k: 2.0,
+                    sources: srcs,
+                },
+                assumptions: assumptions,
+                validation: ValidationLevel.IndependentlyBenchmarked,
+                status: EvidenceStatus.SolverError,
+                solver_verdict: cad_core.engineering.VerificationVerdict.SolverError,
+                verdict: cad_core.engineering.VerificationVerdict.SolverError,
+                key_metrics: Map.new(),
+                physical_validation: Option<PhysicalValidationRecord>.None,
+                physical_validation_history: Vec.new(),
+                summary_de: "SolverError: ${message}",
+            }
+            return (rec, Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>.None)
+        }
+    }
+
+    let rep = match rep_opt {
+        .Some(r) => r,
+        .None => {
+            let rec = make_root_node(NODE_CLAMPING, input_hash, model_hash, "SolverError")
+            rec.status = EvidenceStatus.SolverError
+            rec.solver_verdict = cad_core.engineering.VerificationVerdict.SolverError
+            rec.verdict = cad_core.engineering.VerificationVerdict.SolverError
+            return (rec, Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>.None)
+        }
+    }
+
+    match scenario.manufacturer_spec {
+        .Some(spec) => {
+            match spec.max_clamping_force_n {
+                .Some(fmax) => {
+                    let s0 = rep.static_radial_force_n + rep.thermal_radial_shift_n
+                    let static_peak = if s0 > 0.0 { s0 } else { 0.0 }
+                    let op_rad = rep.operating_point.effective_radial_force_n
+                    let peak = if op_rad > static_peak { op_rad } else { static_peak }
+                    if peak > fmax.value + 1e-6 {
+                        let ps = cad_core.sha256.fmt_f64_fixed(peak, 0u64)
+                        let fs = cad_core.sha256.fmt_f64_fixed(fmax.value, 0u64)
+                        spec_violations.push(
+                            "Herstellerspezifikation ${spec.product_code} Rev. ${spec.product_revision}: Maximale Spannkraft ${ps} N > max_clamping_force_n ${fs} N."
+                        )
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let verdict = if !spec_violations.is_empty() {
+        cad_core.engineering.VerificationVerdict.Fail
+    } else {
+        match rep.verdict {
+            cad_core.clamping.ClampingVerdict.Pass => cad_core.engineering.VerificationVerdict.Pass,
+            cad_core.clamping.ClampingVerdict.Fail => cad_core.engineering.VerificationVerdict.Fail,
+            cad_core.clamping.ClampingVerdict.NotVerified => cad_core.engineering.VerificationVerdict.NotVerified,
+        }
+    }
+    let status = verdict_to_status(verdict)
+    let unc_force = (rep.operating_point.effective_radial_force_n * (scenario.friction_uncertainty_pct / 100.0)).abs()
+    let srcs: Vec<str> = Vec.new()
+    srcs.push("Wedge & workpiece friction variation")
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Option<f64>.Some(unc_force),
+        unit: "N",
+        coverage_factor_k: 2.0,
+        sources: srcs,
+    }
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("radial_force_n", rep.operating_point.effective_radial_force_n)
+    metrics.insert("grip_safety_factor", rep.operating_point.grip_safety_factor)
+    metrics.insert("conservative_grip_safety_factor", rep.operating_point.conservative_grip_safety_factor)
+    metrics.insert("crush_safety_factor", rep.operating_point.crush_safety_factor)
+    metrics.insert("estimated_grip_limit_rpm", rep.estimated_grip_limit_rpm)
+    match rep.operating_envelope.max_safe_envelope_rpm {
+        .Some(me) => metrics.insert("max_safe_envelope_rpm", me),
+        .None => {}
+    }
+    let summary = if spec_violations.is_empty() {
+        rep.summary_de.clone()
+    } else {
+        let joined = join_strs(spec_violations.view_of(), "; ")
+        "FAIL: ${joined} | ${rep.summary_de}"
+    }
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId.new(NODE_CLAMPING),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        solver_verdict: verdict,
+        verdict: verdict,
+        key_metrics: metrics,
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: summary.clone(),
+    }
+    let art = EngineeringEvidence {
+        id: EvidenceId.new(NODE_CLAMPING),
+        result: rep,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver,
+        dependencies: deps,
+        uncertainty: uncertainty,
+        assumptions: assumptions,
+        validation: ValidationLevel.IndependentlyBenchmarked,
+        status: status,
+        verdict: verdict,
+        summary_de: summary,
+    }
+    (rec, Option<EngineeringEvidence<cad_core.clamping.ClampingAnalysisReport>>.Some(art))
+}
+
+fn compute_monte_carlo_node(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+    input_hash: cad_core.sha256.ContentHash,
+    model_hash: cad_core.sha256.ContentHash,
+) -> (EvidenceNodeRecord, EngineeringEvidence<cad_core.metrology.MonteCarlo3DReport>) {
+    let deps: Vec<EvidenceId> = Vec.new()
+    deps.push(EvidenceId.new(NODE_MATERIAL))
+    deps.push(EvidenceId.new(NODE_THERMAL))
+    deps.push(EvidenceId.new(NODE_KINEMATICS))
+    deps.push(EvidenceId.new(NODE_CLAMPING_LOADS))
+    deps.push(EvidenceId.new(NODE_REQUIREMENTS))
+
+    let solver = SolverIdentity {
+        name: "cad_core.metrology.run_3d_tolerance_monte_carlo",
+        engine_version: HAINBUCH_ENGINE_VERSION,
+        method: "Deterministic SplitMix64 3D TIR vector stack-up + Wilson/one-sided 95% CI + ISO 22514-2 Cpk",
+    }
+    let cte = cad_core.materials.MaterialKind.thermal_expansion_per_k(snap.material)
+    let raw_drift = cte * (scenario.workpiece_od.value * 1_000.0) * 0.5 * scenario.delta_temp_k.value.abs() * 0.35
+    let thermal_drift_um = if raw_drift > 0.5 { raw_drift } else { 0.5 }
+    let mc_cfg = cad_core.metrology.MonteCarlo3DConfig.default()
+    mc_cfg.eval_overhang_mm = scenario.overhang.value
+    mc_cfg.target_max_tir_um = scenario.target_max_tir_um
+    let si = 0u64
+    while si < mc_cfg.sources.len() {
+        if mc_cfg.sources[si].kind == cad_core.metrology.Tolerance3DKind.ThermalDrift {
+            mc_cfg.sources[si].tol_3sigma_um = thermal_drift_um
+        }
+        si += 1u64
+    }
+    let mc = cad_core.metrology.run_3d_tolerance_monte_carlo(mc_cfg)
+    let verdict = match mc.status {
+        cad_core.metrology.MetrologyStatus.Pass => cad_core.engineering.VerificationVerdict.Pass,
+        cad_core.metrology.MetrologyStatus.Fail => cad_core.engineering.VerificationVerdict.Fail,
+        cad_core.metrology.MetrologyStatus.NotVerified => cad_core.engineering.VerificationVerdict.NotVerified,
+    }
+    let status = verdict_to_status(verdict)
+    let assumptions: Vec<ModelAssumption> = Vec.new()
+    assumptions.push(ModelAssumption {
+        id: "ASM-MC-INDEP",
+        description: "Unabhaengige zentrierte Fertigungsverteilungen; 95%-Ausschuss-Obergrenze dokumentiert Nachweisgrenze bei N Stichproben.",
+        conservative: true,
+    })
+    let srcs: Vec<str> = Vec.new()
+    let scnt = mc.sample_count
+    srcs.push("Finite Monte-Carlo sample size N=${scnt}")
+    let uncertainty = UncertaintyBudget {
+        expanded_uncertainty: Option<f64>.Some(mc.reject_ppm_upper_95),
+        unit: "ppm (95% upper bound)",
+        coverage_factor_k: 1.96,
+        sources: srcs,
+    }
+    let metrics: Map<str, f64> = Map.new()
+    metrics.insert("p9973_tir_um", mc.p9973_tir_um)
+    metrics.insert("cpk_quantile", mc.cpk_quantile)
+    metrics.insert("reject_ppm_upper_95", mc.reject_ppm_upper_95)
+    metrics.insert("coupled_thermal_drift_um", thermal_drift_um)
+    let summary = mc.summary_de.clone()
+
+    let rec = EvidenceNodeRecord {
+        id: EvidenceId.new(NODE_MONTE_CARLO),
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver.clone(),
+        dependencies: deps.clone(),
+        uncertainty: uncertainty.clone(),
+        assumptions: assumptions.clone(),
+        validation: ValidationLevel.AnalyticalEstimate,
+        status: status,
+        solver_verdict: verdict,
+        verdict: verdict,
+        key_metrics: metrics,
+        physical_validation: Option<PhysicalValidationRecord>.None,
+        physical_validation_history: Vec.new(),
+        summary_de: summary.clone(),
+    }
+    let art = EngineeringEvidence {
+        id: EvidenceId.new(NODE_MONTE_CARLO),
+        result: mc,
+        input_hash: input_hash.clone(),
+        model_hash: model_hash.clone(),
+        solver: solver,
+        dependencies: deps,
+        uncertainty: uncertainty,
+        assumptions: assumptions,
+        validation: ValidationLevel.AnalyticalEstimate,
+        status: status,
+        verdict: verdict,
+        summary_de: summary,
+    }
+    (rec, art)
+}
+
+fn join_strs(items: [str], sep: str) -> str {
+    let buf: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            buf.push_str(sep)
+        }
+        buf.push_str(items[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move buf).into_str_lossy()
+}
+
+/// Builds a fresh, fully populated Engineering Evidence Graph.
+pub fn EngineeringEvidenceGraph.build(
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+) -> EngineeringEvidenceGraph {
+    let g = EngineeringEvidenceGraph {
+        part_name: snap.part_name.clone(),
+        model_hash: cad_core.sha256.ContentHash.from_str("uninitialized"),
+        nodes: Map.new(),
+        overall_verdict: cad_core.engineering.VerificationVerdict.NotVerified,
+        release_allowed: false,
+        limiting_factors: Vec.new(),
+        documented_limitations: Vec.new(),
+        graph_certificate_sha256: "",
+        certificate_hmac_sha256: Option<str>.None,
+        signature_key_id: Option<str>.None,
+        artifact_manifest: Map.new(),
+        manufacturer_spec: scenario.manufacturer_spec.clone(),
+        artifacts: EvidenceArtifactStore.empty(),
+    }
+    let _ = EngineeringEvidenceGraph.refresh_incremental(mut g, snap, scenario)
+    g
+}
+
+/// Incrementally updates the Evidence Graph, invalidating ONLY transitively affected nodes
+/// and reusing every valid unaffected node and artifact without recomputation.
+pub fn EngineeringEvidenceGraph.refresh_incremental(
+    mut g: EngineeringEvidenceGraph,
+    snap: EvidenceGeometrySnapshot,
+    scenario: cad_core.engineering.EngineeringScenario,
+) -> IncrementalRefreshReport {
+    g.part_name = snap.part_name.clone()
+    g.manufacturer_spec = scenario.manufacturer_spec.clone()
+    let roots = compute_root_hashes(snap, scenario)
+    g.model_hash = roots.geometry.clone()
+
+    let root_ids = [
+        NODE_GEOMETRY,
+        NODE_MATERIAL,
+        NODE_THERMAL,
+        NODE_KINEMATICS,
+        NODE_CLAMPING_LOADS,
+        NODE_REQUIREMENTS,
+    ]
+    let root_hashes = [
+        roots.geometry.clone(),
+        roots.material.clone(),
+        roots.thermal.clone(),
+        roots.kinematics.clone(),
+        roots.clamping_loads.clone(),
+        roots.requirements.clone(),
+    ]
+    let root_descs = [
+        "B-Rep / Analytische Geometrie & Feature-Baum",
+        "Werkstoffkennwerte (E, nu, rho, Re, alpha)",
+        "Thermisches Betriebsfenster (Delta T)",
+        "Drehzahl, Hersteller-Limit, Lagerung & Auskragung",
+        "Zugkraft, Schnittmoment, Werkstueck & Reibung",
+        "Ziel-Mindestwandstaerke & Ziel-Rundlauf (TIR)",
+    ]
+
+    let changed_roots: Vec<str> = Vec.new()
+    let ri = 0u64
+    while ri < 6u64 {
+        let rid = root_ids[ri]
+        let rh = root_hashes[ri].clone()
+        let changed = match g.nodes.lookup_str(rid) {
+            .Some(prev) => prev.input_hash != rh || prev.status == EvidenceStatus.Stale,
+            .None => true,
+        }
+        if changed {
+            changed_roots.push(rid.clone())
+        }
+        ri += 1u64
+    }
+    let invalidated_ids = EngineeringEvidenceGraph.invalidate_nodes(mut g, changed_roots.view_of())
+
+    let ui = 0u64
+    while ui < 6u64 {
+        let rid = root_ids[ui]
+        let rec = make_root_node(rid, root_hashes[ui], roots.geometry, root_descs[ui])
+        if rid == NODE_GEOMETRY && snap.geometry_stale {
+            rec.status = EvidenceStatus.Stale
+            rec.verdict = cad_core.engineering.VerificationVerdict.NotVerified
+            rec.solver_verdict = cad_core.engineering.VerificationVerdict.NotVerified
+            let bcnt = snap.blocked_feature_count
+            rec.summary_de = "Geometrie veraltet: ${bcnt} Feature(s) wegen DAG-Zyklus oder ungültiger Parameterbindung blockiert."
+        }
+        g.nodes.insert(rid.clone(), move rec)
+        ui += 1u64
+    }
+
+    let reused_ids: Vec<str> = Vec.new()
+    let recomputed_ids: Vec<str> = Vec.new()
+
+    // 1. Wall thickness
+    let wt_input = combine_hashes(
+        [NODE_GEOMETRY, NODE_REQUIREMENTS],
+        [roots.geometry.clone(), roots.requirements.clone()],
+    )
+    if can_reuse_node(g, NODE_WALL_THICKNESS, wt_input) && g.artifacts.wall_thickness.is_some() {
+        reused_ids.push(NODE_WALL_THICKNESS.clone())
+    } else {
+        recomputed_ids.push(NODE_WALL_THICKNESS.clone())
+        let (rec, art) = compute_wall_thickness_node(snap, scenario, wt_input, roots.geometry)
+        insert_preserving_history(mut g, NODE_WALL_THICKNESS, move rec)
+        g.artifacts.wall_thickness = art
+    }
+
+    // 2. 2-plane dynamic balancing
+    let bal_input = combine_hashes(
+        [NODE_GEOMETRY, NODE_MATERIAL, NODE_KINEMATICS],
+        [roots.geometry.clone(), roots.material.clone(), roots.kinematics.clone()],
+    )
+    if can_reuse_node(g, NODE_BALANCING, bal_input) && g.artifacts.balancing.is_some() {
+        reused_ids.push(NODE_BALANCING.clone())
+    } else {
+        recomputed_ids.push(NODE_BALANCING.clone())
+        let (rec, art) = compute_balancing_node(snap, scenario, bal_input, roots.geometry)
+        insert_preserving_history(mut g, NODE_BALANCING, move rec)
+        g.artifacts.balancing = art
+    }
+
+    // 3. 4-DOF gyroscopic rotordynamics
+    let rotor_input = combine_hashes(
+        [NODE_GEOMETRY, NODE_MATERIAL, NODE_KINEMATICS],
+        [roots.geometry.clone(), roots.material.clone(), roots.kinematics.clone()],
+    )
+    if can_reuse_node(g, NODE_ROTORDYNAMICS, rotor_input) && g.artifacts.rotordynamics.is_some() {
+        reused_ids.push(NODE_ROTORDYNAMICS.clone())
+    } else {
+        recomputed_ids.push(NODE_ROTORDYNAMICS.clone())
+        let (rec, art) = compute_rotordynamics_node(snap, scenario, rotor_input, roots.geometry)
+        insert_preserving_history(mut g, NODE_ROTORDYNAMICS, move rec)
+        g.artifacts.rotordynamics = art
+    }
+
+    // 4. Clamping envelope
+    let clamp_input = combine_hashes(
+        [NODE_GEOMETRY, NODE_MATERIAL, NODE_THERMAL, NODE_KINEMATICS, NODE_CLAMPING_LOADS],
+        [
+            roots.geometry.clone(),
+            roots.material.clone(),
+            roots.thermal.clone(),
+            roots.kinematics.clone(),
+            roots.clamping_loads.clone(),
+        ],
+    )
+    if can_reuse_node(g, NODE_CLAMPING, clamp_input) && g.artifacts.clamping.is_some() {
+        reused_ids.push(NODE_CLAMPING.clone())
+    } else {
+        recomputed_ids.push(NODE_CLAMPING.clone())
+        let (rec, art) = compute_clamping_node(snap, scenario, clamp_input, roots.geometry)
+        insert_preserving_history(mut g, NODE_CLAMPING, move rec)
+        g.artifacts.clamping = art
+    }
+
+    // 5. 3D TIR Monte-Carlo
+    let mc_input = combine_hashes(
+        [NODE_MATERIAL, NODE_THERMAL, NODE_KINEMATICS, NODE_CLAMPING_LOADS, NODE_REQUIREMENTS],
+        [
+            roots.material.clone(),
+            roots.thermal.clone(),
+            roots.kinematics.clone(),
+            roots.clamping_loads.clone(),
+            roots.requirements.clone(),
+        ],
+    )
+    if can_reuse_node(g, NODE_MONTE_CARLO, mc_input) && g.artifacts.monte_carlo_3d.is_some() {
+        reused_ids.push(NODE_MONTE_CARLO.clone())
+    } else {
+        recomputed_ids.push(NODE_MONTE_CARLO.clone())
+        let (rec, art) = compute_monte_carlo_node(snap, scenario, mc_input, roots.geometry)
+        insert_preserving_history(mut g, NODE_MONTE_CARLO, move rec)
+        g.artifacts.monte_carlo_3d = Option<EngineeringEvidence<cad_core.metrology.MonteCarlo3DReport>>.Some(art)
+    }
+
+    // 6. Release gate
+    let aids = analysis_node_ids()
+    let gate_keys: Vec<str> = Vec.new()
+    let gate_hashes: Vec<cad_core.sha256.ContentHash> = Vec.new()
+    let ai = 0u64
+    while ai < 5u64 {
+        let aid = aids[ai]
+        match g.nodes.lookup_str(aid) {
+            .Some(n) => {
+                gate_keys.push(aid.clone())
+                gate_hashes.push(n.input_hash.clone())
+            }
+            .None => {}
+        }
+        ai += 1u64
+    }
+    let gate_input = combine_hashes(gate_keys.view_of(), gate_hashes.view_of())
+    if can_reuse_node(g, NODE_RELEASE_GATE, gate_input) {
+        reused_ids.push(NODE_RELEASE_GATE.clone())
+    } else {
+        recomputed_ids.push(NODE_RELEASE_GATE.clone())
+        let limiting: Vec<str> = Vec.new()
+        let has_solver_err = false
+        let has_fail = false
+        let has_not_ver = false
+        let all_valid = true
+        let min_validation = ValidationLevel.PhysicallyValidated
+
+        if snap.geometry_stale {
+            has_not_ver = true
+            let bcnt = snap.blocked_feature_count
+            limiting.push("${NODE_GEOMETRY}: Parametrische Geometrie veraltet (${bcnt} blockierte Feature(s))")
+        }
+
+        let aj = 0u64
+        while aj < 5u64 {
+            let aid = aids[aj]
+            match g.nodes.lookup_str(aid) {
+                .Some(n) => {
+                    min_validation = ValidationLevel.min_of(min_validation, n.validation)
+                    match n.verdict {
+                        cad_core.engineering.VerificationVerdict.SolverError => { has_solver_err = true }
+                        cad_core.engineering.VerificationVerdict.Fail => { has_fail = true }
+                        cad_core.engineering.VerificationVerdict.NotVerified => { has_not_ver = true }
+                        cad_core.engineering.VerificationVerdict.Pass => {}
+                    }
+                    if n.status != EvidenceStatus.Valid {
+                        all_valid = false
+                    }
+                    if n.verdict != cad_core.engineering.VerificationVerdict.Pass || n.status != EvidenceStatus.Valid {
+                        limiting.push("${n.id.id}: ${n.summary_de}")
+                    }
+                }
+                .None => {
+                    has_not_ver = true
+                    all_valid = false
+                    limiting.push("${aid}: fehlender Evidenzknoten")
+                }
+            }
+            aj += 1u64
+        }
+
+        let overall_verdict = if has_solver_err {
+            cad_core.engineering.VerificationVerdict.SolverError
+        } else if has_fail {
+            cad_core.engineering.VerificationVerdict.Fail
+        } else if has_not_ver {
+            cad_core.engineering.VerificationVerdict.NotVerified
+        } else {
+            cad_core.engineering.VerificationVerdict.Pass
+        }
+        let release_allowed = overall_verdict == cad_core.engineering.VerificationVerdict.Pass && all_valid
+
+        let limitations: Vec<str> = Vec.new()
+        limitations.push("Software-Evidenz (IndependentlyBenchmarked / AnalyticalEstimate) ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinen-Pruefung (ISO 21940-11) oder Herstellerfreigabe.")
+        limitations.push("4-DOF-Kreiselmodell bildet starren Rotor auf isotroper Lagersteifigkeit ab; flexible Rotor-FEM und anisotrope Spindellager bleiben zusaetzliche Pruefstufen.")
+
+        let gate_deps: Vec<EvidenceId> = Vec.new()
+        let dk = 0u64
+        while dk < 5u64 {
+            gate_deps.push(EvidenceId.new(aids[dk]))
+            dk += 1u64
+        }
+        let unc_srcs: Vec<str> = Vec.new()
+        unc_srcs.push("Wall-thickness guard band")
+        unc_srcs.push("DIN 6386 friction uncertainty")
+        unc_srcs.push("ISO 21940-11 inertia precision")
+        unc_srcs.push("Monte-Carlo 95% upper defect confidence bound")
+        let gate_asms: Vec<ModelAssumption> = Vec.new()
+        gate_asms.push(ModelAssumption {
+            id: "ASM-RELEASE-PHYSICAL",
+            description: "Freigabe bezieht sich auf digitale Nachweiskette; reale Betriebsdaten muessen innerhalb der Hersteller-Drehzahl- und Kraftgrenzen liegen.",
+            conservative: true,
+        })
+        let gate_metrics: Map<str, f64> = Map.new()
+        gate_metrics.insert("limiting_factor_count", limiting.len().to_f64())
+
+        let gate_sum = if release_allowed {
+            let rs = cad_core.sha256.fmt_f64_fixed(scenario.operating_rpm.value, 0u64)
+            let dts = cad_core.sha256.fmt_f64_fixed(scenario.delta_temp_k.value, 1u64)
+            "PASS: Alle 5 Evidenzknoten gueltig (n=${rs} rpm, dT=${dts} K); physische Endabnahme vorbehalten."
+        } else {
+            let ovl = verdict_label(overall_verdict)
+            let lcnt = limiting.len()
+            "${ovl}: ${lcnt} Begrenzung(en) blockieren die digitale Freigabe."
+        }
+
+        let gate_rec = EvidenceNodeRecord {
+            id: EvidenceId.new(NODE_RELEASE_GATE),
+            input_hash: gate_input,
+            model_hash: roots.geometry.clone(),
+            solver: SolverIdentity {
+                name: "cad_core.evidence.release_gate",
+                engine_version: HAINBUCH_ENGINE_VERSION,
+                method: "Deterministic DAG Provenance & Guard-Band Release Gate",
+            },
+            dependencies: gate_deps,
+            uncertainty: UncertaintyBudget {
+                expanded_uncertainty: Option<f64>.None,
+                unit: "composite",
+                coverage_factor_k: 2.0,
+                sources: unc_srcs,
+            },
+            assumptions: gate_asms,
+            validation: min_validation,
+            status: verdict_to_status(overall_verdict),
+            solver_verdict: overall_verdict,
+            verdict: overall_verdict,
+            key_metrics: gate_metrics,
+            physical_validation: Option<PhysicalValidationRecord>.None,
+            physical_validation_history: Vec.new(),
+            summary_de: gate_sum,
+        }
+        g.nodes.insert(NODE_RELEASE_GATE.clone(), move gate_rec)
+        g.overall_verdict = overall_verdict
+        g.release_allowed = release_allowed
+        g.limiting_factors = limiting
+        g.documented_limitations = limitations
+    }
+
+    EngineeringEvidenceGraph.recompute_certificate(mut g)
+
+    IncrementalRefreshReport {
+        changed_roots: changed_roots,
+        invalidated_ids: invalidated_ids,
+        reused_ids: reused_ids,
+        recomputed_ids: recomputed_ids,
+        overall_verdict: g.overall_verdict,
+        release_allowed: g.release_allowed,
+        graph_certificate_sha256: g.graph_certificate_sha256.clone(),
+    }
+}
+
+fn unit_scale_factor(requested: str, baseline: str) -> Option<f64> {
+    if requested == "kN" && baseline == "N" { return Option<f64>.Some(1_000.0) }
+    if requested == "N" && baseline == "kN" { return Option<f64>.Some(1e-3) }
+    if requested == "mm" && (baseline == "um" || baseline == "µm") { return Option<f64>.Some(1_000.0) }
+    if (requested == "um" || requested == "µm") && baseline == "mm" { return Option<f64>.Some(1e-3) }
+    if (requested == "um" && baseline == "µm") || (requested == "µm" && baseline == "um") {
+        return Option<f64>.Some(1.0)
+    }
+    if requested == "m" && baseline == "mm" { return Option<f64>.Some(1_000.0) }
+    if requested == "mm" && baseline == "m" { return Option<f64>.Some(1e-3) }
+    if requested == "Hz" && baseline == "rpm" { return Option<f64>.Some(60.0) }
+    if requested == "rpm" && baseline == "Hz" { return Option<f64>.Some(1.0 / 60.0) }
+    Option<f64>.None
+}
+
+/// Records calibrated physical test-rig evidence as an append-only hash-chained record
+/// WITHOUT ever erasing `solver_verdict` or overwriting a `SolverError`.
+pub fn EngineeringEvidenceGraph.record_physical_validation(
+    mut g: EngineeringEvidenceGraph,
+    input: PhysicalValidationInput,
+) fails { EvidenceError } {
+    let report_ref = input.test_report_ref.trim().clone()
+    if report_ref.is_empty() {
+        fail EvidenceError {
+            message: "Pruefberichts-Referenz (test_report_ref) darf nicht leer sein.",
+        }
+    }
+    let node_id = input.node_id.clone()
+    if node_id == NODE_RELEASE_GATE || node_id.starts_with("input.") {
+        fail EvidenceError {
+            message: "Physische Validierung darf nur auf Analyseknoten aufgezeichnet werden (nicht '${node_id}').",
+        }
+    }
+    match input.measured_uncertainty {
+        .Some(u) => {
+            if !u.is_finite() || u < 0.0 {
+                fail EvidenceError {
+                    message: "Gemessene Unsicherheit muss endlich und >= 0 sein.",
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let node = match g.nodes.lookup_str(node_id) {
+        .Some(n) => n.clone(),
+        .None => {
+            fail EvidenceError {
+                message: "Evidenzknoten '${node_id}' nicht gefunden.",
+            }
+        }
+    }
+    if node.status == EvidenceStatus.Stale {
+        fail EvidenceError {
+            message: "Evidenzknoten '${node_id}' ist veraltet (Stale) — vor physischer Freigabe neu berechnen.",
+        }
+    }
+
+    let baseline_unit = node.uncertainty.unit.trim().clone()
+    let requested_unit = match input.unit {
+        .Some(u) => {
+            let t = u.trim()
+            if t.is_empty() { baseline_unit.clone() } else { t.clone() }
+        }
+        .None => baseline_unit.clone(),
+    }
+
+    let norm_unc: Option<f64> = input.measured_uncertainty
+    let eff_unit = if baseline_unit.is_empty() { requested_unit.clone() } else { baseline_unit.clone() }
+    match input.measured_uncertainty {
+        .Some(u) => {
+            if !baseline_unit.is_empty() && requested_unit != baseline_unit {
+                if node_id == NODE_MONTE_CARLO {
+                    if requested_unit == "ppm" || requested_unit == "ppm (95% upper bound)" {
+                        norm_unc = Option<f64>.Some(u)
+                        eff_unit = baseline_unit.clone()
+                    } else if requested_unit == "um" || requested_unit == "µm" {
+                        norm_unc = Option<f64>.Some(u)
+                        eff_unit = "um"
+                    } else if requested_unit == "mm" {
+                        norm_unc = Option<f64>.Some(u * 1_000.0)
+                        eff_unit = "um"
+                    } else {
+                        fail EvidenceError {
+                            message: "Inkompatible Unsicherheitseinheit '${requested_unit}' fuer Evidenzknoten '${node_id}' (erwartet '${baseline_unit}' oder 'um'/'mm').",
+                        }
+                    }
+                } else {
+                    match unit_scale_factor(requested_unit, baseline_unit) {
+                        .Some(f) => {
+                            norm_unc = Option<f64>.Some(u * f)
+                            eff_unit = baseline_unit.clone()
+                        }
+                        .None => {
+                            fail EvidenceError {
+                                message: "Inkompatible Unsicherheitseinheit '${requested_unit}' fuer Evidenzknoten '${node_id}' (erwartet '${baseline_unit}').",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let hlen = node.physical_validation_history.len()
+    let prev_sha: Option<str> = if hlen > 0u64 {
+        let prev_rec = node.physical_validation_history[hlen - 1u64].clone()
+        Option<str>.Some(cad_core.sha256.ContentHash.from_str(std.json.encode(prev_rec)).hex)
+    } else {
+        Option<str>.None
+    }
+    let record = PhysicalValidationRecord {
+        sequence: hlen + 1u64,
+        prev_record_sha256: prev_sha,
+        test_report_ref: report_ref.clone(),
+        passed_physical_test: input.passed_physical_test,
+        measured_uncertainty: norm_unc,
+        unit: eff_unit.clone(),
+        bound_input_hash: node.input_hash.clone(),
+    }
+    node.physical_validation_history.push(record.clone())
+    node.physical_validation = Option<PhysicalValidationRecord>.Some(record)
+    match norm_unc {
+        .Some(u) => {
+            node.uncertainty.expanded_uncertainty = Option<f64>.Some(u)
+        }
+        .None => {}
+    }
+    node.uncertainty.unit = eff_unit
+    node.uncertainty.sources.push("Physical test report: ${report_ref}")
+    let pass_str = if input.passed_physical_test { "PASS" } else { "FAIL" }
+    let sv_str = verdict_label(node.solver_verdict)
+    let clean_ref = report_ref.replace(" ", "_")
+    node.assumptions.push(ModelAssumption {
+        id: "PHYS-${clean_ref}",
+        description: "Physische Pruefstand-Validierung aufgezeichnet (${report_ref}, Pruefergebnis=${pass_str}, Solver=${sv_str}).",
+        conservative: true,
+    })
+
+    // Strictly conservative verdict combination (FIX-03)
+    let combined = if node.solver_verdict == cad_core.engineering.VerificationVerdict.SolverError {
+        cad_core.engineering.VerificationVerdict.SolverError
+    } else if !input.passed_physical_test {
+        cad_core.engineering.VerificationVerdict.Fail
+    } else if node.solver_verdict == cad_core.engineering.VerificationVerdict.Fail {
+        cad_core.engineering.VerificationVerdict.Fail
+    } else if node.solver_verdict == cad_core.engineering.VerificationVerdict.NotVerified {
+        cad_core.engineering.VerificationVerdict.NotVerified
+    } else {
+        node.validation = ValidationLevel.PhysicallyValidated
+        cad_core.engineering.VerificationVerdict.Pass
+    }
+    node.verdict = combined
+    node.status = verdict_to_status(combined)
+    let cl = verdict_label(combined)
+    let prev_sum = node.summary_de.clone()
+    node.summary_de = "${cl} (Solver=${sv_str}, Pruefbericht ${report_ref}=${pass_str}) — ${prev_sum}"
+    g.nodes.insert(node_id, move node)
+
+    // Recompute aggregate release gate state
+    let aids = analysis_node_ids()
+    let limiting: Vec<str> = Vec.new()
+    let has_solver_err = false
+    let has_fail = false
+    let has_not_ver = false
+    let all_valid = true
+    let min_val = ValidationLevel.PhysicallyValidated
+
+    let i = 0u64
+    while i < 5u64 {
+        let aid = aids[i]
+        match g.nodes.lookup_str(aid) {
+            .Some(n) => {
+                min_val = ValidationLevel.min_of(min_val, n.validation)
+                match n.verdict {
+                    cad_core.engineering.VerificationVerdict.SolverError => { has_solver_err = true }
+                    cad_core.engineering.VerificationVerdict.Fail => { has_fail = true }
+                    cad_core.engineering.VerificationVerdict.NotVerified => { has_not_ver = true }
+                    cad_core.engineering.VerificationVerdict.Pass => {}
+                }
+                if n.status != EvidenceStatus.Valid {
+                    all_valid = false
+                }
+                if n.verdict != cad_core.engineering.VerificationVerdict.Pass || n.status != EvidenceStatus.Valid {
+                    limiting.push("${n.id.id}: ${n.summary_de}")
+                }
+            }
+            .None => {
+                has_not_ver = true
+                all_valid = false
+                limiting.push("${aid}: fehlender Evidenzknoten")
+            }
+        }
+        i += 1u64
+    }
+
+    let overall = if has_solver_err {
+        cad_core.engineering.VerificationVerdict.SolverError
+    } else if has_fail {
+        cad_core.engineering.VerificationVerdict.Fail
+    } else if has_not_ver {
+        cad_core.engineering.VerificationVerdict.NotVerified
+    } else {
+        cad_core.engineering.VerificationVerdict.Pass
+    }
+    g.overall_verdict = overall
+    g.release_allowed = overall == cad_core.engineering.VerificationVerdict.Pass && all_valid
+    g.limiting_factors = limiting
+    match g.nodes.lookup_str(NODE_RELEASE_GATE) {
+        .Some(gate) => {
+            let g2 = gate.clone()
+            g2.validation = min_val
+            g2.solver_verdict = overall
+            g2.verdict = overall
+            g2.status = verdict_to_status(overall)
+            g2.key_metrics.insert("limiting_factor_count", g.limiting_factors.len().to_f64())
+            g.nodes.insert(NODE_RELEASE_GATE.clone(), move g2)
+        }
+        .None => {}
+    }
+    EngineeringEvidenceGraph.recompute_certificate(mut g)
+}
+
+fn is_hex64(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() != 64u64 {
+        return false
+    }
+    for b in bytes {
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Audits this Evidence Graph against a `ValidationPolicy`, optionally verifying HMAC-SHA256.
+pub fn EngineeringEvidenceGraph.evaluate_policy_with_key(
+    g: EngineeringEvidenceGraph,
+    policy: ValidationPolicy,
+    hmac_key: Option<[u8]>,
+) -> PolicyEvaluationReport {
+    let violations: Vec<PolicyViolation> = Vec.new()
+    let cert_ok = EngineeringEvidenceGraph.verify_certificate_integrity(g)
+    if policy.require_valid_certificate && !cert_ok {
+        violations.push(PolicyViolation {
+            node_id: NODE_RELEASE_GATE,
+            code: "CERTIFICATE_TAMPERED",
+            message_de: "SHA-256-Evidenzzertifikat stimmt nicht mit dem aktuellen Graph-Zustand ueberein (Manipulation oder unversiegelte Aenderung).",
+        })
+    }
+    if policy.require_signed_certificate {
+        match g.certificate_hmac_sha256 {
+            .None => {
+                violations.push(PolicyViolation {
+                    node_id: NODE_RELEASE_GATE,
+                    code: "SIGNATURE_MISSING",
+                    message_de: "Policy verlangt eine kryptografische HMAC-SHA256-Signatur auf dem Evidenzzertifikat.",
+                })
+            }
+            .Some(sig) => {
+                if !is_hex64(sig) {
+                    violations.push(PolicyViolation {
+                        node_id: NODE_RELEASE_GATE,
+                        code: "SIGNATURE_INVALID",
+                        message_de: "HMAC-SHA256-Signatur hat ein ungueltiges Format (erwartet 64 Hex-Zeichen).",
+                    })
+                } else {
+                    match hmac_key {
+                        .Some(key) => {
+                            if !EngineeringEvidenceGraph.verify_certificate_signature(g, key) {
+                                violations.push(PolicyViolation {
+                                    node_id: NODE_RELEASE_GATE,
+                                    code: "SIGNATURE_INVALID",
+                                    message_de: "Kryptografische HMAC-SHA256-Signaturpruefung fehlgeschlagen (Schluessel oder Inhalt stimmt nicht ueberein).",
+                                })
+                            }
+                        }
+                        .None => {
+                            violations.push(PolicyViolation {
+                                node_id: NODE_RELEASE_GATE,
+                                code: "SIGNATURE_KEY_MISSING",
+                                message_de: "Policy verlangt kryptografische HMAC-SHA256-Verifikation, aber kein Pruefschluessel (hmac_key) wurde uebergeben.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if policy.require_manufacturer_spec && g.manufacturer_spec.is_none() {
+        violations.push(PolicyViolation {
+            node_id: NODE_RELEASE_GATE,
+            code: "MANUFACTURER_SPEC_MISSING",
+            message_de: "Policy verlangt eine revisionsgebundene Herstellerspezifikation (ManufacturerSpecBinding).",
+        })
+    }
+    match g.manufacturer_spec {
+        .Some(spec) => {
+            let spec_errs = cad_core.engineering.ManufacturerSpecBinding.validate_integrity(spec)
+            if !spec_errs.is_empty() {
+                let joined = join_strs(spec_errs.view_of(), "; ")
+                violations.push(PolicyViolation {
+                    node_id: NODE_RELEASE_GATE,
+                    code: "MANUFACTURER_SPEC_INVALID",
+                    message_de: "Ungueltige Herstellerspezifikation (${spec.product_code} Rev. ${spec.product_revision}): ${joined}",
+                })
+            }
+        }
+        .None => {}
+    }
+
+    let aids = analysis_node_ids()
+    let lowest_level = ValidationLevel.PhysicallyValidated
+    let ai = 0u64
+    while ai < 5u64 {
+        let aid = aids[ai].clone()
+        let node = match g.nodes.lookup_str(aid) {
+            .Some(n) => n,
+            .None => {
+                lowest_level = ValidationLevel.AnalyticalEstimate
+                violations.push(PolicyViolation {
+                    node_id: aid.clone(),
+                    code: "MISSING_NODE",
+                    message_de: "Pflicht-Evidenzknoten '${aid}' fehlt im Nachweisgraph.",
+                })
+                ai += 1u64
+                continue
+            }
+        }
+        lowest_level = ValidationLevel.min_of(lowest_level, node.validation)
+        let nid = node.id.id.clone()
+        if node.solver_verdict == cad_core.engineering.VerificationVerdict.SolverError {
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "SOLVER_ERROR_PRESERVED",
+                message_de: "Knoten '${nid}' meldet unveraenderten SolverError (auch ein Pruefbericht darf Solver-Fehler nicht verdecken).",
+            })
+        }
+        match node.physical_validation {
+            .Some(pv) => {
+                if !pv.passed_physical_test {
+                    violations.push(PolicyViolation {
+                        node_id: nid.clone(),
+                        code: "PHYSICAL_TEST_FAILED",
+                        message_de: "Physischer Pruefbericht '${pv.test_report_ref}' fuer Knoten '${nid}' war FAIL.",
+                    })
+                }
+                if pv.bound_input_hash != node.input_hash {
+                    violations.push(PolicyViolation {
+                        node_id: nid.clone(),
+                        code: "PHYSICAL_TEST_STALE",
+                        message_de: "Physischer Pruefbericht '${pv.test_report_ref}' gehoert zu einer veralteten Eingabe-Revision.",
+                    })
+                }
+            }
+            .None => {}
+        }
+
+        // Verify append-only SHA-256 hash chain + PASS-after-FAIL conflict detection
+        let expected_prev: Option<str> = Option<str>.None
+        let chain_ok = true
+        let has_fail_curr = false
+        let hi = 0u64
+        while hi < node.physical_validation_history.len() {
+            let rec = node.physical_validation_history[hi].clone()
+            if rec.sequence != hi + 1u64 || rec.prev_record_sha256 != expected_prev {
+                chain_ok = false
+            }
+            if !rec.passed_physical_test && rec.bound_input_hash == node.input_hash {
+                has_fail_curr = true
+            }
+            expected_prev = Option<str>.Some(
+                cad_core.sha256.ContentHash.from_str(std.json.encode(rec)).hex
+            )
+            hi += 1u64
+        }
+        if !chain_ok {
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "PHYSICAL_HISTORY_TAMPERED",
+                message_de: "Hash-Kette der physischen Pruefhistorie fuer Knoten '${nid}' ist beschaedigt oder manipuliert.",
+            })
+        }
+        let curr_pass_same = match node.physical_validation {
+            .Some(pv) => pv.passed_physical_test && pv.bound_input_hash == node.input_hash,
+            .None => false,
+        }
+        if has_fail_curr && curr_pass_same {
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "PHYSICAL_TEST_CONFLICT",
+                message_de: "Knoten '${nid}' besitzt einen frueheren physischen FAIL-Pruefbericht auf derselben unveraenderten Eingabe-Revision.",
+            })
+        }
+
+        if policy.forbid_stale && node.status == EvidenceStatus.Stale {
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "STALE_EVIDENCE",
+                message_de: "Knoten '${nid}' ist veraltet (Stale) — Neuberechnung nach Parameteraenderung erforderlich.",
+            })
+        }
+        if policy.require_all_pass
+            && (node.verdict != cad_core.engineering.VerificationVerdict.Pass
+                || node.status != EvidenceStatus.Valid)
+        {
+            let st_s = EvidenceStatus.label(node.status)
+            let vv_s = verdict_label(node.verdict)
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "VERDICT_NOT_PASS",
+                message_de: "Knoten '${nid}' hat Status ${st_s} / Verdict ${vv_s} (PASS erforderlich).",
+            })
+        }
+        let req_level = match policy.per_node_min_level.lookup_str(aid) {
+            .Some(pl) => ValidationLevel.max_of(pl, policy.min_validation_level),
+            .None => policy.min_validation_level,
+        }
+        if ValidationLevel.rank(node.validation) < ValidationLevel.rank(req_level) {
+            let nl = ValidationLevel.label(node.validation)
+            let rl = ValidationLevel.label(req_level)
+            violations.push(PolicyViolation {
+                node_id: nid.clone(),
+                code: "VALIDATION_LEVEL_TOO_LOW",
+                message_de: "Knoten '${nid}' erreicht nur ${nl}, Policy '${policy.name}' verlangt mindestens ${rl}.",
+            })
+        }
+        match policy.max_node_uncertainty.lookup_str(aid) {
+            .Some(max_u) => {
+                match node.uncertainty.expanded_uncertainty {
+                    .Some(u) => {
+                        if !u.is_finite() || u > max_u {
+                            let us = cad_core.sha256.fmt_f64_fixed(u, 4u64)
+                            let ms = cad_core.sha256.fmt_f64_fixed(max_u, 4u64)
+                            violations.push(PolicyViolation {
+                                node_id: nid.clone(),
+                                code: "UNCERTAINTY_EXCEEDED",
+                                message_de: "Knoten '${nid}': Unsicherheit ${us} ${node.uncertainty.unit} ueberschreitet Policy-Limit ${ms} ${node.uncertainty.unit}.",
+                            })
+                        }
+                    }
+                    .None => {
+                        violations.push(PolicyViolation {
+                            node_id: nid.clone(),
+                            code: "UNCERTAINTY_MISSING",
+                            message_de: "Knoten '${nid}' weist keine quantifizierte Mess-/Modellunsicherheit aus.",
+                        })
+                    }
+                }
+            }
+            .None => {}
+        }
+        ai += 1u64
+    }
+
+    let compliant = violations.is_empty()
+    let ll = ValidationLevel.label(lowest_level)
+    let summary_de = if compliant {
+        "POLICY PASS '${policy.name}': Alle 5 Evidenzknoten erfuellen Freigabestufe ${ll}, Zertifikat integer."
+    } else {
+        let vcnt = violations.len()
+        let cs = if cert_ok { "OK" } else { "TAMPERED" }
+        "POLICY BLOCKED '${policy.name}': ${vcnt} Verstoss/Verstoesse (niedrigste Stufe: ${ll}, Zertifikat=${cs})."
+    }
+
+    PolicyEvaluationReport {
+        policy_name: policy.name.clone(),
+        compliant: compliant,
+        certificate_intact: cert_ok,
+        lowest_validation_level: lowest_level,
+        violations: violations,
+        summary_de: summary_de,
+    }
+}
+
+pub fn EngineeringEvidenceGraph.evaluate_policy(
+    g: EngineeringEvidenceGraph,
+    policy: ValidationPolicy,
+) -> PolicyEvaluationReport {
+    EngineeringEvidenceGraph.evaluate_policy_with_key(g, policy, Option<[u8]>.None)
+}
+
+/// Authoritative unified release evaluator unifying policy governance, solver errors,
+/// physical test discrepancies, staleness, and cryptographic HMAC verification.
+pub fn EngineeringEvidenceGraph.evaluate_release_with_key(
+    g: EngineeringEvidenceGraph,
+    policy: ValidationPolicy,
+    hmac_key: Option<[u8]>,
+) -> ReleaseDecision {
+    let report = EngineeringEvidenceGraph.evaluate_policy_with_key(g, policy, hmac_key)
+    let has_se = g.overall_verdict == cad_core.engineering.VerificationVerdict.SolverError
+        || for v in report.violations {
+            if v.code == "SOLVER_ERROR_PRESERVED" { break true }
+        } else { false }
+    let has_pf = g.overall_verdict == cad_core.engineering.VerificationVerdict.Fail
+        || for v in report.violations {
+            if v.code == "PHYSICAL_TEST_FAILED" { break true }
+        } else { false }
+
+    let verdict = if has_se {
+        cad_core.engineering.VerificationVerdict.SolverError
+    } else if has_pf {
+        cad_core.engineering.VerificationVerdict.Fail
+    } else if !report.compliant || !g.release_allowed {
+        cad_core.engineering.VerificationVerdict.NotVerified
+    } else {
+        cad_core.engineering.VerificationVerdict.Pass
+    }
+    let release_allowed = report.compliant
+        && g.release_allowed
+        && verdict == cad_core.engineering.VerificationVerdict.Pass
+    ReleaseDecision {
+        verdict: verdict,
+        release_allowed: release_allowed,
+        policy_report: report,
+    }
+}
+
+pub fn EngineeringEvidenceGraph.evaluate_release(
+    g: EngineeringEvidenceGraph,
+    policy: ValidationPolicy,
+) -> ReleaseDecision {
+    EngineeringEvidenceGraph.evaluate_release_with_key(g, policy, Option<[u8]>.None)
+}

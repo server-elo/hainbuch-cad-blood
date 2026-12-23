@@ -1,0 +1,567 @@
+namespace cad_core.engineering
+
+// Strongly typed SI physical units, ISO 14253-1 conservative guard-band verification gates,
+// and cryptographically SHA-256-verified manufacturer specification bindings.
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct LengthMm { pub value: f64 }
+
+pub fn LengthMm.new(v: f64) -> LengthMm { LengthMm { value: v } }
+pub fn LengthMm.meters(l: LengthMm) -> f64 { l.value * 1.0e-3 }
+pub fn LengthMm.micrometers(l: LengthMm) -> f64 { l.value * 1000.0 }
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct ForceN { pub value: f64 }
+
+pub fn ForceN.new(v: f64) -> ForceN { ForceN { value: v } }
+pub fn ForceN.kilonewtons(f: ForceN) -> f64 { f.value * 1.0e-3 }
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct TorqueNm { pub value: f64 }
+
+pub fn TorqueNm.new(v: f64) -> TorqueNm { TorqueNm { value: v } }
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct Rpm { pub value: f64 }
+
+pub fn Rpm.new(v: f64) -> Rpm { Rpm { value: v } }
+pub fn Rpm.omega_rad_s(r: Rpm) -> f64 { 2.0 * std.f64.PI * r.value / 60.0 }
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct TemperatureDeltaK { pub value: f64 }
+
+pub fn TemperatureDeltaK.new(v: f64) -> TemperatureDeltaK { TemperatureDeltaK { value: v } }
+
+@derive(Copy, std.Eq, std.Ord, std.Json)
+pub struct PressureMpa { pub value: f64 }
+
+pub fn PressureMpa.new(v: f64) -> PressureMpa { PressureMpa { value: v } }
+
+/// Unified conservative engineering verification verdict.
+@derive(Copy, std.Eq, std.Json)
+pub enum VerificationVerdict {
+    Pass,
+    Fail,
+    NotVerified,
+    SolverError,
+}
+
+/// Conservative ISO 14253-1 upper-limit decision rule:
+/// - `value + U <= upper_limit` -> `Pass`
+/// - `value - U > upper_limit`  -> `Fail`
+/// - Otherwise (uncertainty band overlaps boundary or invalid inputs) -> `NotVerified`.
+pub fn evaluate_upper_limit(
+    value: f64,
+    expanded_uncertainty: f64,
+    upper_limit: f64,
+) -> VerificationVerdict {
+    if !value.is_finite()
+        || !expanded_uncertainty.is_finite()
+        || expanded_uncertainty < 0.0
+        || !upper_limit.is_finite()
+    {
+        return .NotVerified
+    }
+    if value + expanded_uncertainty <= upper_limit + 1e-12 {
+        .Pass
+    } else if value - expanded_uncertainty > upper_limit + 1e-12 {
+        .Fail
+    } else {
+        .NotVerified
+    }
+}
+
+/// Conservative ISO 14253-1 lower-limit decision rule:
+/// - `value - U >= lower_limit` -> `Pass`
+/// - `value + U < lower_limit`  -> `Fail`
+/// - Otherwise -> `NotVerified`.
+pub fn evaluate_lower_limit(
+    value: f64,
+    expanded_uncertainty: f64,
+    lower_limit: f64,
+) -> VerificationVerdict {
+    if !value.is_finite()
+        || !expanded_uncertainty.is_finite()
+        || expanded_uncertainty < 0.0
+        || !lower_limit.is_finite()
+    {
+        return .NotVerified
+    }
+    if value - expanded_uncertainty >= lower_limit - 1e-12 {
+        .Pass
+    } else if value + expanded_uncertainty < lower_limit - 1e-12 {
+        .Fail
+    } else {
+        .NotVerified
+    }
+}
+
+/// Revision-bound manufacturer product specification with cryptographic SHA-256 integrity binding.
+@derive(std.Eq, std.Json)
+pub struct ManufacturerSpecBinding {
+    pub manufacturer: str,
+    pub product_family: str,
+    pub product_code: str,
+    pub product_revision: str,
+    pub datasheet_ref: str,
+    pub spec_sha256: str,
+    pub max_rpm: Rpm,
+    pub max_axial_draw_force_n: ForceN,
+    pub max_clamping_force_n: Option<ForceN>,
+    pub min_workpiece_od_mm: Option<LengthMm>,
+    pub max_workpiece_od_mm: Option<LengthMm>,
+}
+
+fn push_opt_f64(mut out: std.bytes.Bytes, opt: Option<f64>) {
+    match opt {
+        .Some(v) => out.push_str(cad_core.sha256.fmt_f64_fixed(v, 6u64)),
+        .None => out.push_str("null"),
+    }
+}
+
+/// Computes deterministic canonical SHA-256 over all normative specification fields.
+pub fn ManufacturerSpecBinding.compute_canonical_spec_sha256(s: ManufacturerSpecBinding) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("datasheet_ref=")
+    b.push_str(s.datasheet_ref.trim())
+    b.push_str("|manufacturer=")
+    b.push_str(s.manufacturer.trim())
+    b.push_str("|max_axial_draw_force_n=")
+    b.push_str(cad_core.sha256.fmt_f64_fixed(s.max_axial_draw_force_n.value, 6u64))
+    b.push_str("|max_clamping_force_n=")
+    let mcf = match s.max_clamping_force_n { .Some(f) => Option<f64>.Some(f.value), .None => Option<f64>.None }
+    push_opt_f64(mut b, mcf)
+    b.push_str("|max_rpm=")
+    b.push_str(cad_core.sha256.fmt_f64_fixed(s.max_rpm.value, 6u64))
+    b.push_str("|max_workpiece_od_mm=")
+    let max_od = match s.max_workpiece_od_mm { .Some(l) => Option<f64>.Some(l.value), .None => Option<f64>.None }
+    push_opt_f64(mut b, max_od)
+    b.push_str("|min_workpiece_od_mm=")
+    let min_od = match s.min_workpiece_od_mm { .Some(l) => Option<f64>.Some(l.value), .None => Option<f64>.None }
+    push_opt_f64(mut b, min_od)
+    b.push_str("|product_code=")
+    b.push_str(s.product_code.trim())
+    b.push_str("|product_family=")
+    b.push_str(s.product_family.trim())
+    b.push_str("|product_revision=")
+    b.push_str(s.product_revision.trim())
+    cad_core.sha256.sha256_hex(b.view_of())
+}
+
+pub fn ManufacturerSpecBinding.with_computed_hash(move s: ManufacturerSpecBinding) -> ManufacturerSpecBinding {
+    let h = s.compute_canonical_spec_sha256()
+    ManufacturerSpecBinding { spec_sha256: h, ..s }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates structural and cryptographic SHA-256 provenance integrity of the spec binding.
+pub fn ManufacturerSpecBinding.validate_integrity(s: ManufacturerSpecBinding) -> Vec<str> {
+    let errs: Vec<str> = Vec.new()
+    if s.manufacturer.trim().is_empty() {
+        errs.push("Herstellername (manufacturer) fehlt.")
+    }
+    if s.product_code.trim().is_empty() {
+        errs.push("Produktkennung (product_code) fehlt.")
+    }
+    if s.product_revision.trim().is_empty() {
+        errs.push("Produktrevision (product_revision) fehlt.")
+    }
+    if s.datasheet_ref.trim().is_empty() {
+        errs.push("Datenblatt-Referenz (datasheet_ref) fehlt.")
+    }
+    let ch = cad_core.sha256.ContentHash { hex: s.spec_sha256.clone() }
+    if !ch.is_valid_hex() {
+        errs.push("Ungueltiger spec_sha256-Hash (erwartet 64 Hex-Zeichen fuer Herstellerdatenblatt).")
+    } else {
+        let expected_sha = s.compute_canonical_spec_sha256()
+        if !eq_ignore_ascii_case(s.spec_sha256, expected_sha) {
+            errs.push("Herstellerspezifikation spec_sha256 stimmt nicht mit den kanonischen Datenblattwerten ueberein — Datenblattbindung moeglicherweise manipuliert.")
+        }
+    }
+    if !s.max_rpm.value.is_finite() || s.max_rpm.value <= 0.0 {
+        errs.push("Hersteller-Grenzdrehzahl max_rpm muss endlich und > 0 sein.")
+    }
+    if !s.max_axial_draw_force_n.value.is_finite() || s.max_axial_draw_force_n.value <= 0.0 {
+        errs.push("Hersteller-Maximalzugkraft max_axial_draw_force_n muss endlich und > 0 sein.")
+    }
+    if s.max_clamping_force_n is .Some(fmax) {
+        if !fmax.value.is_finite() || fmax.value <= 0.0 {
+            errs.push("Hersteller-Maximalspannkraft max_clamping_force_n muss endlich und > 0 sein.")
+        }
+    }
+    if s.min_workpiece_od_mm is .Some(dmin) {
+        if !dmin.value.is_finite() || dmin.value <= 0.0 {
+            errs.push("min_workpiece_od_mm muss endlich und > 0 sein.")
+        }
+    }
+    if s.max_workpiece_od_mm is .Some(dmax) {
+        if !dmax.value.is_finite() || dmax.value <= 0.0 {
+            errs.push("max_workpiece_od_mm muss endlich und > 0 sein.")
+        }
+    }
+    if s.min_workpiece_od_mm is .Some(dmin) {
+        if s.max_workpiece_od_mm is .Some(dmax) {
+            if dmin.value.is_finite() && dmax.value.is_finite() && dmin.value > dmax.value {
+                errs.push("Ungueltiger Werkstueck-Spannbereich (min_workpiece_od_mm > max_workpiece_od_mm).")
+            }
+        }
+    }
+    errs
+}
+
+/// Checks whether an `EngineeringScenario` operates strictly within this bound product revision's limits.
+pub fn ManufacturerSpecBinding.check_scenario_compliance(
+    s: ManufacturerSpecBinding,
+    scenario: EngineeringScenario,
+) -> Vec<str> {
+    let violations = s.validate_integrity()
+    let mfg = s.manufacturer.trim()
+    let pcode = s.product_code.trim()
+    let prev = s.product_revision.trim()
+    let dref = s.datasheet_ref.trim()
+    let tag = "${mfg} ${pcode} Rev. ${prev} (${dref})"
+    if scenario.operating_rpm.value > s.max_rpm.value + 1e-6 {
+        let op_s = cad_core.sha256.fmt_f64_fixed(scenario.operating_rpm.value, 0u64)
+        let mx_s = cad_core.sha256.fmt_f64_fixed(s.max_rpm.value, 0u64)
+        violations.push("Herstellerspezifikation ${tag}: Betriebsdrehzahl ${op_s} rpm ueberschreitet max_rpm ${mx_s} rpm.")
+    }
+    if scenario.manufacturer_max_rpm is .Some(sc_mfg) {
+        if sc_mfg.value > s.max_rpm.value + 1e-6 {
+            let sm_s = cad_core.sha256.fmt_f64_fixed(sc_mfg.value, 0u64)
+            let mx_s = cad_core.sha256.fmt_f64_fixed(s.max_rpm.value, 0u64)
+            violations.push("Herstellerspezifikation ${tag}: Szenario manufacturer_max_rpm ${sm_s} rpm ueberschreitet revidierte Datenblattgrenze ${mx_s} rpm.")
+        }
+    }
+    if scenario.axial_draw_force.value > s.max_axial_draw_force_n.value + 1e-6 {
+        let ax_s = cad_core.sha256.fmt_f64_fixed(scenario.axial_draw_force.value, 0u64)
+        let mx_s = cad_core.sha256.fmt_f64_fixed(s.max_axial_draw_force_n.value, 0u64)
+        violations.push("Herstellerspezifikation ${tag}: Zugkraft ${ax_s} N ueberschreitet max_axial_draw_force_n ${mx_s} N.")
+    }
+    if s.min_workpiece_od_mm is .Some(dmin) {
+        if scenario.workpiece_od.value < dmin.value - 1e-6 {
+            let od_s = cad_core.sha256.fmt_f64_fixed(scenario.workpiece_od.value, 2u64)
+            let mn_s = cad_core.sha256.fmt_f64_fixed(dmin.value, 2u64)
+            violations.push("Herstellerspezifikation ${tag}: Werkstueck-AD ${od_s} mm unterhalb min_workpiece_od_mm ${mn_s} mm.")
+        }
+    }
+    if s.max_workpiece_od_mm is .Some(dmax) {
+        if scenario.workpiece_od.value > dmax.value + 1e-6 {
+            let od_s = cad_core.sha256.fmt_f64_fixed(scenario.workpiece_od.value, 2u64)
+            let mx_s = cad_core.sha256.fmt_f64_fixed(dmax.value, 2u64)
+            violations.push("Herstellerspezifikation ${tag}: Werkstueck-AD ${od_s} mm oberhalb max_workpiece_od_mm ${mx_s} mm.")
+        }
+    }
+    violations
+}
+
+/// Shared multi-physics operating scenario synchronizing speed, temperature, clamping loads,
+/// overhang, material, and minimum wall/runout criteria across all Hainbuch precision engines.
+@derive(std.Json)
+pub struct EngineeringScenario {
+    pub operating_rpm: Rpm,
+    pub manufacturer_max_rpm: Option<Rpm>,
+    pub manufacturer_spec: Option<ManufacturerSpecBinding>,
+    pub delta_temp_k: TemperatureDeltaK,
+    pub axial_draw_force: ForceN,
+    pub cone_half_angle_deg: f64,
+    pub cutting_torque: TorqueNm,
+    pub axial_cutting_force: ForceN,
+    pub workpiece_od: LengthMm,
+    pub workpiece_id: LengthMm,
+    pub workpiece_material: cad_core.materials.MaterialKind,
+    pub workpiece_friction_mu: f64,
+    pub friction_uncertainty_pct: f64,
+    pub min_wall: LengthMm,
+    pub target_max_tir_um: f64,
+    pub overhang: LengthMm,
+    pub bearing_stiffness_n_mm: f64,
+    pub spin_axis: cad_core.metrology.BalancingAxis,
+}
+
+pub fn EngineeringScenario.default() -> EngineeringScenario {
+    EngineeringScenario {
+        operating_rpm: Rpm.new(6000.0),
+        manufacturer_max_rpm: .Some(Rpm.new(8000.0)),
+        manufacturer_spec: .None,
+        delta_temp_k: TemperatureDeltaK.new(15.0),
+        axial_draw_force: ForceN.new(42000.0),
+        cone_half_angle_deg: 15.0,
+        cutting_torque: TorqueNm.new(110.0),
+        axial_cutting_force: ForceN.new(2000.0),
+        workpiece_od: LengthMm.new(40.0),
+        workpiece_id: LengthMm.new(0.0),
+        workpiece_material: cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.22,
+        friction_uncertainty_pct: 15.0,
+        min_wall: LengthMm.new(2.0),
+        target_max_tir_um: 18.0,
+        overhang: LengthMm.new(55.0),
+        bearing_stiffness_n_mm: 220000.0,
+        spin_axis: cad_core.metrology.BalancingAxis.Y,
+    }
+}
+
+/// Returns the strictest applicable manufacturer maximum rotational speed (rpm).
+pub fn EngineeringScenario.effective_manufacturer_max_rpm(sc: EngineeringScenario) -> Option<f64> {
+    match sc.manufacturer_max_rpm {
+        .Some(a) => match sc.manufacturer_spec {
+            .Some(spec) => .Some(a.value.min(spec.max_rpm.value)),
+            .None => .Some(a.value),
+        },
+        .None => match sc.manufacturer_spec {
+            .Some(spec) => .Some(spec.max_rpm.value),
+            .None => .None,
+        },
+    }
+}
+
+/// Joint multi-physics engineering release report produced from a single `EngineeringScenario`.
+@derive(std.Json)
+pub struct CoupledEnvelopeReport {
+    pub overall_verdict: VerificationVerdict,
+    pub passed: bool,
+    pub clamping_verdict: VerificationVerdict,
+    pub wall_thickness_verdict: VerificationVerdict,
+    pub rotordynamics_verdict: VerificationVerdict,
+    pub monte_carlo_verdict: VerificationVerdict,
+    pub limiting_factors: Vec<str>,
+    pub coupled_thermal_drift_um: f64,
+    pub clamping: Option<cad_core.clamping.ClampingAnalysisReport>,
+    pub rotordynamics: Option<cad_core.rotordynamics.CampbellReport>,
+    pub monte_carlo_3d: cad_core.metrology.MonteCarlo3DReport,
+    pub summary_de: str,
+}
+
+fn verdict_label(v: VerificationVerdict) -> str {
+    match v {
+        VerificationVerdict.Pass => "Pass",
+        VerificationVerdict.Fail => "Fail",
+        VerificationVerdict.NotVerified => "NotVerified",
+        VerificationVerdict.SolverError => "SolverError",
+    }
+}
+
+/// Evaluates Clamping, Wall-Thickness (supplied as optional `(min_wall_mm, uncertainty_mm)`),
+/// Campbell Rotordynamics, and 3D TIR Monte-Carlo together from one synchronized `EngineeringScenario`.
+pub fn evaluate_coupled_engineering_envelope(
+    chuck_material: cad_core.materials.MaterialKind,
+    mp: cad_core.materials.MassProperties,
+    inertia: cad_core.materials.InertiaTensor,
+    measured_min_wall_mm: Option<(f64, f64)>,
+    scenario: EngineeringScenario,
+) -> CoupledEnvelopeReport {
+    let limiting_factors: Vec<str> = Vec.new()
+
+    // 1. Clamping system coupled to shared operating_rpm, manufacturer_max_rpm, delta_temp_k & loads
+    let ccfg = cad_core.clamping.infer_clamping_config_from_mass_props(mp, chuck_material)
+    ccfg.axial_draw_force_n = scenario.axial_draw_force.value
+    ccfg.cutting_torque_nm = scenario.cutting_torque.value
+    ccfg.axial_cutting_force_n = scenario.axial_cutting_force.value
+    ccfg.workpiece_od_mm = scenario.workpiece_od.value
+    ccfg.workpiece_id_mm = scenario.workpiece_id.value
+    ccfg.workpiece_material = scenario.workpiece_material
+    ccfg.workpiece_friction_mu = scenario.workpiece_friction_mu
+    ccfg.friction_uncertainty_pct = scenario.friction_uncertainty_pct
+    ccfg.cone_half_angle_deg = scenario.cone_half_angle_deg
+    ccfg.delta_temp_c = scenario.delta_temp_k.value
+    ccfg.operating_rpm = scenario.operating_rpm.value
+    let eff_mfg_max_rpm = scenario.effective_manufacturer_max_rpm()
+    ccfg.manufacturer_max_rpm = eff_mfg_max_rpm
+    ccfg.max_rpm = match eff_mfg_max_rpm {
+        .Some(r) => (r * 1.35).max(scenario.operating_rpm.value * 1.25).max(6000.0),
+        .None => (scenario.operating_rpm.value * 2.0).max(6000.0),
+    }
+
+    let spec_violations: Vec<str> = match scenario.manufacturer_spec {
+        .Some(spec) => spec.check_scenario_compliance(scenario),
+        .None => Vec.new(),
+    }
+
+    let clamp_res: Result<cad_core.clamping.ClampingAnalysisReport, str> = try {
+        Result.Ok(cad_core.clamping.analyze_clamping_system(ccfg)?)
+    } catch {
+        cad_core.clamping.ClampingError { message } => Result.Err(message),
+    }
+    let (clamping_opt, clamping_verdict): (Option<cad_core.clamping.ClampingAnalysisReport>, VerificationVerdict) =
+        match clamp_res {
+            Result.Ok(rep) => {
+                let v = match rep.verdict {
+                    cad_core.clamping.ClampingVerdict.Pass => VerificationVerdict.Pass,
+                    cad_core.clamping.ClampingVerdict.Fail => {
+                        limiting_factors.push("Spannkraft: ${rep.operating_envelope.limiting_factor}")
+                        VerificationVerdict.Fail
+                    }
+                    cad_core.clamping.ClampingVerdict.NotVerified => VerificationVerdict.NotVerified,
+                }
+                (.Some(rep), v)
+            }
+            Result.Err(e) => {
+                limiting_factors.push("Spannkraft-Eingabefehler: ${e}")
+                (.None, VerificationVerdict.SolverError)
+            }
+        }
+
+    if spec_violations.len() > 0u64 {
+        let svi = 0u64
+        while svi < spec_violations.len() {
+            limiting_factors.push(spec_violations[svi].clone())
+            svi += 1u64
+        }
+        if clamping_verdict != VerificationVerdict.SolverError {
+            clamping_verdict = VerificationVerdict.Fail
+        }
+    }
+    if scenario.manufacturer_spec is .Some(spec) {
+        if clamping_opt is .Some(rep) {
+            if spec.max_clamping_force_n is .Some(fmax) {
+                let static_peak_n = (rep.static_radial_force_n + rep.thermal_radial_shift_n).max(0.0)
+                let peak_radial_n = rep.operating_point.effective_radial_force_n.max(static_peak_n)
+                if peak_radial_n > fmax.value + 1e-6 {
+                    let pk_s = cad_core.sha256.fmt_f64_fixed(peak_radial_n, 0u64)
+                    let fm_s = cad_core.sha256.fmt_f64_fixed(fmax.value, 0u64)
+                    limiting_factors.push("Herstellerspezifikation ${spec.product_code} Rev. ${spec.product_revision}: Maximale Spannkraft ${pk_s} N (Statisch/Betrieb) ueberschreitet max_clamping_force_n ${fm_s} N.")
+                    if clamping_verdict != VerificationVerdict.SolverError {
+                        clamping_verdict = VerificationVerdict.Fail
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Wall thickness ISO 14253-1 conservative lower-limit gate
+    let wall_verdict: VerificationVerdict = match measured_min_wall_mm {
+        .Some((min_t, unc_t)) => {
+            let v = evaluate_lower_limit(min_t, unc_t, scenario.min_wall.value)
+            if v == VerificationVerdict.Fail {
+                let mt_s = cad_core.sha256.fmt_f64_fixed(min_t, 2u64)
+                let mw_s = cad_core.sha256.fmt_f64_fixed(scenario.min_wall.value, 2u64)
+                limiting_factors.push("Wandstaerke: t_min=${mt_s} mm < ${mw_s} mm")
+            } else if v == VerificationVerdict.NotVerified {
+                limiting_factors.push("Wandstaerke: NOT_VERIFIED (Abdeckung/Unsicherheit)")
+            }
+            v
+        }
+        .None => {
+            limiting_factors.push("Wandstaerke: NOT_VERIFIED (keine B-Rep-Wandstaerkenmessung)")
+            VerificationVerdict.NotVerified
+        }
+    }
+
+    // 3. Coupled 4-DOF gyroscopic Campbell diagram
+    let camp_cfg = cad_core.rotordynamics.CampbellConfig.default()
+    camp_cfg.spin_axis = scenario.spin_axis
+    camp_cfg.operating_rpm = scenario.operating_rpm.value
+    camp_cfg.max_rpm = ccfg.max_rpm.max(scenario.operating_rpm.value * 2.0)
+    camp_cfg.bearing_stiffness_n_mm = scenario.bearing_stiffness_n_mm
+    camp_cfg.overhang_mm = scenario.overhang.value
+    let cb = cad_core.rotordynamics.compute_campbell_diagram(
+        mp,
+        inertia,
+        cad_core.materials.MaterialKind.density_g_cm3(chuck_material),
+        camp_cfg,
+    )
+    let rotor_verdict = match cb.status {
+        cad_core.rotordynamics.CampbellStatus.Pass => VerificationVerdict.Pass,
+        cad_core.rotordynamics.CampbellStatus.Fail => {
+            limiting_factors.push("Rotordynamik: Resonanzabstand unterschritten")
+            VerificationVerdict.Fail
+        }
+        cad_core.rotordynamics.CampbellStatus.NotVerified => {
+            limiting_factors.push("Rotordynamik: NOT_VERIFIED")
+            VerificationVerdict.NotVerified
+        }
+    }
+    let rotor_opt: Option<cad_core.rotordynamics.CampbellReport> = .Some(cb)
+
+    // 4. Coupled 3D TIR Monte-Carlo: thermal drift scales directly with scenario.delta_temp_k
+    let thermal_drift_um = (cad_core.materials.MaterialKind.thermal_expansion_per_k(chuck_material)
+        * scenario.workpiece_od.micrometers()
+        * 0.5
+        * scenario.delta_temp_k.value.abs()
+        * 0.35)
+        .max(0.5)
+    let mc_cfg = cad_core.metrology.MonteCarlo3DConfig.default()
+    mc_cfg.eval_overhang_mm = scenario.overhang.value
+    mc_cfg.target_max_tir_um = scenario.target_max_tir_um
+    let mci = 0u64
+    while mci < mc_cfg.sources.len() {
+        if mc_cfg.sources[mci].kind == cad_core.metrology.Tolerance3DKind.ThermalDrift {
+            mc_cfg.sources[mci].tol_3sigma_um = thermal_drift_um
+        }
+        mci += 1u64
+    }
+    let mc = cad_core.metrology.run_3d_tolerance_monte_carlo(mc_cfg)
+    let mc_verdict = match mc.status {
+        cad_core.metrology.MetrologyStatus.Pass => VerificationVerdict.Pass,
+        cad_core.metrology.MetrologyStatus.Fail => {
+            let p99_s = cad_core.sha256.fmt_f64_fixed(mc.p9973_tir_um, 1u64)
+            let tgt_s = cad_core.sha256.fmt_f64_fixed(scenario.target_max_tir_um, 1u64)
+            let cpk_s = cad_core.sha256.fmt_f64_fixed(mc.cpk_quantile, 2u64)
+            limiting_factors.push("3D-Rundlauf: P99.73=${p99_s} um > ${tgt_s} um (Cpk_q=${cpk_s})")
+            VerificationVerdict.Fail
+        }
+        cad_core.metrology.MetrologyStatus.NotVerified => VerificationVerdict.NotVerified,
+    }
+
+    let all_verdicts = [clamping_verdict, wall_verdict, rotor_verdict, mc_verdict]
+    let any_solver_err = for v in all_verdicts {
+        if v == VerificationVerdict.SolverError { break true }
+    } else { false }
+    let any_fail = for v in all_verdicts {
+        if v == VerificationVerdict.Fail { break true }
+    } else { false }
+    let any_unverified = for v in all_verdicts {
+        if v == VerificationVerdict.NotVerified { break true }
+    } else { false }
+    let overall_verdict = if any_solver_err {
+        VerificationVerdict.SolverError
+    } else if any_fail {
+        VerificationVerdict.Fail
+    } else if any_unverified {
+        VerificationVerdict.NotVerified
+    } else {
+        VerificationVerdict.Pass
+    }
+    let passed = overall_verdict == VerificationVerdict.Pass
+
+    let ov_s = verdict_label(overall_verdict)
+    let op_s = cad_core.sha256.fmt_f64_fixed(scenario.operating_rpm.value, 0u64)
+    let dt_raw = cad_core.sha256.fmt_f64_fixed(scenario.delta_temp_k.value, 1u64)
+    let dt_s = if scenario.delta_temp_k.value >= 0.0 { "+${dt_raw}" } else { dt_raw }
+    let cv_s = verdict_label(clamping_verdict)
+    let wv_s = verdict_label(wall_verdict)
+    let rv_s = verdict_label(rotor_verdict)
+    let mv_s = verdict_label(mc_verdict)
+    let summary_de =
+        "${ov_s} (Gekoppeltes Szenario n=${op_s} rpm, dT=${dt_s} K): Spannkraft=${cv_s}, Wandstaerke=${wv_s}, Rotordynamik=${rv_s}, 3D-TIR=${mv_s}."
+
+    CoupledEnvelopeReport {
+        overall_verdict: overall_verdict,
+        passed: passed,
+        clamping_verdict: clamping_verdict,
+        wall_thickness_verdict: wall_verdict,
+        rotordynamics_verdict: rotor_verdict,
+        monte_carlo_verdict: mc_verdict,
+        limiting_factors: limiting_factors,
+        coupled_thermal_drift_um: thermal_drift_um,
+        clamping: clamping_opt,
+        rotordynamics: rotor_opt,
+        monte_carlo_3d: mc,
+        summary_de: summary_de,
+    }
+}

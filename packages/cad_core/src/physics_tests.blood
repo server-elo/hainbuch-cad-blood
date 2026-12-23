@@ -1,0 +1,632 @@
+namespace cad_core.physics_tests
+
+// Comprehensive analytical & Rust v19.0.1 parity test suite for
+// `materials`, `clamping`, `rotordynamics`, and `metrology`.
+
+test "materials_database_and_analytical_cylinder_parity" {
+    let all = cad_core.materials.MaterialKind.all()
+    assert all.len() == 11u64
+    assert cad_core.materials.MaterialKind.from_str_alias("  42CrMo4 ") == .Some(cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    assert cad_core.materials.MaterialKind.from_str_alias("CFK") == .Some(cad_core.materials.MaterialKind.CarbonFiberCFRP)
+    assert cad_core.materials.MaterialKind.from_str_alias("CCM-R") == .Some(cad_core.materials.MaterialKind.CarbonCeramicCCMR)
+    assert cad_core.materials.MaterialKind.from_str_alias("unknown_alloy") == .None
+    assert (cad_core.materials.MaterialKind.youngs_modulus_mpa(cad_core.materials.MaterialKind.AlloySteel42CrMo4) - 210000.0).abs() < 1e-9
+    assert (cad_core.materials.MaterialKind.yield_strength_mpa(cad_core.materials.MaterialKind.Inconel718) - 1035.0).abs() < 1e-9
+
+    let (mp, it) = cad_core.materials.analytical_cylinder_y(60.0, 80.0, 0.0, 0.0, 0.0)
+    let expected_vol = std.f64.PI * 3600.0 * 80.0
+    assert (mp.volume_mm3 - expected_vol).abs() < 1e-6
+    assert it.valid
+    let mi = cad_core.materials.InertiaTensor.mass_inertia_kg_mm2(it, 7.85)
+    let mass_kg = expected_vol * 7.85e-6
+    assert (mi.iyy - 0.5 * mass_kg * 3600.0).abs() < 1e-4
+    let rg = cad_core.materials.InertiaTensor.radii_of_gyration_mm(it, mp.volume_mm3)
+    let r_polar_gyr = 60.0 / 2.0f64.sqrt()
+    assert (rg.x - r_polar_gyr).abs() < 1e-9 || (rg.z - r_polar_gyr).abs() < 1e-9
+}
+
+test "clamping_wedge_centrifugal_lame_thermal_and_calibration_parity" {
+    // 1. Frictionless wedge ratio = cot(15 deg) = 3.7320508
+    let frictionless = cad_core.clamping.ClampingSystemConfig.default()
+    frictionless.axial_draw_force_n = 30000.0
+    frictionless.cone_half_angle_deg = 15.0
+    frictionless.cone_friction_mu = 0.0
+    frictionless.guide_friction_mu = 0.0
+    frictionless.collet_return_force_n = 0.0
+    frictionless.segment_mass_kg = 0.5
+    frictionless.segment_count = 3u32
+    frictionless.segment_cg_radius_mm = 40.0
+    frictionless.operating_rpm = 6000.0
+
+    let rep0 = cad_core.clamping.analyze_clamping_system(frictionless)?
+    let expected_cot = 1.0 / std.f64.tan(15.0 * std.f64.PI / 180.0)
+    assert (rep0.wedge_amplification_ratio - expected_cot).abs() < 1e-6
+    assert (rep0.static_radial_force_n - 30000.0 * expected_cot).abs() < 1e-3
+    assert rep0.summary_de.contains("F_r(0)=112.0 kN")
+    assert !rep0.summary_de.contains("{")
+
+    let omega = 2.0 * std.f64.PI * 6000.0 / 60.0
+    let expected_cf = 3.0 * 0.5 * 0.04 * omega * omega
+    assert (rep0.operating_point.centrifugal_loss_n - expected_cf).abs() < 1e-3
+    let pt_12k = rep0.speed_curve[rep0.speed_curve.len() - 1u64]
+    assert (pt_12k.centrifugal_loss_n - 4.0 * expected_cf).abs() < 1e-2
+
+    // 2. Hollow thin-walled Aluminum6061 tube Lamé hoop stress & crush failure detection
+    let hollow_tube = cad_core.clamping.ClampingSystemConfig.default()
+    hollow_tube.axial_draw_force_n = 45000.0
+    hollow_tube.workpiece_od_mm = 50.0
+    hollow_tube.workpiece_id_mm = 46.0
+    hollow_tube.clamping_length_mm = 20.0
+    hollow_tube.workpiece_material = cad_core.materials.MaterialKind.Aluminum6061
+    hollow_tube.chuck_material = cad_core.materials.MaterialKind.AlloySteel42CrMo4
+    hollow_tube.delta_temp_c = 30.0
+    hollow_tube.operating_rpm = 3000.0
+
+    let rep_tube = cad_core.clamping.analyze_clamping_system(hollow_tube)?
+    assert rep_tube.thermal_radial_shift_n > 0.0
+    let b = 25.0
+    let a = 23.0
+    let expected_hoop = 2.0 * rep_tube.operating_point.contact_pressure_mpa * b * b / (b * b - a * a)
+    assert (rep_tube.operating_point.workpiece_max_hoop_stress_mpa - expected_hoop).abs() < 1e-4
+    assert rep_tube.operating_point.crush_safety_factor < 1.25
+    assert !rep_tube.passed
+
+    // 2b. Manufacturer nameplate speed limit always blocks approval
+    let mfg_over = cad_core.clamping.ClampingSystemConfig.default()
+    mfg_over.operating_rpm = 7500.0
+    mfg_over.manufacturer_max_rpm = .Some(6000.0)
+    let rep_mfg = cad_core.clamping.analyze_clamping_system(mfg_over)?
+    assert rep_mfg.operating_envelope.manufacturer_limit_exceeded
+    assert !rep_mfg.passed
+
+    // 3. Invalid inputs rejected strictly
+    let bad = cad_core.clamping.ClampingSystemConfig.default()
+    bad.workpiece_id_mm = bad.workpiece_od_mm
+    let bad1_err = try {
+        let _ = cad_core.clamping.analyze_clamping_system(bad)?
+        false
+    } catch {
+        cad_core.clamping.ClampingError { .. } => true,
+    }
+    assert bad1_err
+
+    bad.workpiece_id_mm = 0.0
+    bad.axial_draw_force_n = std.f64.NAN
+    let bad2_err = try {
+        let _ = cad_core.clamping.analyze_clamping_system(bad)?
+        false
+    } catch {
+        cad_core.clamping.ClampingError { .. } => true,
+    }
+    assert bad2_err
+
+    // 4. Independent hand-computed DIN 6386 clamping-force calibration
+    let base_cfg = cad_core.clamping.ClampingSystemConfig.default()
+    base_cfg.axial_draw_force_n = 42000.0
+    base_cfg.collet_return_force_n = 1500.0
+    base_cfg.cone_half_angle_deg = 15.0
+    base_cfg.cone_friction_mu = 0.09
+    base_cfg.guide_friction_mu = 0.08
+    base_cfg.segment_count = 3u32
+    base_cfg.segment_mass_kg = 0.25
+    base_cfg.segment_cg_radius_mm = 38.0
+    base_cfg.delta_temp_c = 0.0
+
+    let true_rep = cad_core.clamping.analyze_clamping_system(base_cfg)?
+    assert true_rep.series_radial_stiffness_n_mm > 0.0
+    assert true_rep.series_radial_stiffness_n_mm < true_rep.workpiece_radial_stiffness_n_mm
+    assert true_rep.operating_point.chuck_radial_expansion_um > 0.0
+
+    let f_ax_eff_gt = 42000.0 - 1500.0
+    let f0_gt = f_ax_eff_gt * (1.0 / std.f64.tan(15.0 * std.f64.PI / 180.0 + std.f64.atan(0.145)) - 0.08)
+    let k_cf_gt = 3.0 * 0.42 * 0.038
+    let rpms: [f64; 4] = [0.0, 3000.0, 6000.0, 9000.0]
+    let samples: Vec<cad_core.clamping.ClampingMeasurement> = Vec.with_capacity(4u64)
+    let si = 0u64
+    while si < 4u64 {
+        let rpm = rpms[si]
+        let w = 2.0 * std.f64.PI * rpm / 60.0
+        samples.push(cad_core.clamping.ClampingMeasurement {
+            rpm: rpm,
+            radial_force_n: f0_gt - k_cf_gt * w * w,
+        })
+        si += 1u64
+    }
+    let cal = cad_core.clamping.calibrate_clamping_from_measurements(base_cfg, samples.view_of())?
+    assert cal.status == .Full
+    assert cal.accepted
+    assert (cal.calibrated_cone_friction_mu - 0.145).abs() < 1e-4
+    assert (cal.calibrated_config.segment_mass_kg - 0.42).abs() < 1e-4
+    assert cal.rms_fit_error_n < 1e-3
+    assert cal.summary_de.starts_with("VOLLKALIBRIERT (4 Pkt, 4 Drehzahlen):")
+    assert !cal.summary_de.contains("{")
+    let .Some(r2) = cal.r_squared else { assert false; return }
+    assert r2 > 0.999999
+    assert cal.mu_uncertainty.is_some() && cal.k_cf_uncertainty.is_some()
+
+    // 4b. Single-point -> Partial & r_squared == None
+    let single = [cad_core.clamping.ClampingMeasurement { rpm: 0.0, radial_force_n: f0_gt }]
+    let single_cal = cad_core.clamping.calibrate_clamping_from_measurements(base_cfg, single)?
+    assert single_cal.status == .Partial
+    assert single_cal.accepted
+    assert single_cal.r_squared.is_none()
+
+    // 4c. Rising curve -> PhysicallyInvalid
+    let rising = [
+        cad_core.clamping.ClampingMeasurement { rpm: 0.0, radial_force_n: 80000.0 },
+        cad_core.clamping.ClampingMeasurement { rpm: 6000.0, radial_force_n: 95000.0 },
+    ]
+    let rising_cal = cad_core.clamping.calibrate_clamping_from_measurements(base_cfg, rising)?
+    assert rising_cal.status == .PhysicallyInvalid
+    assert !rising_cal.accepted
+
+    // 4d. Frictionless-limit exceedance -> PhysicallyInvalid with > 10 kN real RMS discrepancy
+    let impossible_high_f = 40500.0 * (1.0 / std.f64.tan(15.0 * std.f64.PI / 180.0)) * 1.30
+    let clamped = [
+        cad_core.clamping.ClampingMeasurement { rpm: 0.0, radial_force_n: impossible_high_f },
+        cad_core.clamping.ClampingMeasurement { rpm: 4000.0, radial_force_n: impossible_high_f - 8000.0 },
+    ]
+    let clamped_cal = cad_core.clamping.calibrate_clamping_from_measurements(base_cfg, clamped)?
+    assert clamped_cal.status == .PhysicallyInvalid
+    assert !clamped_cal.accepted
+    assert clamped_cal.rms_fit_error_n > 10000.0
+}
+
+test "rotordynamics_campbell_sturm_anisotropic_and_singular_orbit_parity" {
+    // Solid steel rotor Ø120 mm x L=80 mm (exact analytical cylinder)
+    let (mp, inertia) = cad_core.materials.analytical_cylinder_y(60.0, 80.0, 0.0, 0.0, 0.0)
+    let density = 7.85
+    let pi = std.f64.PI
+
+    // 0. Sturm root-count theorem direct verification: (x - 1)(x - 2)(x - 5) = x^3 - 8x^2 + 17x - 10
+    let p_cubic: [f64; 4] = [1.0, -8.0, 17.0, -10.0]
+    assert cad_core.rotordynamics.sturm_distinct_real_root_count(p_cubic, 0.0, 10.0) == .Some(3u64)
+    assert cad_core.rotordynamics.sturm_distinct_real_root_count(p_cubic, 0.0, 3.0) == .Some(2u64)
+    // Repeated root (x - 2)^2 * (x - 4) = x^3 - 8x^2 + 20x - 16 has 2 distinct roots in (0, 6]
+    let p_rep: [f64; 4] = [1.0, -8.0, 20.0, -16.0]
+    assert cad_core.rotordynamics.sturm_distinct_real_root_count(p_rep, 0.0, 6.0) == .Some(2u64)
+
+    // 1. Zero-overhang analytical limit
+    let cfg_zero_l = cad_core.rotordynamics.CampbellConfig.default()
+    cfg_zero_l.operating_rpm = 12000.0
+    cfg_zero_l.max_rpm = 24000.0
+    cfg_zero_l.bearing_stiffness_n_mm = 50000.0
+    cfg_zero_l.bearing_span_mm = 80.0
+    cfg_zero_l.overhang_mm = 0.0
+
+    let rep0 = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_zero_l)
+    let k_r = 50000.0 * 1000.0
+    let k_theta = 0.5 * k_r * 0.08 * 0.08
+    let f_trans = (k_r / rep0.rotor_mass_kg).sqrt() / (2.0 * pi)
+    let f_tilt = (k_theta / rep0.transverse_inertia_kg_m2).sqrt() / (2.0 * pi)
+    let expected_f1 = f_trans.min(f_tilt)
+    let expected_f2 = f_trans.max(f_tilt)
+    assert (rep0.static_mode1_hz - expected_f1).abs() < 1e-4
+    assert (rep0.static_mode2_hz - expected_f2).abs() < 1e-4
+
+    // 2. Coupled overhung gyroscopic whirl splitting
+    let cfg_coupled = cad_core.rotordynamics.CampbellConfig.default()
+    cfg_coupled.operating_rpm = 15000.0
+    cfg_coupled.max_rpm = 40000.0
+    cfg_coupled.bearing_stiffness_n_mm = 18000.0
+    cfg_coupled.bearing_span_mm = 70.0
+    cfg_coupled.overhang_mm = 65.0
+
+    let rep = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_coupled)
+    assert rep.resonance_search_complete
+    assert rep.operating_point.mode1_forward_hz > rep.static_mode1_hz
+    assert rep.operating_point.mode1_backward_hz < rep.static_mode1_hz
+    assert rep.operating_point.mode2_forward_hz > rep.static_mode2_hz
+    assert rep.operating_point.mode2_backward_hz < rep.static_mode2_hz
+    assert rep.critical_speeds.len() > 0u64
+
+    // 3. Operating directly on top of a critical speed MUST FAIL
+    let crit_rpm = rep.critical_speeds[0u64].critical_rpm
+    let cfg_res = cfg_coupled.clone()
+    cfg_res.operating_rpm = crit_rpm
+    let rep_res = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_res)
+    assert rep_res.status == .Fail
+    assert !rep_res.passed
+    assert rep_res.summary_de.starts_with("FAIL: m=")
+    assert !rep_res.summary_de.contains("{")
+    let .Some(sm_res) = rep_res.separation_margin_pct else { assert false; return }
+    assert sm_res < 1.0
+
+    // 4. Reverse-direction (- -> +) and tangential crossing detection
+    let rev_roots = cad_core.rotordynamics.find_bidirectional_crossings(|x| x - 3500.0, 0.0, 10000.0, 200u64)
+    assert rev_roots.len() == 1u64
+    assert (rev_roots[0u64] - 3500.0).abs() < 1e-2
+    let tan_roots = cad_core.rotordynamics.find_bidirectional_crossings(
+        |x| {
+            let d = (x - 4200.0) / 1000.0
+            d * d
+        },
+        0.0,
+        10000.0,
+        200u64,
+    )
+    assert tan_roots.len() == 1u64
+    assert (tan_roots[0u64] - 4200.0).abs() < 5.0
+
+    // 5. Super-stiff rotor with NO resonance inside search interval MUST NOT invent 100% margin
+    let cfg_stiff = cad_core.rotordynamics.CampbellConfig.default()
+    cfg_stiff.operating_rpm = 3000.0
+    cfg_stiff.max_rpm = 6000.0
+    cfg_stiff.bearing_stiffness_n_mm = 5000000.0
+    cfg_stiff.bearing_span_mm = 120.0
+    cfg_stiff.overhang_mm = 10.0
+    let rep_stiff = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_stiff)
+    assert rep_stiff.nearest_critical_rpm.is_none()
+    assert rep_stiff.separation_margin_pct.is_none()
+
+    // 6. Invalid RPM -> NotVerified
+    let cfg_bad = cfg_coupled.clone()
+    cfg_bad.operating_rpm = -100.0
+    let rep_bad = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_bad)
+    assert rep_bad.status == .NotVerified
+    assert !rep_bad.passed
+
+    // 7. Coupled 4-DOF damped & anisotropic bearing model + elliptical orbit
+    let cfg_aniso = cfg_coupled.clone()
+    cfg_aniso.bearing_damping_ratio = 0.05
+    cfg_aniso.bearing_anisotropy_ratio = 0.64
+    cfg_aniso.residual_unbalance_g_mm = 15.0
+    let rep_aniso = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_aniso)
+    assert rep_aniso.resonance_search_complete
+    let .Some(q_val) = rep_aniso.amplification_factor_q else { assert false; return }
+    assert (q_val - 10.0).abs() < 1e-9
+    assert (rep_aniso.damped_mode1_forward_hz - rep_aniso.operating_point.mode1_forward_hz * (1.0f64 - 0.0025).sqrt()).abs() < 1e-6
+    let .Some(f_minor) = rep_aniso.anisotropic_minor_static_mode1_hz else { assert false; return }
+    assert ((f_minor / rep_aniso.static_mode1_hz) - 0.80).abs() < 1e-4
+    assert !rep_aniso.orbit_singular_resonance
+    let .Some(orbit_maj) = rep_aniso.synchronous_orbit_amplitude_um else { assert false; return }
+    let .Some(orbit_min) = rep_aniso.synchronous_orbit_minor_um else { assert false; return }
+    assert orbit_maj > 0.0 && orbit_min >= 0.0 && orbit_min < orbit_maj
+
+    let f_aniso_1x: Option<f64> = for c in rep_aniso.critical_speeds {
+        if c.excitation_order == 1u32 {
+            break .Some(c.critical_rpm)
+        }
+    } else {
+        .None
+    }
+    let f_iso_1x: Option<f64> = for c in rep.critical_speeds {
+        if c.excitation_order == 1u32 {
+            break .Some(c.critical_rpm)
+        }
+    } else {
+        .None
+    }
+    let .Some(aniso_1x_rpm) = f_aniso_1x else { assert false; return }
+    let .Some(iso_1x_rpm) = f_iso_1x else { assert false; return }
+    assert aniso_1x_rpm < iso_1x_rpm
+
+    // 8. Undamped exact resonance MUST report singular state (orbit == None)
+    let cfg_sing = cfg_aniso.clone()
+    cfg_sing.bearing_damping_ratio = 0.0
+    cfg_sing.operating_rpm = aniso_1x_rpm
+    let rep_sing = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg_sing)
+    assert rep_sing.orbit_singular_resonance
+    assert rep_sing.synchronous_orbit_amplitude_um.is_none()
+    assert rep_sing.status == .Fail
+    assert !rep_sing.passed
+}
+
+test "metrology_balancing_iso2768_stackup_kabsch_and_gls_covariance_parity" {
+    // 1. ISO 1940-1 / ISO 21940-11 2-Plane Dynamic Balancing
+    let (mp_conc, it_conc) = cad_core.materials.analytical_cylinder_y(50.0, 100.0, 0.0, 0.0, 0.0)
+    let rep_conc = cad_core.metrology.compute_balancing_report(
+        mp_conc,
+        it_conc,
+        7.85,
+        cad_core.metrology.BalancingAxis.Y,
+        cad_core.materials.Vec3.zero(),
+        6000.0,
+        cad_core.metrology.Iso1940Grade.G2_5,
+        .None,
+    )
+    assert rep_conc.status == .Pass
+    assert rep_conc.passed
+    assert rep_conc.eccentricity_um < 1e-9
+    assert rep_conc.achieved_grade == "G 0.4"
+
+    // Eccentric cylinder (0.05 mm offset along +X) -> exact G = e * omega, counterweight at 180 deg
+    let (mp_ecc, it_ecc) = cad_core.materials.analytical_cylinder_y(50.0, 100.0, 0.05, 0.0, 0.0)
+    let rep_ecc = cad_core.metrology.compute_balancing_report(
+        mp_ecc,
+        it_ecc,
+        7.85,
+        cad_core.metrology.BalancingAxis.Y,
+        cad_core.materials.Vec3.zero(),
+        6000.0,
+        cad_core.metrology.Iso1940Grade.G2_5,
+        .Some(40.0),
+    )
+    let omega_6k = 2.0 * std.f64.PI * 6000.0 / 60.0
+    assert (rep_ecc.eccentricity_um - 50.0).abs() < 1e-6
+    assert (rep_ecc.g_value_mm_s - 0.05 * omega_6k).abs() < 1e-6
+    assert (rep_ecc.correction_angle_deg - 180.0).abs() < 1e-6
+    assert rep_ecc.status == .Fail
+
+    // Pure couple unbalance (e = 0, nonzero I_xy) MUST catch dynamic unbalance!
+    let it_couple = it_conc.clone()
+    it_couple.ixy_mm5 = -5.0e7
+    let rep_couple = cad_core.metrology.compute_balancing_report(
+        mp_conc,
+        it_couple,
+        7.85,
+        cad_core.metrology.BalancingAxis.Y,
+        cad_core.materials.Vec3.zero(),
+        6000.0,
+        cad_core.metrology.Iso1940Grade.G2_5,
+        .Some(40.0),
+    )
+    assert rep_couple.g_value_mm_s < 1e-9
+    assert rep_couple.couple_unbalance_g_mm2 > 1000.0
+    assert rep_couple.dynamic_g_value_mm_s > 2.5
+    assert rep_couple.status == .Fail
+    assert ((rep_couple.plane1_correction_angle_deg - rep_couple.plane2_correction_angle_deg).abs() - 180.0).abs() < 1e-6
+
+    // Invalid RPM -> NotVerified
+    let rep_bad_rpm = cad_core.metrology.compute_balancing_report(
+        mp_conc,
+        it_conc,
+        7.85,
+        cad_core.metrology.BalancingAxis.Y,
+        cad_core.materials.Vec3.zero(),
+        0.0,
+        cad_core.metrology.Iso1940Grade.G2_5,
+        .None,
+    )
+    assert rep_bad_rpm.status == .NotVerified
+    assert !rep_bad_rpm.passed
+
+    // 2. ISO 2768-1 & ISO 2768-2 table spot-checks
+    assert cad_core.metrology.iso2768_linear_limit_mm(25.0, cad_core.metrology.Iso2768LinearClass.Medium) == .Some(0.2)
+    assert cad_core.metrology.iso2768_linear_limit_mm(2500.0, cad_core.metrology.Iso2768LinearClass.Fine) == .None
+    assert cad_core.metrology.iso2768_linear_limit_mm(2.0, cad_core.metrology.Iso2768LinearClass.VeryCoarse) == .None
+    assert cad_core.metrology.iso2768_chamfer_radius_limit_mm(4.0, cad_core.metrology.Iso2768LinearClass.Medium) == .Some(0.5)
+    assert cad_core.metrology.iso2768_angular_limit_deg(25.0, cad_core.metrology.Iso2768LinearClass.Medium) == .Some(0.5)
+    assert cad_core.metrology.iso2768_flatness_straightness_mm(80.0, cad_core.metrology.Iso2768GeomClass.K) == .Some(0.2)
+    assert cad_core.metrology.iso2768_perpendicularity_mm(150.0, cad_core.metrology.Iso2768GeomClass.H) == .Some(0.3)
+    assert cad_core.metrology.iso2768_symmetry_mm(500.0, cad_core.metrology.Iso2768GeomClass.L) == .Some(1.5)
+    assert (cad_core.metrology.iso2768_runout_mm(cad_core.metrology.Iso2768GeomClass.H) - 0.1).abs() < 1e-12
+
+    // 3. 1D Tolerance Stack-Up (Worst-Case + RSS 3σ + Cpk + PPM)
+    let links = [
+        cad_core.metrology.ToleranceChainLink {
+            name: "Housing_Bore",
+            nominal_mm: 50.0,
+            plus_tol_mm: 0.025,
+            minus_tol_mm: 0.0,
+            sign: 1i8,
+            process_cpk: 1.0,
+        },
+        cad_core.metrology.ToleranceChainLink {
+            name: "Shaft_OD",
+            nominal_mm: 50.0,
+            plus_tol_mm: -0.025,
+            minus_tol_mm: -0.050,
+            sign: -1i8,
+            process_cpk: 1.0,
+        },
+    ]
+    let stack = cad_core.metrology.compute_tolerance_stackup(links, .Some(0.020), .Some(0.080))
+    assert (stack.mean_mm - 0.050).abs() < 1e-12
+    assert (stack.worst_case_min_mm - 0.025).abs() < 1e-12
+    assert (stack.worst_case_max_mm - 0.075).abs() < 1e-12
+    assert stack.worst_case_passes
+    assert stack.rss_passes
+    assert stack.cpk > 1.5
+    assert stack.reject_ppm < 10.0
+
+    // 4. Exact SO(3) Kabsch rigid-body recovery
+    let w_true = cad_core.materials.Vec3.new(0.31, -0.47, 0.22)
+    let r_true = cad_core.metrology.rodrigues_mat3(w_true)
+    let t_true = cad_core.materials.Vec3.new(12.5, -7.25, 3.75)
+    let src_pts = [
+        cad_core.materials.Vec3.new(0.0, 0.0, 0.0),
+        cad_core.materials.Vec3.new(20.0, 0.0, 0.0),
+        cad_core.materials.Vec3.new(0.0, 30.0, 0.0),
+        cad_core.materials.Vec3.new(0.0, 0.0, 40.0),
+        cad_core.materials.Vec3.new(15.0, 12.0, -8.0),
+    ]
+    let dst_pts: Vec<cad_core.materials.Vec3> = Vec.with_capacity(5u64)
+    let ki = 0u64
+    while ki < 5u64 {
+        dst_pts.push(cad_core.materials.Vec3.add(cad_core.metrology.Mat3.mul_vec(r_true, src_pts[ki]), t_true))
+        ki += 1u64
+    }
+    let kab = cad_core.metrology.kabsch_rigid_transform_checked(src_pts, dst_pts.view_of())
+    assert kab.rank == 3u64
+    assert (kab.det_r - 1.0).abs() < 1e-12
+    assert cad_core.materials.Vec3.norm(cad_core.materials.Vec3.sub(kab.trans, t_true)) < 1e-10
+    let ri = 0u64
+    while ri < 9u64 {
+        assert (kab.rot.m[ri] - r_true.m[ri]).abs() < 1e-10
+        ri += 1u64
+    }
+
+    // 5. Typed CovarianceResult: empty / <6 points MUST return InsufficientData (NEVER zero covariance!)
+    let empty_pts: Vec<cad_core.materials.Vec3> = Vec.new()
+    let empty_nrm: Vec<cad_core.materials.Vec3> = Vec.new()
+    let empty_res: Vec<f64> = Vec.new()
+    let cov_empty = cad_core.metrology.compute_icp_registration_covariance(
+        empty_pts.view_of(),
+        empty_nrm.view_of(),
+        empty_res.view_of(),
+    )
+    let is_insuff = match cov_empty {
+        cad_core.metrology.CovarianceResult.InsufficientData { valid_count, required_min } => {
+            valid_count == 0u64 && required_min == 6u64
+        }
+        _ => false,
+    }
+    assert is_insuff
+
+    // 6. Full 6-face 3D box -> Verified rank 6 + exact SO(3) rotation invariance!
+    let box_pts: Vec<cad_core.materials.Vec3> = Vec.new()
+    let box_nrm: Vec<cad_core.materials.Vec3> = Vec.new()
+    let box_res: Vec<f64> = Vec.new()
+    let offs: [f64; 2] = [-10.0, 10.0]
+    let oi = 0u64
+    while oi < 2u64 {
+        let a = offs[oi]
+        let oj = 0u64
+        while oj < 2u64 {
+            let b = offs[oj]
+            let r_sign = if (oi + oj) % 2u64 == 0u64 { 0.002 } else { -0.002 }
+            box_pts.push(cad_core.materials.Vec3.new(20.0, a, b))
+            box_nrm.push(cad_core.materials.Vec3.new(1.0, 0.0, 0.0))
+            box_res.push(r_sign)
+            box_pts.push(cad_core.materials.Vec3.new(-20.0, a, b))
+            box_nrm.push(cad_core.materials.Vec3.new(-1.0, 0.0, 0.0))
+            box_res.push(-r_sign)
+            box_pts.push(cad_core.materials.Vec3.new(a, 20.0, b))
+            box_nrm.push(cad_core.materials.Vec3.new(0.0, 1.0, 0.0))
+            box_res.push(r_sign)
+            box_pts.push(cad_core.materials.Vec3.new(a, -20.0, b))
+            box_nrm.push(cad_core.materials.Vec3.new(0.0, -1.0, 0.0))
+            box_res.push(-r_sign)
+            box_pts.push(cad_core.materials.Vec3.new(a, b, 20.0))
+            box_nrm.push(cad_core.materials.Vec3.new(0.0, 0.0, 1.0))
+            box_res.push(r_sign)
+            box_pts.push(cad_core.materials.Vec3.new(a, b, -20.0))
+            box_nrm.push(cad_core.materials.Vec3.new(0.0, 0.0, -1.0))
+            box_res.push(-r_sign)
+            oj += 1u64
+        }
+        oi += 1u64
+    }
+    let cov_box = cad_core.metrology.compute_icp_registration_covariance(
+        box_pts.view_of(),
+        box_nrm.view_of(),
+        box_res.view_of(),
+    )
+    let (u_orig, neff_orig): (f64, f64) = match cov_box {
+        cad_core.metrology.CovarianceResult.Verified(c) => {
+            assert c.rank == 6u64
+            assert c.max_point_u_reg_um > 0.0 && c.max_point_u_reg_um.is_finite()
+            assert c.max_pose_u_reg_um > 0.0 && c.max_point_3d_u_reg_um > 0.0
+            (c.max_point_u_reg_um, c.effective_sample_count)
+        }
+        _ => {
+            assert false
+            (0.0, 0.0)
+        }
+    }
+
+    // Rotate entire 6-face cloud & normals by arbitrary SO(3) matrix -> GLS covariance MUST be invariant!
+    let rot_pts: Vec<cad_core.materials.Vec3> = Vec.with_capacity(box_pts.len())
+    let rot_nrm: Vec<cad_core.materials.Vec3> = Vec.with_capacity(box_nrm.len())
+    let bi = 0u64
+    while bi < box_pts.len() {
+        rot_pts.push(cad_core.metrology.Mat3.mul_vec(r_true, box_pts[bi]))
+        rot_nrm.push(cad_core.metrology.Mat3.mul_vec(r_true, box_nrm[bi]))
+        bi += 1u64
+    }
+    let cov_rot = cad_core.metrology.compute_icp_registration_covariance(
+        rot_pts.view_of(),
+        rot_nrm.view_of(),
+        box_res.view_of(),
+    )
+    let rot_ok = match cov_rot {
+        cad_core.metrology.CovarianceResult.Verified(c) => {
+            (c.max_point_u_reg_um - u_orig).abs() < 1e-8 && (c.effective_sample_count - neff_orig).abs() < 1e-8
+        }
+        _ => false,
+    }
+    assert rot_ok
+
+    // 7. Single plane -> RankDeficient (rank 3, unobservable_dof 3)
+    let plane_pts: Vec<cad_core.materials.Vec3> = Vec.new()
+    let plane_nrm: Vec<cad_core.materials.Vec3> = Vec.new()
+    let plane_res: Vec<f64> = Vec.new()
+    let px: f64 = -10.0
+    while px <= 10.0 {
+        let py: f64 = -10.0
+        while py <= 10.0 {
+            plane_pts.push(cad_core.materials.Vec3.new(px, py, 0.0))
+            plane_nrm.push(cad_core.materials.Vec3.new(0.0, 0.0, 1.0))
+            plane_res.push(0.001)
+            py += 10.0
+        }
+        px += 10.0
+    }
+    let cov_plane = cad_core.metrology.compute_icp_registration_covariance(
+        plane_pts.view_of(),
+        plane_nrm.view_of(),
+        plane_res.view_of(),
+    )
+    let plane_rd = match cov_plane {
+        cad_core.metrology.CovarianceResult.RankDeficient { covariance, unobservable_dof } => {
+            covariance.rank == 3u64 && unobservable_dof == 3u64
+        }
+        _ => false,
+    }
+    assert plane_rd
+
+    // 8. Point-to-plane SE(3) step recovers small translation on 6-face box
+    let shifted_pts: Vec<cad_core.materials.Vec3> = Vec.with_capacity(box_pts.len())
+    let shift = cad_core.materials.Vec3.new(0.25, -0.15, 0.30)
+    let si = 0u64
+    while si < box_pts.len() {
+        shifted_pts.push(cad_core.materials.Vec3.add(box_pts[si], shift))
+        si += 1u64
+    }
+    let .Some((_, dt)) = cad_core.metrology.point_to_plane_step(
+        shifted_pts.view_of(),
+        box_pts.view_of(),
+        box_nrm.view_of(),
+        1e-6,
+    ) else {
+        assert false
+        return
+    }
+    assert (dt.x + 0.25).abs() < 1e-3
+    assert (dt.y - 0.15).abs() < 1e-3
+    assert (dt.z + 0.30).abs() < 1e-3
+}
+
+test "monte_carlo_3d_tir_and_coupled_engineering_envelope_parity" {
+    // 1. Deterministic 3D TIR Monte-Carlo (SplitMix64 + Box-Muller + Clopper-Pearson/Wilson)
+    let mc_cfg = cad_core.metrology.MonteCarlo3DConfig.default()
+    mc_cfg.sample_count = 2000u64
+    let r1 = cad_core.metrology.run_3d_tolerance_monte_carlo(mc_cfg)
+    let r2 = cad_core.metrology.run_3d_tolerance_monte_carlo(mc_cfg)
+    assert r1.passed && r1.status == .Pass
+    assert (r1.mean_tir_um - r2.mean_tir_um).abs() == 0.0
+    assert (r1.p9973_tir_um - r2.p9973_tir_um).abs() == 0.0
+    assert r1.reject_ppm_upper_95 > 0.0
+    assert r1.sensitivity_ranking.len() == 4u64
+    assert !r1.summary_de.contains("{")
+
+    // 2. Coupled multi-physics EngineeringScenario evaluation
+    let (mp, it) = cad_core.materials.analytical_cylinder_y(60.0, 80.0, 0.0, 0.0, 0.0)
+    let ok_sc = cad_core.engineering.EngineeringScenario.default()
+    let rep_ok = cad_core.engineering.evaluate_coupled_engineering_envelope(
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        mp,
+        it,
+        .Some((4.5, 0.1)),
+        ok_sc,
+    )
+    assert rep_ok.overall_verdict == .Pass
+    assert rep_ok.passed
+    assert !rep_ok.summary_de.contains("{")
+
+    // Exceeding manufacturer max RPM must immediately fail the coupled envelope!
+    let over_sc = cad_core.engineering.EngineeringScenario.default()
+    over_sc.operating_rpm = cad_core.engineering.Rpm.new(9500.0)
+    over_sc.manufacturer_max_rpm = .Some(cad_core.engineering.Rpm.new(8000.0))
+    let rep_over = cad_core.engineering.evaluate_coupled_engineering_envelope(
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        mp,
+        it,
+        .Some((4.5, 0.1)),
+        over_sc,
+    )
+    assert rep_over.overall_verdict == .Fail
+    assert rep_over.clamping_verdict == .Fail
+    assert !rep_over.passed
+}

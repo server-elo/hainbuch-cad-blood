@@ -1,0 +1,520 @@
+namespace cad_core.dag
+
+// Explicit Parametric Feature Dependency DAG (parent/child relationships, transitive dirty
+// propagation, deterministic 3-color cycle detection, safe reordering, deletion guards, and
+// suppression cascades).
+//
+// Exact structural parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/dag.rs`).
+
+/// Compact feature descriptor carrying all dependency metadata needed for exact DAG analysis.
+@derive(std.Json)
+pub struct FeatureDescriptor {
+    pub id: u64,
+    pub name: str,
+    pub suppressed: bool,
+    pub creates_base_solid: bool,
+    pub requires_base_body: bool,
+    pub produces_solid: bool,
+    pub has_topological_body_ref: bool,
+    /// Explicit parent feature IDs (e.g. sketch_id, plane_feature_id, spine_sketch_3d_id, axis_ref).
+    pub explicit_parents: Vec<u64>,
+    /// Explicit TNP provenance parent feature IDs (face/edge origin features).
+    pub tnp_parents: Vec<u64>,
+}
+
+/// Directed feature dependency graph mapping each feature to its direct parents & children.
+pub struct DependencyGraph {
+    pub parents: Map<u64, Vec<u64>>,
+    pub children: Map<u64, Vec<u64>>,
+}
+
+/// Error returned when a feature move violates ordering or body-history constraints.
+@derive(std.Eq, std.Json)
+pub struct DagError {
+    pub message: str,
+}
+
+/// Dependent feature entry returned when deletion is blocked.
+@derive(std.Eq, std.Json)
+pub struct DependentFeature {
+    pub id: u64,
+    pub name: str,
+}
+
+pub fn DependencyGraph.empty() -> DependencyGraph {
+    DependencyGraph {
+        parents: Map.new(),
+        children: Map.new(),
+    }
+}
+
+fn sort_dedup_u64(mut v: Vec<u64>) {
+    v.sort_u64()
+    if v.len() <= 1u64 {
+        return
+    }
+    let write = 1u64
+    let read = 1u64
+    while read < v.len() {
+        if v[read] != v[write - 1u64] {
+            v[write] = v[read]
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while v.len() > write {
+        let _ = v.try_pop()
+    }
+}
+
+fn push_solid_parents(mut p: Vec<u64>, last_active: Option<u64>, suppressed_solids: Vec<u64>) {
+    match last_active {
+        .Some(base) => p.push(base),
+        .None => {}
+    }
+    let i = 0u64
+    while i < suppressed_solids.len() {
+        p.push(suppressed_solids[i])
+        i += 1u64
+    }
+}
+
+/// Builds the full parametric feature dependency DAG (preserving transitive parent links across
+/// suppressed intermediate solids and connecting TNP face/edge provenance parents).
+pub fn DependencyGraph.build(features: [FeatureDescriptor]) -> DependencyGraph {
+    let parents: Map<u64, Vec<u64>> = Map.new()
+    let children: Map<u64, Vec<u64>> = Map.new()
+    let existing_ids: Set<u64> = Set.new()
+    let seen_upstream: Set<u64> = Set.new()
+
+    let ei = 0u64
+    while ei < features.len() {
+        let _ = existing_ids.insert(features[ei].id)
+        ei += 1u64
+    }
+
+    let last_active_solid_id: Option<u64> = .None
+    let pending_suppressed_solids: Vec<u64> = Vec.new()
+
+    let fi = 0u64
+    while fi < features.len() {
+        let node = features[fi]
+        let p: Vec<u64> = Vec.new()
+
+        let epi = 0u64
+        while epi < node.explicit_parents.len() {
+            let pid = node.explicit_parents[epi]
+            if existing_ids.contains(pid) {
+                p.push(pid)
+            }
+            epi += 1u64
+        }
+        if node.produces_solid || node.requires_base_body {
+            push_solid_parents(mut p, last_active_solid_id, pending_suppressed_solids)
+        }
+        let ti = 0u64
+        while ti < node.tnp_parents.len() {
+            let tid = node.tnp_parents[ti]
+            if tid != node.id && existing_ids.contains(tid) && seen_upstream.contains(tid) {
+                p.push(tid)
+            }
+            ti += 1u64
+        }
+
+        sort_dedup_u64(mut p)
+        let pi = 0u64
+        while pi < p.len() {
+            let parent_id = p[pi]
+            children.push_entry(parent_id, node.id)
+            pi += 1u64
+        }
+        parents.insert(node.id, move p)
+        let _ = children.ensure(node.id, Vec.new())
+        let _ = seen_upstream.insert(node.id)
+
+        let has_prior_solid = last_active_solid_id.is_some() || pending_suppressed_solids.len() > 0u64
+        if node.produces_solid && (node.creates_base_solid || has_prior_solid) {
+            if node.suppressed {
+                pending_suppressed_solids.push(node.id)
+            } else {
+                last_active_solid_id = .Some(node.id)
+                pending_suppressed_solids.clear()
+            }
+        }
+        fi += 1u64
+    }
+
+    DependencyGraph {
+        parents: parents,
+        children: children,
+    }
+}
+
+pub fn DependencyGraph.parents_of(g: DependencyGraph, id: u64) -> Vec<u64> {
+    match g.parents.lookup(id) {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+}
+
+pub fn DependencyGraph.children_of(g: DependencyGraph, id: u64) -> Vec<u64> {
+    match g.children.lookup(id) {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+}
+
+/// Returns all transitive upstream ancestor feature IDs of `id`.
+pub fn DependencyGraph.ancestors_of(g: DependencyGraph, id: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let stack: Vec<u64> = Vec.new()
+    stack.push(id)
+    while stack.len() > 0u64 {
+        let .Some(cur) = stack.try_pop() else { break }
+        let ps = g.parents_of(cur)
+        let i = 0u64
+        while i < ps.len() {
+            let pa = ps[i]
+            if out.insert(pa) {
+                stack.push(pa)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Returns all features affected by edits to `edited_ids` (including `edited_ids` themselves
+/// and all transitive downstream children in the dependency graph).
+pub fn DependencyGraph.affected_downstream(g: DependencyGraph, edited_ids: [u64]) -> Set<u64> {
+    let dirty: Set<u64> = Set.new()
+    let stack: Vec<u64> = Vec.with_capacity(edited_ids.len())
+    let i = 0u64
+    while i < edited_ids.len() {
+        let id = edited_ids[i]
+        if dirty.insert(id) {
+            stack.push(id)
+        }
+        i += 1u64
+    }
+    while stack.len() > 0u64 {
+        let .Some(cur) = stack.try_pop() else { break }
+        let chs = g.children_of(cur)
+        let j = 0u64
+        while j < chs.len() {
+            let ch = chs[j]
+            if dirty.insert(ch) {
+                stack.push(ch)
+            }
+            j += 1u64
+        }
+    }
+    dirty
+}
+
+fn cycle_dfs(
+    u: u64,
+    g: DependencyGraph,
+    mut state: Map<u64, u8>,
+    mut stack: Vec<u64>,
+    mut cycles: Vec<Vec<u64>>,
+) {
+    state.insert(u, 1u8)
+    stack.push(u)
+    let nexts = g.children_of(u)
+    nexts.sort_u64()
+    let i = 0u64
+    while i < nexts.len() {
+        let v = nexts[i]
+        let st_v = match state.lookup(v) {
+            .Some(s) => s,
+            .None => 0u8,
+        }
+        if st_v == 0u8 {
+            cycle_dfs(v, g, mut state, mut stack, mut cycles)
+        } else if st_v == 1u8 {
+            let pos_opt: Option<u64> = {
+                let k = 0u64
+                let found: Option<u64> = .None
+                while k < stack.len() {
+                    if stack[k] == v {
+                        found = .Some(k)
+                        break
+                    }
+                    k += 1u64
+                }
+                found
+            }
+            match pos_opt {
+                .Some(pos) => {
+                    let cyc: Vec<u64> = Vec.new()
+                    let k = pos
+                    while k < stack.len() {
+                        cyc.push(stack[k])
+                        k += 1u64
+                    }
+                    cyc.push(v)
+                    cycles.push(move cyc)
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let _ = stack.try_pop()
+    state.insert(u, 2u8)
+}
+
+/// Detects any directed dependency cycles in the feature graph using deterministic 3-color DFS.
+pub fn DependencyGraph.detect_cycles(g: DependencyGraph) -> Vec<Vec<u64>> {
+    let all_nodes: Vec<u64> = Vec.new()
+    let pkeys = g.parents.keys()
+    let i = 0u64
+    while i < pkeys.len() {
+        all_nodes.push(pkeys[i])
+        i += 1u64
+    }
+    let ckeys = g.children.keys()
+    let j = 0u64
+    while j < ckeys.len() {
+        all_nodes.push(ckeys[j])
+        j += 1u64
+    }
+    sort_dedup_u64(mut all_nodes)
+
+    let state: Map<u64, u8> = Map.with_capacity(all_nodes.len())
+    let stack: Vec<u64> = Vec.new()
+    let cycles: Vec<Vec<u64>> = Vec.new()
+
+    let ni = 0u64
+    while ni < all_nodes.len() {
+        let node = all_nodes[ni]
+        let st_n = match state.lookup(node) {
+            .Some(s) => s,
+            .None => 0u8,
+        }
+        if st_n == 0u8 {
+            cycle_dfs(node, g, mut state, mut stack, mut cycles)
+        }
+        ni += 1u64
+    }
+    cycles
+}
+
+/// Authoritative move check enforcing:
+/// 1. Explicit sketch / plane / axis parent-before-child ordering
+/// 2. Topological face/edge parent-before-child ordering (including TNP provenance & transitive solids)
+/// 3. Body-history prerequisite: every body-modifying feature must still have an active solid producer before it.
+pub fn DependencyGraph.can_move(
+    features: [FeatureDescriptor],
+    id: u64,
+    target_idx: u64,
+) fails { DagError } {
+    let from_idx_opt: Option<u64> = {
+        let i = 0u64
+        let found: Option<u64> = .None
+        while i < features.len() {
+            if features[i].id == id {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        found
+    }
+    let .Some(from_idx) = from_idx_opt else {
+        fail DagError { message: "Feature #${id} nicht gefunden" }
+    }
+    if target_idx >= features.len() {
+        fail DagError { message: "Zielposition außerhalb des Feature-Baums" }
+    }
+    let orig_dag = DependencyGraph.build(features)
+
+    // Build proposed reordered index sequence
+    let order: Vec<u64> = Vec.with_capacity(features.len())
+    let oi = 0u64
+    while oi < features.len() {
+        if oi != from_idx {
+            order.push(oi)
+        }
+        oi += 1u64
+    }
+    let final_order: Vec<u64> = Vec.with_capacity(features.len())
+    let wi = 0u64
+    while wi < target_idx {
+        final_order.push(order[wi])
+        wi += 1u64
+    }
+    final_order.push(from_idx)
+    while wi < order.len() {
+        final_order.push(order[wi])
+        wi += 1u64
+    }
+
+    let pos_map: Map<u64, u64> = Map.with_capacity(features.len())
+    let pi = 0u64
+    while pi < final_order.len() {
+        pos_map.insert(features[final_order[pi]].id, pi)
+        pi += 1u64
+    }
+
+    let has_active_solid = false
+    let has_any_solid = false
+    let i = 0u64
+    while i < final_order.len() {
+        let f = features[final_order[i]]
+
+        // 1. Explicit sketch/plane/axis parent-before-child ordering
+        let ri = 0u64
+        while ri < f.explicit_parents.len() {
+            let r = f.explicit_parents[ri]
+            match pos_map.lookup(r) {
+                .Some(ref_pos) => {
+                    if ref_pos > i {
+                        fail DagError {
+                            message: "Ungültige Reihenfolge: '${f.name}' (#${f.id}) hängt von Referenz #${r} ab und kann nicht davor verschoben werden",
+                        }
+                    }
+                }
+                .None => {}
+            }
+            ri += 1u64
+        }
+
+        // 2. Topological face/edge parent ordering (TNP provenance + transitive body ancestors)
+        if f.has_topological_body_ref || f.tnp_parents.len() > 0u64 {
+            let anc = orig_dag.ancestors_of(f.id)
+            let anc_items = anc.items()
+            let ai = 0u64
+            while ai < anc_items.len() {
+                let parent_id = anc_items[ai]
+                match pos_map.lookup(parent_id) {
+                    .Some(p_pos) => {
+                        if p_pos > i {
+                            fail DagError {
+                                message: "Ungültige Reihenfolge: '${f.name}' (#${f.id}) referenziert Topologie von Körper-Feature #${parent_id}",
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                ai += 1u64
+            }
+        }
+
+        // 3. Body-history prerequisite
+        if f.requires_base_body {
+            if !f.suppressed && !has_active_solid {
+                fail DagError {
+                    message: "Ungültige Körper-Historie: '${f.name}' (#${f.id}) benötigt einen vorhandenen Grundkörper davor",
+                }
+            }
+            if f.suppressed && !has_any_solid {
+                fail DagError {
+                    message: "Ungültige Körper-Historie: unterdrücktes Feature '${f.name}' (#${f.id}) kann nicht vor den ersten Grundkörper verschoben werden",
+                }
+            }
+        }
+        if f.creates_base_solid {
+            has_any_solid = true
+            if !f.suppressed {
+                has_active_solid = true
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Authoritative deletion check: returns empty Vec when deleting `id` is safe; otherwise returns
+/// all downstream features that explicitly or topologically depend on `id` or lose their sole base body.
+pub fn DependencyGraph.deletion_blockers(
+    features: [FeatureDescriptor],
+    id: u64,
+) -> Vec<DependentFeature> {
+    let dependents: Vec<DependentFeature> = Vec.new()
+    let dag = DependencyGraph.build(features)
+
+    let has_active_solid_after_delete = false
+    let has_any_solid_after_delete = false
+    let orphaned_body_mods: Set<u64> = Set.new()
+    let ri = 0u64
+    while ri < features.len() {
+        let f = features[ri]
+        if f.id != id {
+            if f.requires_base_body && ((!f.suppressed && !has_active_solid_after_delete) || (f.suppressed && !has_any_solid_after_delete)) {
+                let _ = orphaned_body_mods.insert(f.id)
+            }
+            if f.creates_base_solid {
+                has_any_solid_after_delete = true
+                if !f.suppressed {
+                    has_active_solid_after_delete = true
+                }
+            }
+        }
+        ri += 1u64
+    }
+
+    let fi = 0u64
+    while fi < features.len() {
+        let f = features[fi]
+        if f.id != id {
+            let explicit_ref = for pid in f.explicit_parents {
+                if pid == id { break true }
+            } else { false }
+            let topo_ref = (f.has_topological_body_ref || f.tnp_parents.len() > 0u64)
+                && dag.ancestors_of(f.id).contains(id)
+            if explicit_ref || topo_ref || orphaned_body_mods.contains(f.id) {
+                dependents.push(DependentFeature {
+                    id: f.id,
+                    name: f.name.clone(),
+                })
+            }
+        }
+        fi += 1u64
+    }
+    dependents
+}
+
+/// Computes all downstream features that must be cascade-suppressed when suppressing `id`.
+pub fn DependencyGraph.suppression_cascade(features: [FeatureDescriptor], id: u64) -> Vec<u64> {
+    let orig_dag = DependencyGraph.build(features)
+    let to_suppress: Set<u64> = Set.new()
+    let ordered: Vec<u64> = Vec.new()
+    let _ = to_suppress.insert(id)
+
+    while true {
+        let added_any = false
+        let has_active_solid = false
+        let fi = 0u64
+        while fi < features.len() {
+            let f = features[fi]
+            if !(f.suppressed || to_suppress.contains(f.id)) {
+                let explicit_ref = for pid in f.explicit_parents {
+                    if to_suppress.contains(pid) { break true }
+                } else { false }
+                let topo_ref = if f.has_topological_body_ref || f.tnp_parents.len() > 0u64 {
+                    let anc_items = orig_dag.ancestors_of(f.id).items()
+                    for pid in anc_items {
+                        if to_suppress.contains(pid) { break true }
+                    } else { false }
+                } else {
+                    false
+                }
+                let orphaned_body_mod = f.requires_base_body && !has_active_solid
+                if explicit_ref || topo_ref || orphaned_body_mod {
+                    if to_suppress.insert(f.id) {
+                        ordered.push(f.id)
+                        added_any = true
+                    }
+                } else if f.creates_base_solid {
+                    has_active_solid = true
+                }
+            }
+            fi += 1u64
+        }
+        if !added_any {
+            break
+        }
+    }
+    ordered
+}

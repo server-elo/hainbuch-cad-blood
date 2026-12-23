@@ -1,0 +1,842 @@
+namespace cad_core.step_validation
+
+// CAx-IF Recommended Practices for STEP (ISO 10303-21 / AP214 / AP242) Geometric Validation Properties.
+//
+// Pure Blood UTF-8-preserving Part-21 parser, SI/Imperial unit converter, fail-closed verifier
+// (never coalescing NaN to pass), and representation-context-scaled CAx-IF GVP injector.
+
+pub const CAXIF_DEFAULT_REL_TOL: f64 = 1e-3
+
+@derive(std.Eq, std.Json)
+pub struct StepValidationError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum StepValidationQuantity {
+    VolumeMm3 { value: f64 },
+    SurfaceAreaMm2 { value: f64 },
+    WettedAreaMm2 { value: f64 },
+    SheetAreaMm2 { value: f64 },
+    CentroidMm { x: f64, y: f64, z: f64 },
+    SheetCentroidMm { x: f64, y: f64, z: f64 },
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct StatedValidationProperty {
+    pub property_entity_id: u64,
+    pub product_shape_entity_id: u64,
+    pub quantity: StepValidationQuantity,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum StepValidationStatus {
+    Verified,
+    Discrepancy,
+    NotPresent,
+}
+
+@derive(std.Eq, std.Json)
+pub struct StepValidationReport {
+    pub status: StepValidationStatus,
+    pub stated_properties: Vec<StatedValidationProperty>,
+    pub checked_count: u64,
+    pub volume_rel_error: Option<f64>,
+    pub surface_area_rel_error: Option<f64>,
+    pub centroid_error_mm: Option<f64>,
+    pub warnings: Vec<str>,
+    pub summary_de: str,
+}
+
+struct P21Entity {
+    id: u64,
+    kind: str,
+    args_raw: str,
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    b.into_str_lossy()
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    b.into_str_lossy()
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn is_ascii_alnum_or_us(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+/// Strips STEP block comments outside single-quoted literals while preserving UTF-8 bytes losslessly.
+fn strip_p21_comments(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let in_str = false
+    while i < n {
+        let b = src.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if b == 39u8 {
+                if i + 1u64 < n && src.byte(i + 1u64) == 39u8 {
+                    out.push_byte(39u8)
+                    i = i + 2u64
+                    continue
+                }
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_str = true
+            out.push_byte(39u8)
+            i = i + 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            i = if i + 2u64 < n { i + 2u64 } else { n }
+            out.push_byte(32u8)
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Finds ASCII `keyword` (case-insensitive) at byte offset >= `start` strictly outside strings & comments.
+fn find_p21_keyword_outside_strings(src: str, keyword: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let klen = keyword.len()
+    if klen == 0u64 || start >= n {
+        return .None
+    }
+    let i = start
+    let in_str = false
+    while i < n {
+        let b = src.byte(i)
+        if in_str {
+            if b == 39u8 {
+                if i + 1u64 < n && src.byte(i + 1u64) == 39u8 {
+                    i = i + 2u64
+                    continue
+                }
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_str = true
+            i = i + 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            i = if i + 2u64 < n { i + 2u64 } else { n }
+            continue
+        }
+        if i + klen <= n {
+            let prev_ok = i == 0u64 || !is_ascii_alnum_or_us(src.byte(i - 1u64))
+            if prev_ok {
+                let matched = for j in 0u64..klen {
+                    let cs = src.byte(i + j)
+                    let ck = keyword.byte(j)
+                    let ls = if cs >= 65u8 && cs <= 90u8 { cs + 32u8 } else { cs }
+                    let lk = if ck >= 65u8 && ck <= 90u8 { ck + 32u8 } else { ck }
+                    if ls != lk {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    return .Some(i)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == needle { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+fn try_parse_u64(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option<u64>.None,
+    }
+}
+
+fn try_parse_f64(s: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(s.trim())?
+        if v.is_finite() { Option<f64>.Some(v) } else { Option<f64>.None }
+    } catch {
+        std.Malformed { .. } => Option<f64>.None,
+    }
+}
+
+fn parse_single_p21_statement(raw: str) -> Option<P21Entity> {
+    let s = raw.trim()
+    if !s.starts_with("#") { return .None }
+    let rest: str = s[1u64..s.len()]
+    let .Some(eq_pos) = find_byte_from(rest, 61u8, 0u64) else { return .None }
+    let id_str: str = rest[0u64..eq_pos]
+    let .Some(id) = try_parse_u64(id_str) else { return .None }
+    let rhs_raw: str = rest[(eq_pos + 1u64)..rest.len()]
+    let rhs = rhs_raw.trim()
+    if rhs.starts_with("(") {
+        return .Some(P21Entity { id, kind: "__COMPLEX__", args_raw: rhs })
+    }
+    let .Some(open) = find_byte_from(rhs, 40u8, 0u64) else { return .None }
+    let .Some(close) = rfind_byte(rhs, 41u8) else { return .None }
+    if close < open { return .None }
+    let kind_raw: str = rhs[0u64..open]
+    let args_slice: str = rhs[(open + 1u64)..close]
+    .Some(P21Entity { id, kind: to_ascii_upper(kind_raw.trim()), args_raw: args_slice.trim() })
+}
+
+fn parse_p21_entities(step_text: str) -> Map<u64, P21Entity> {
+    let clean = strip_p21_comments(step_text)
+    let map: Map<u64, P21Entity> = Map.new()
+    let data_start = match find_p21_keyword_outside_strings(clean, "DATA;", 0u64) {
+        .Some(p) => p + 5u64,
+        .None => 0u64,
+    }
+    let data_end = match find_p21_keyword_outside_strings(clean, "ENDSEC;", data_start) {
+        .Some(p) => p,
+        .None => clean.len(),
+    }
+    let stmt = std.bytes.Bytes.new()
+    let in_str = false
+    let idx = data_start
+    while idx < data_end {
+        let b = clean.byte(idx)
+        if in_str {
+            stmt.push_byte(b)
+            if b == 39u8 {
+                if idx + 1u64 < data_end && clean.byte(idx + 1u64) == 39u8 {
+                    stmt.push_byte(39u8)
+                    idx = idx + 2u64
+                    continue
+                }
+                in_str = false
+            }
+            idx = idx + 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_str = true
+            stmt.push_byte(39u8)
+            idx = idx + 1u64
+            continue
+        }
+        if b == 59u8 { // ';'
+            let st_str = stmt.into_str_lossy()
+            if parse_single_p21_statement(st_str) is .Some(ent) {
+                let eid = ent.id
+                map.insert(eid, move ent)
+            }
+            stmt = std.bytes.Bytes.new()
+            idx = idx + 1u64
+            continue
+        }
+        stmt.push_byte(b)
+        idx = idx + 1u64
+    }
+    map
+}
+
+fn split_p21_args(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let depth = 0i32
+    let in_str = false
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if in_str {
+            cur.push_byte(b)
+            if b == 39u8 {
+                if i + 1u64 < n && s.byte(i + 1u64) == 39u8 {
+                    cur.push_byte(39u8)
+                    i = i + 2u64
+                    continue
+                }
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 39u8 {
+            in_str = true
+            cur.push_byte(b)
+        } else if b == 40u8 {
+            depth = depth + 1i32
+            cur.push_byte(b)
+        } else if b == 41u8 {
+            if depth > 0i32 { depth = depth - 1i32 }
+            cur.push_byte(b)
+        } else if b == 44u8 && depth == 0i32 {
+            out.push(cur.into_str_lossy().trim())
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    let tail = cur.into_str_lossy().trim()
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+fn parse_p21_string(token: str) -> Option<str> {
+    let t = token.trim()
+    if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
+        let inner = t[1u64..(t.len() - 1u64)].clone()
+        .Some(inner.replace("''", "'"))
+    } else {
+        .None
+    }
+}
+
+fn parse_p21_ref(token: str) -> Option<u64> {
+    let t = token.trim()
+    if !t.starts_with("#") { return .None }
+    let rest = t[1u64..t.len()].clone()
+    try_parse_u64(rest)
+}
+
+fn parse_p21_ref_list(token: str) -> Vec<u64> {
+    let t = token.trim()
+    let inner = if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+        t[1u64..(t.len() - 1u64)].clone()
+    } else {
+        t.clone()
+    }
+    let refs: Vec<u64> = Vec.new()
+    for item in split_p21_args(inner) {
+        if parse_p21_ref(item) is .Some(id) {
+            refs.push(id)
+        }
+    }
+    refs
+}
+
+fn parse_p21_f64(token: str) -> Option<f64> {
+    let t = token.trim()
+    let num_str = match (find_byte_from(t, 40u8, 0u64), rfind_byte(t, 41u8)) {
+        (.Some(o), .Some(c)) if c > o => t[(o + 1u64)..c].clone(),
+        _ => t.clone(),
+    }
+    try_parse_f64(num_str)
+}
+
+fn parse_si_unit_args(text_up: str) -> Option<(f64, str)> {
+    let pos_opt: Option<u64> = try { Option<u64>.Some(text_up.find("SI_UNIT")?) } catch { NotFound { .. } => Option<u64>.None }
+    let .Some(pos) = pos_opt else { return .None }
+    let .Some(open) = find_byte_from(text_up, 40u8, pos + 7u64) else { return .None }
+    let .Some(close) = find_byte_from(text_up, 41u8, open + 1u64) else { return .None }
+    let inner = text_up[(open + 1u64)..close].clone()
+    let args = split_p21_args(inner)
+    if args.len() < 2u64 { return .None }
+    let prefix = args[0u64].trim()
+    let name = args[1u64].trim()
+    let mult: f64 = if prefix == "$" || prefix == "*" || prefix == "" {
+        1.0
+    } else if prefix == ".MILLI." {
+        1e-3
+    } else if prefix == ".CENTI." {
+        1e-2
+    } else if prefix == ".DECI." {
+        1e-1
+    } else if prefix == ".MICRO." {
+        1e-6
+    } else if prefix == ".NANO." {
+        1e-9
+    } else if prefix == ".KILO." {
+        1e3
+    } else {
+        return .None
+    }
+    Option.Some((mult, name))
+}
+
+fn extract_global_unit_refs(ent: view P21Entity) -> Vec<u64> {
+    if ent.kind == "GLOBAL_UNIT_ASSIGNED_CONTEXT" {
+        return parse_p21_ref_list(ent.args_raw)
+    }
+    if ent.kind == "__COMPLEX__" {
+        let up = to_ascii_upper(ent.args_raw)
+        let pos_opt: Option<u64> = try {
+            Option<u64>.Some(up.find("GLOBAL_UNIT_ASSIGNED_CONTEXT")?)
+        } catch {
+            NotFound { .. } => Option<u64>.None,
+        }
+        let .Some(pos) = pos_opt else { return Vec.new() }
+        let start = pos + 28u64
+        let .Some(o1) = find_byte_from(ent.args_raw, 40u8, start) else { return Vec.new() }
+        let .Some(o2) = find_byte_from(ent.args_raw, 40u8, o1 + 1u64) else { return Vec.new() }
+        let .Some(c2) = find_byte_from(ent.args_raw, 41u8, o2 + 1u64) else { return Vec.new() }
+        let inner: str = ent.args_raw[(o2 + 1u64)..c2]
+        return parse_p21_ref_list(inner)
+    }
+    Vec.new()
+}
+
+fn resolve_length_scale_mm(entities: Map<u64, P21Entity>, ctx_or_unit_id: u64, depth: u64) -> f64 {
+    if depth > 8u64 { return 1.0 }
+    let .Some(ent) = entities.get_view(ctx_or_unit_id) else { return 1.0 }
+    let text_up = to_ascii_upper("${ent.kind}(${ent.args_raw})")
+    if parse_si_unit_args(text_up) is .Some((prefix_mult, unit_name)) {
+        if unit_name == ".METRE." {
+            return 1000.0 * prefix_mult
+        }
+    }
+    if text_up.contains("CONVERSION_BASED_UNIT") {
+        if text_up.contains("'INCH'") { return 25.4 }
+        if text_up.contains("'FOOT'") { return 304.8 }
+    }
+    for uid in extract_global_unit_refs(ent) {
+        if uid == ctx_or_unit_id { continue }
+        let s = resolve_length_scale_mm(entities, uid, depth + 1u64)
+        if (s - 1.0).abs() > 1e-9 { return s }
+    }
+    1.0
+}
+
+fn resolve_measure_unit_scale(
+    entities: Map<u64, P21Entity>,
+    unit_ref_id: u64,
+    default_len_mm: f64,
+    power: i32,
+) -> f64 {
+    let .Some(ent) = entities.get_view(unit_ref_id) else {
+        return std.f64.pow(default_len_mm, power.to_f64())
+    }
+    let up = to_ascii_upper("${ent.kind}(${ent.args_raw})")
+    if parse_si_unit_args(up) is .Some((prefix_mult, unit_name)) {
+        if unit_name == ".CUBIC_METRE." { return 1e9 * prefix_mult }
+        if unit_name == ".SQUARE_METRE." { return 1e6 * prefix_mult }
+        if unit_name == ".METRE." { return std.f64.pow(1000.0 * prefix_mult, power.to_f64()) }
+    }
+    if up.contains("CONVERSION_BASED_UNIT") {
+        if up.contains("'INCH'") { return std.f64.pow(25.4, power.to_f64()) }
+        if up.contains("'FOOT'") { return std.f64.pow(304.8, power.to_f64()) }
+    }
+    if ent.kind == "DERIVED_UNIT" {
+        let args = split_p21_args(ent.args_raw)
+        if !args.is_empty() {
+            for elem_id in parse_p21_ref_list(args[0u64]) {
+                if entities.get_view(elem_id) is .Some(elem) {
+                    if elem.kind == "DERIVED_UNIT_ELEMENT" {
+                        let eargs = split_p21_args(elem.args_raw)
+                        if !eargs.is_empty() {
+                            if parse_p21_ref(eargs[0u64]) is .Some(u_id) {
+                                let exp_f = if eargs.len() >= 2u64 {
+                                    parse_p21_f64(eargs[1u64]) ?? power.to_f64()
+                                } else {
+                                    power.to_f64()
+                                }
+                                let exp_i = exp_f.round().to_i32()
+                                let clamped_exp = if exp_i < 1i32 { 1i32 } else { exp_i }
+                                let base_len = resolve_length_scale_mm(entities, u_id, 0u64)
+                                return std.f64.pow(base_len, clamped_exp.to_f64())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.f64.pow(default_len_mm, power.to_f64())
+}
+
+/// Parses all CAx-IF geometric validation properties declared in a STEP Part-21 string.
+pub fn parse_step_validation_properties(step_text: str) -> Vec<StatedValidationProperty> {
+    let entities = parse_p21_entities(step_text)
+    let out: Vec<StatedValidationProperty> = Vec.new()
+    let seen: Set<str> = Set.new()
+
+    let keys = entities.keys_view()
+    for eid in keys {
+        let .Some(ent) = entities.get_view(eid) else { continue }
+        if ent.kind != "PROPERTY_DEFINITION_REPRESENTATION" { continue }
+        let args = split_p21_args(ent.args_raw)
+        if args.len() < 2u64 { continue }
+        let .Some(prop_id) = parse_p21_ref(args[0u64]) else { continue }
+        let .Some(rep_id) = parse_p21_ref(args[1u64]) else { continue }
+        let .Some(prop) = entities.get_view(prop_id) else { continue }
+        if prop.kind != "PROPERTY_DEFINITION" { continue }
+        let pargs = split_p21_args(prop.args_raw)
+        if pargs.is_empty() { continue }
+        let is_gvp = match parse_p21_string(pargs[0u64]) {
+            .Some(name) => eq_ascii_ci(name.trim(), "geometric validation property"),
+            .None => false,
+        }
+        if !is_gvp { continue }
+        let shape_id = if pargs.len() >= 3u64 { parse_p21_ref(pargs[2u64]) ?? 0u64 } else { 0u64 }
+        let .Some(rep) = entities.get_view(rep_id) else { continue }
+        if rep.kind != "REPRESENTATION" && rep.kind != "SHAPE_REPRESENTATION" { continue }
+        let rargs = split_p21_args(rep.args_raw)
+        let item_ids = if rargs.len() >= 2u64 { parse_p21_ref_list(rargs[1u64]) } else { Vec.new() }
+        let ctx_len_mm = if rargs.len() >= 3u64 {
+            match parse_p21_ref(rargs[2u64]) {
+                .Some(cid) => resolve_length_scale_mm(entities, cid, 0u64),
+                .None => 1.0,
+            }
+        } else {
+            1.0
+        }
+
+        for item_id in item_ids {
+            let dedup_key = "${shape_id}:${item_id}"
+            if !seen.insert(dedup_key) { continue }
+            let .Some(item) = entities.get_view(item_id) else { continue }
+            let qty: Option<StepValidationQuantity> = if item.kind == "MEASURE_REPRESENTATION_ITEM" {
+                let iargs = split_p21_args(item.args_raw)
+                let name = if !iargs.is_empty() {
+                    to_ascii_lower((parse_p21_string(iargs[0u64]) ?? "").trim())
+                } else {
+                    ""
+                }
+                let val_opt = if iargs.len() >= 2u64 { parse_p21_f64(iargs[1u64]) } else { Option<f64>.None }
+                let unit_id = if iargs.len() >= 3u64 { parse_p21_ref(iargs[2u64]) } else { Option<u64>.None }
+                match val_opt {
+                    .Some(v) => {
+                        if name == "volume measure" {
+                            let sc = match unit_id {
+                                .Some(u) => resolve_measure_unit_scale(entities, u, ctx_len_mm, 3i32),
+                                .None => ctx_len_mm * ctx_len_mm * ctx_len_mm,
+                            }
+                            .Some(.VolumeMm3 { value: v * sc })
+                        } else if name == "surface area measure" {
+                            let sc = match unit_id {
+                                .Some(u) => resolve_measure_unit_scale(entities, u, ctx_len_mm, 2i32),
+                                .None => ctx_len_mm * ctx_len_mm,
+                            }
+                            .Some(.SurfaceAreaMm2 { value: v * sc })
+                        } else if name == "wetted area measure" {
+                            let sc = match unit_id {
+                                .Some(u) => resolve_measure_unit_scale(entities, u, ctx_len_mm, 2i32),
+                                .None => ctx_len_mm * ctx_len_mm,
+                            }
+                            .Some(.WettedAreaMm2 { value: v * sc })
+                        } else if name == "independent surface area measure" {
+                            let sc = match unit_id {
+                                .Some(u) => resolve_measure_unit_scale(entities, u, ctx_len_mm, 2i32),
+                                .None => ctx_len_mm * ctx_len_mm,
+                            }
+                            .Some(.SheetAreaMm2 { value: v * sc })
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+            } else if item.kind == "CARTESIAN_POINT" {
+                let iargs = split_p21_args(item.args_raw)
+                let name = if !iargs.is_empty() {
+                    to_ascii_lower((parse_p21_string(iargs[0u64]) ?? "").trim())
+                } else {
+                    ""
+                }
+                let coords_raw = if iargs.len() >= 2u64 { iargs[1u64].trim() } else { "" }
+                let inner = if coords_raw.starts_with("(") && coords_raw.ends_with(")") && coords_raw.len() >= 2u64 {
+                    coords_raw[1u64..(coords_raw.len() - 1u64)].clone()
+                } else {
+                    coords_raw.clone()
+                }
+                let nums: Vec<f64> = Vec.new()
+                for c_tok in split_p21_args(inner) {
+                    if parse_p21_f64(c_tok) is .Some(v) { nums.push(v) }
+                }
+                if nums.len() == 3u64 {
+                    let px = nums[0u64] * ctx_len_mm
+                    let py = nums[1u64] * ctx_len_mm
+                    let pz = nums[2u64] * ctx_len_mm
+                    if name == "centre point" || name == "center point" {
+                        .Some(.CentroidMm { x: px, y: py, z: pz })
+                    } else if name == "surface centre point" || name == "surface center point" {
+                        .Some(.SheetCentroidMm { x: px, y: py, z: pz })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if qty is .Some(q) {
+                out.push(StatedValidationProperty {
+                    property_entity_id: prop_id,
+                    product_shape_entity_id: shape_id,
+                    quantity: q,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Verifies STEP-declared CAx-IF geometric validation properties against measured solid properties.
+/// Fails closed on any `NaN` or non-finite measured quantity (never coalescing `NaN` to Verified).
+pub fn verify_step_validation_properties(
+    step_text: str,
+    measured_vol_mm3: f64,
+    measured_area_mm2: f64,
+    measured_cog_mm: [f64; 3],
+    char_len_mm: f64,
+    rel_tol: f64,
+) -> StepValidationReport {
+    let stated = parse_step_validation_properties(step_text)
+    if stated.is_empty() {
+        return StepValidationReport {
+            status: .NotPresent,
+            stated_properties: Vec.new(),
+            checked_count: 0u64,
+            volume_rel_error: .None,
+            surface_area_rel_error: .None,
+            centroid_error_mm: .None,
+            warnings: Vec.new(),
+            summary_de: "STEP-Datei enthaelt keine CAx-IF Geometric Validation Properties",
+        }
+    }
+
+    let tol = if rel_tol.is_finite() && rel_tol > 0.0 { rel_tol } else { CAXIF_DEFAULT_REL_TOL }
+    let char_l = if char_len_mm.is_finite() && char_len_mm > 1e-6 { char_len_mm } else { 1.0 }
+
+    let warnings: Vec<str> = Vec.new()
+    let checked_count = 0u64
+    let vol_err_opt: Option<f64> = .None
+    let area_err_opt: Option<f64> = .None
+    let cog_err_opt: Option<f64> = .None
+
+    for prop in stated {
+        match prop.quantity {
+            .VolumeMm3 { value: stated_v } => {
+                checked_count = checked_count + 1u64
+                let denom = std.f64.max(std.f64.max(stated_v.abs(), measured_vol_mm3.abs()), 1e-9)
+                let rel = (measured_vol_mm3 - stated_v).abs() / denom
+                let next_v = if rel.is_finite() {
+                    match vol_err_opt { .Some(prev) => std.f64.max(prev, rel), .None => rel }
+                } else {
+                    std.f64.INFINITY
+                }
+                vol_err_opt = .Some(next_v)
+                if !measured_vol_mm3.is_finite() || !rel.is_finite() || rel > tol {
+                    let pct = cad_core.sha256.fmt_f64_fixed(rel * 100.0, 3u64)
+                    warnings.push("CAx-IF Volumen-Abweichung ${pct}% ueberschreitet Limit")
+                }
+            }
+            .SurfaceAreaMm2 { value: stated_a } | .WettedAreaMm2 { value: stated_a } => {
+                checked_count = checked_count + 1u64
+                let denom = std.f64.max(std.f64.max(stated_a.abs(), measured_area_mm2.abs()), 1e-9)
+                let rel = (measured_area_mm2 - stated_a).abs() / denom
+                let next_a = if rel.is_finite() {
+                    match area_err_opt { .Some(prev) => std.f64.max(prev, rel), .None => rel }
+                } else {
+                    std.f64.INFINITY
+                }
+                area_err_opt = .Some(next_a)
+                if !measured_area_mm2.is_finite() || !rel.is_finite() || rel > tol {
+                    let pct = cad_core.sha256.fmt_f64_fixed(rel * 100.0, 3u64)
+                    warnings.push("CAx-IF Oberflaechen-Abweichung ${pct}% ueberschreitet Limit")
+                }
+            }
+            .CentroidMm { x: scx, y: scy, z: scz } => {
+                checked_count = checked_count + 1u64
+                let dx = measured_cog_mm[0] - scx
+                let dy = measured_cog_mm[1] - scy
+                let dz = measured_cog_mm[2] - scz
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                let next_c = if dist.is_finite() {
+                    match cog_err_opt { .Some(prev) => std.f64.max(prev, dist), .None => dist }
+                } else {
+                    std.f64.INFINITY
+                }
+                cog_err_opt = .Some(next_c)
+                let limit_mm = tol * char_l
+                let cog_finite = measured_cog_mm[0].is_finite() && measured_cog_mm[1].is_finite() && measured_cog_mm[2].is_finite()
+                if !cog_finite || !dist.is_finite() || dist > limit_mm {
+                    let ds = cad_core.sha256.fmt_f64_fixed(dist, 4u64)
+                    warnings.push("CAx-IF Schwerpunkt-Abweichung ${ds} mm ueberschreitet Limit")
+                }
+            }
+            .SheetAreaMm2 { .. } | .SheetCentroidMm { .. } => {}
+        }
+    }
+
+    let status: StepValidationStatus = if checked_count == 0u64 {
+        .NotPresent
+    } else if warnings.is_empty() {
+        .Verified
+    } else {
+        .Discrepancy
+    }
+    let summary_de = match status {
+        .Verified => "CAx-IF STEP Validation PASS (${checked_count} Eigenschaften verifiziert)",
+        .Discrepancy => "CAx-IF STEP Validation ABWEICHUNG (${warnings.len()} Befunde von ${checked_count} Eigenschaften)",
+        .NotPresent => "STEP-Datei enthaelt keine pruefbaren CAx-IF Solid-Eigenschaften",
+    }
+    StepValidationReport {
+        status,
+        stated_properties: stated,
+        checked_count,
+        volume_rel_error: vol_err_opt,
+        surface_area_rel_error: area_err_opt,
+        centroid_error_mm: cog_err_opt,
+        warnings,
+        summary_de,
+    }
+}
+
+/// Injects CAx-IF Geometric Validation Properties into a STEP Part-21 text, scaling the
+/// centroid into the file's `GEOMETRIC_REPRESENTATION_CONTEXT` length unit (mm, m, inch, ...).
+pub fn inject_step_validation_properties(
+    step_text: str,
+    vol_mm3: f64,
+    area_mm2: f64,
+    cog_mm: [f64; 3],
+) -> str fails { StepValidationError } {
+    if !vol_mm3.is_finite() || vol_mm3 <= 0.0
+        || !area_mm2.is_finite() || area_mm2 <= 0.0
+        || !cog_mm[0].is_finite() || !cog_mm[1].is_finite() || !cog_mm[2].is_finite()
+    {
+        fail StepValidationError { message: "Ungueltige Massen-/Volumeneigenschaften fuer CAx-IF STEP-Export" }
+    }
+    let entities = parse_p21_entities(step_text)
+    if entities.len() == 0u64 {
+        fail StepValidationError { message: "STEP-Datei enthaelt keine gueltige DATA-Sektion" }
+    }
+    if !parse_step_validation_properties(step_text).is_empty() {
+        return step_text.clone()
+    }
+
+    let max_id = 0u64
+    let pds_opt: Option<u64> = .None
+    let ctx_opt: Option<u64> = .None
+    for eid in entities.keys_view() {
+        if eid > max_id { max_id = eid }
+        if entities.get_view(eid) is .Some(ent) {
+            if pds_opt.is_none() && ent.kind == "PRODUCT_DEFINITION_SHAPE" {
+                pds_opt = .Some(eid)
+            }
+            if ctx_opt.is_none() {
+                let is_ctx = ent.kind == "GEOMETRIC_REPRESENTATION_CONTEXT"
+                    || (ent.kind == "__COMPLEX__" && to_ascii_upper(ent.args_raw).contains("GEOMETRIC_REPRESENTATION_CONTEXT"))
+                if is_ctx { ctx_opt = .Some(eid) }
+            }
+        }
+    }
+    let .Some(pds_id) = pds_opt else {
+        fail StepValidationError { message: "Keine PRODUCT_DEFINITION_SHAPE in STEP-Datei gefunden" }
+    }
+    let .Some(ctx_id) = ctx_opt else {
+        fail StepValidationError { message: "Kein GEOMETRIC_REPRESENTATION_CONTEXT in STEP-Datei gefunden" }
+    }
+    let .Some(data_pos) = find_p21_keyword_outside_strings(step_text, "DATA;", 0u64) else {
+        fail StepValidationError { message: "DATA;-Abschnitt in STEP-Datei fehlt" }
+    }
+    let .Some(insert_at) = find_p21_keyword_outside_strings(step_text, "ENDSEC;", data_pos + 5u64) else {
+        fail StepValidationError { message: "ENDSEC; in DATA-Abschnitt der STEP-Datei fehlt" }
+    }
+
+    let ctx_len_scale_mm = resolve_length_scale_mm(entities, ctx_id, 0u64)
+    let inv_scale = if ctx_len_scale_mm.is_finite() && ctx_len_scale_mm > 1e-12 {
+        1.0 / ctx_len_scale_mm
+    } else {
+        1.0
+    }
+    let cx = cad_core.sha256.fmt_f64_fixed(cog_mm[0] * inv_scale, 6u64)
+    let cy = cad_core.sha256.fmt_f64_fixed(cog_mm[1] * inv_scale, 6u64)
+    let cz = cad_core.sha256.fmt_f64_fixed(cog_mm[2] * inv_scale, 6u64)
+    let vs = cad_core.sha256.fmt_f64_fixed(vol_mm3, 6u64)
+    let as_s = cad_core.sha256.fmt_f64_fixed(area_mm2, 6u64)
+
+    let id1 = max_id + 1u64
+    let id2 = max_id + 2u64
+    let id3 = max_id + 3u64
+    let id4 = max_id + 4u64
+    let id5 = max_id + 5u64
+    let id6 = max_id + 6u64
+    let id7 = max_id + 7u64
+    let id8 = max_id + 8u64
+    let id9 = max_id + 9u64
+    let id10 = max_id + 10u64
+    let id11 = max_id + 11u64
+
+    let out = std.bytes.Bytes.with_capacity(step_text.len() + 700u64)
+    let prefix: str = step_text[0u64..insert_at]
+    let suffix: str = step_text[insert_at..step_text.len()]
+    out.push_str(prefix)
+    if !prefix.ends_with("\n") {
+        out.push_str("\n")
+    }
+    out.push_str("#${id1} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n")
+    out.push_str("#${id2} = DERIVED_UNIT_ELEMENT(#${id1},2.0);\n")
+    out.push_str("#${id3} = DERIVED_UNIT((#${id2}));\n")
+    out.push_str("#${id4} = DERIVED_UNIT_ELEMENT(#${id1},3.0);\n")
+    out.push_str("#${id5} = DERIVED_UNIT((#${id4}));\n")
+    out.push_str("#${id6} = MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(${vs}),#${id5});\n")
+    out.push_str("#${id7} = MEASURE_REPRESENTATION_ITEM('surface area measure',AREA_MEASURE(${as_s}),#${id3});\n")
+    out.push_str("#${id8} = CARTESIAN_POINT('centre point',(${cx},${cy},${cz}));\n")
+    out.push_str("#${id9} = REPRESENTATION('geometric validation property',(#${id6},#${id7},#${id8}),#${ctx_id});\n")
+    out.push_str("#${id10} = PROPERTY_DEFINITION('geometric validation property','Hainbuch CAD CAx-IF GVP',#${pds_id});\n")
+    out.push_str("#${id11} = PROPERTY_DEFINITION_REPRESENTATION(#${id10},#${id9});\n")
+    out.push_str(suffix)
+    out.into_str_lossy()
+}

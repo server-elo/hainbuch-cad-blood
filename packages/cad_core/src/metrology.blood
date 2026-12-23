@@ -1,0 +1,2882 @@
+namespace cad_core.metrology
+
+// Industrial Metrology, ISO 1940-1 / ISO 21940-11 2-Plane Dynamic Rotor Balancing,
+// ISO 2768-1/2 General Tolerance Tables, 1D Worst-Case + RSS 3-Sigma Tolerance Stack-Up,
+// Direct One-Sided Jacobi 3x3 SVD / SO(3) Kabsch Rigid Alignment, Point-to-Plane SE(3) Step,
+// and SO(3)-Invariant 6x6 GLS Registration Covariance with Typed `CovarianceResult`.
+//
+// Exact 1:1 numerical parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/metrology.rs`).
+
+// ============================================================================
+// 1. ISO 1940-1 / ISO 21940-11 Dynamic Rotor Balancing
+// ============================================================================
+
+/// Principal spin axis for dynamic rotor balancing (ISO 1940-1 / ISO 21940-11).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BalancingAxis {
+    X,
+    Y,
+    Z,
+}
+
+pub fn BalancingAxis.unit_vec(a: BalancingAxis) -> cad_core.materials.Vec3 {
+    match a {
+        BalancingAxis.X => cad_core.materials.Vec3.new(1.0, 0.0, 0.0),
+        BalancingAxis.Y => cad_core.materials.Vec3.new(0.0, 1.0, 0.0),
+        BalancingAxis.Z => cad_core.materials.Vec3.new(0.0, 0.0, 1.0),
+    }
+}
+
+pub fn BalancingAxis.label(a: BalancingAxis) -> str {
+    match a {
+        BalancingAxis.X => "X",
+        BalancingAxis.Y => "Y",
+        BalancingAxis.Z => "Z",
+    }
+}
+
+/// ISO 1940-1 / ISO 21940-11 balance quality grade (`G = e_per * omega` in `mm/s`).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum Iso1940Grade {
+    /// Precision grinding spindles, gyroscopes (`<= 0.4 mm/s`).
+    G0_4,
+    /// High-speed machining spindles, precision arbors (`<= 1.0 mm/s`).
+    G1_0,
+    /// Standard CNC lathe chucks, collet chucks, gas/steam turbines (`<= 2.5 mm/s`).
+    G2_5,
+    /// General machinery, flywheels, fans, pump impellers (`<= 6.3 mm/s`).
+    G6_3,
+    /// Drive shafts, agricultural machinery (`<= 16 mm/s`).
+    G16,
+    /// Heavy slow-speed rotors, car wheels (`<= 40 mm/s`).
+    G40,
+}
+
+pub fn Iso1940Grade.max_mm_s(g: Iso1940Grade) -> f64 {
+    match g {
+        Iso1940Grade.G0_4 => 0.4,
+        Iso1940Grade.G1_0 => 1.0,
+        Iso1940Grade.G2_5 => 2.5,
+        Iso1940Grade.G6_3 => 6.3,
+        Iso1940Grade.G16 => 16.0,
+        Iso1940Grade.G40 => 40.0,
+    }
+}
+
+pub fn Iso1940Grade.label(g: Iso1940Grade) -> str {
+    match g {
+        Iso1940Grade.G0_4 => "G 0.4",
+        Iso1940Grade.G1_0 => "G 1.0",
+        Iso1940Grade.G2_5 => "G 2.5",
+        Iso1940Grade.G6_3 => "G 6.3",
+        Iso1940Grade.G16 => "G 16",
+        Iso1940Grade.G40 => "G 40",
+    }
+}
+
+pub fn Iso1940Grade.classify_g_value(g_mm_s: f64) -> str {
+    if !g_mm_s.is_finite() || g_mm_s < 0.0 {
+        "Invalid"
+    } else if g_mm_s <= 0.4 {
+        "G 0.4"
+    } else if g_mm_s <= 1.0 {
+        "G 1.0"
+    } else if g_mm_s <= 2.5 {
+        "G 2.5"
+    } else if g_mm_s <= 6.3 {
+        "G 6.3"
+    } else if g_mm_s <= 16.0 {
+        "G 16"
+    } else if g_mm_s <= 40.0 {
+        "G 40"
+    } else if g_mm_s <= 100.0 {
+        "G 100"
+    } else {
+        "> G 100"
+    }
+}
+
+/// Explicit 3-state metrology verification verdict.
+/// Unmeasurable features or invalid inputs MUST yield `NotVerified` and never silently `Pass`.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MetrologyStatus {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+/// Complete ISO 1940-1 / ISO 21940-11 dynamic rotor balancing report.
+@derive(std.Json)
+pub struct BalancingReport {
+    pub axis: BalancingAxis,
+    pub axis_origin_mm: cad_core.materials.Vec3,
+    pub rpm: f64,
+    pub omega_rad_s: f64,
+    pub target_grade: Iso1940Grade,
+    pub mass_kg: f64,
+    pub center_of_mass_mm: cad_core.materials.Vec3,
+    pub mass_inertia_kg_mm2: cad_core.materials.MassInertiaKgMm2,
+    pub radii_of_gyration_mm: cad_core.materials.Vec3,
+    pub polar_inertia_kg_mm2: f64,
+    pub eccentricity_um: f64,
+    pub static_unbalance_g_mm: f64,
+    pub couple_unbalance_g_mm2: f64,
+    pub correction_plane_separation_mm: f64,
+    pub dynamic_principal_axis_tilt_deg: f64,
+    pub g_value_mm_s: f64,
+    pub dynamic_g_value_mm_s: f64,
+    pub achieved_grade: str,
+    pub permissible_eccentricity_um: f64,
+    pub permissible_unbalance_g_mm: f64,
+    pub correction_radius_mm: f64,
+    pub correction_mass_g: f64,
+    pub correction_angle_deg: f64,
+    pub plane1_correction_mass_g: f64,
+    pub plane1_correction_angle_deg: f64,
+    pub plane2_correction_mass_g: f64,
+    pub plane2_correction_angle_deg: f64,
+    pub centrifugal_unbalance_force_n: f64,
+    pub numerical_uncertainty_um: f64,
+    pub status: MetrologyStatus,
+    pub passed: bool,
+}
+
+fn derive_correction_radius_mm(
+    mp: cad_core.materials.MassProperties,
+    axis: BalancingAxis,
+    origin: cad_core.materials.Vec3,
+    radii_of_gyration_mm: cad_core.materials.Vec3,
+) -> f64 {
+    let (idx_a, idx_b) = match axis {
+        BalancingAxis.X => (1u64, 2u64),
+        BalancingAxis.Y => (0u64, 2u64),
+        BalancingAxis.Z => (0u64, 1u64),
+    }
+    let ra = (cad_core.materials.Vec3.get(mp.bbox_min, idx_a) - cad_core.materials.Vec3.get(origin, idx_a))
+        .abs()
+        .max((cad_core.materials.Vec3.get(mp.bbox_max, idx_a) - cad_core.materials.Vec3.get(origin, idx_a)).abs())
+    let rb = (cad_core.materials.Vec3.get(mp.bbox_min, idx_b) - cad_core.materials.Vec3.get(origin, idx_b))
+        .abs()
+        .max((cad_core.materials.Vec3.get(mp.bbox_max, idx_b) - cad_core.materials.Vec3.get(origin, idx_b)).abs())
+    let outer = ra.max(rb)
+    if outer.is_finite() && outer > 1e-3 {
+        (outer * 0.85).max(1.0)
+    } else {
+        let rg: f64 = 0.0
+        if radii_of_gyration_mm.x.is_finite() && radii_of_gyration_mm.x > 1e-3 {
+            rg = rg.max(radii_of_gyration_mm.x)
+        }
+        if radii_of_gyration_mm.y.is_finite() && radii_of_gyration_mm.y > 1e-3 {
+            rg = rg.max(radii_of_gyration_mm.y)
+        }
+        if radii_of_gyration_mm.z.is_finite() && radii_of_gyration_mm.z > 1e-3 {
+            rg = rg.max(radii_of_gyration_mm.z)
+        }
+        if rg > 1e-3 { rg } else { 10.0 }
+    }
+}
+
+fn counterweight_angle_deg(ux: f64, uy: f64) -> f64 {
+    if ux * ux + uy * uy <= 1e-24 {
+        return 0.0
+    }
+    let d = std.f64.atan2(-uy, -ux) * 180.0 / std.f64.PI
+    if d < 0.0 {
+        d += 360.0
+    }
+    if d >= 360.0 || !d.is_finite() || d == 0.0 {
+        d = 0.0
+    }
+    d
+}
+
+/// Computes an ISO 1940-1 / ISO 21940-11 2-plane dynamic rotor balancing report from
+/// rigid-body mass properties and the analytical central inertia tensor.
+pub fn compute_balancing_report(
+    mass_props: cad_core.materials.MassProperties,
+    inertia: cad_core.materials.InertiaTensor,
+    density_g_cm3: f64,
+    axis: BalancingAxis,
+    axis_origin_mm: cad_core.materials.Vec3,
+    rpm: f64,
+    target_grade: Iso1940Grade,
+    correction_radius_mm: Option<f64>,
+) -> BalancingReport {
+    let density_valid = density_g_cm3.is_finite() && density_g_cm3 > 0.0
+    let density = if density_valid { density_g_cm3 } else { 7.85 }
+    let volume_mm3 = if mass_props.volume_mm3.is_finite() && mass_props.volume_mm3 > 0.0 {
+        mass_props.volume_mm3
+    } else {
+        0.0
+    }
+    let mass_kg = volume_mm3 * density * 1e-6
+    let mass_g = mass_kg * 1000.0
+
+    let mass_inertia = cad_core.materials.InertiaTensor.mass_inertia_kg_mm2(inertia, density)
+    let radii_of_gyration_mm = cad_core.materials.InertiaTensor.radii_of_gyration_mm(inertia, volume_mm3)
+
+    let u = BalancingAxis.unit_vec(axis)
+    let com = mass_props.center_of_mass
+    let rel = cad_core.materials.Vec3.sub(com, axis_origin_mm)
+    let ax_proj = cad_core.materials.Vec3.dot(rel, u)
+    let e_vec = cad_core.materials.Vec3.sub(rel, cad_core.materials.Vec3.scale(u, ax_proj))
+    let e_mm = cad_core.materials.Vec3.norm(e_vec)
+    let eccentricity_um = e_mm * 1000.0
+
+    let i_com_spin = match axis {
+        BalancingAxis.X => mass_inertia.ixx,
+        BalancingAxis.Y => mass_inertia.iyy,
+        BalancingAxis.Z => mass_inertia.izz,
+    }
+    let polar_inertia_kg_mm2 = (i_com_spin + mass_kg * e_mm * e_mm).max(0.0)
+
+    let dynamic_principal_axis_tilt_deg = if inertia.valid {
+        let dirs = [inertia.p1_dir, inertia.p2_dir, inertia.p3_dir]
+        let min_tilt = 90.0
+        let di = 0u64
+        while di < 3u64 {
+            let p = dirs[di]
+            let plen = cad_core.materials.Vec3.norm(p)
+            if plen > 1e-9 && plen.is_finite() {
+                let cos_a = (cad_core.materials.Vec3.dot(p, u) / plen).abs().clamp(0.0, 1.0)
+                let deg = std.f64.acos(cos_a) * 180.0 / std.f64.PI
+                if deg < min_tilt {
+                    min_tilt = deg
+                }
+            }
+            di += 1u64
+        }
+        if min_tilt.is_finite() { min_tilt } else { 0.0 }
+    } else {
+        0.0
+    }
+
+    let rpm_clean = if rpm.is_finite() && rpm > 0.0 { rpm } else { 0.0 }
+    let omega_rad_s = 2.0 * std.f64.PI * rpm_clean / 60.0
+
+    let static_unbalance_g_mm = mass_g * e_mm
+    let g_value_mm_s = e_mm * omega_rad_s
+
+    let (u_stat_1, u_stat_2) = match axis {
+        BalancingAxis.Y => (e_vec.x * mass_g, e_vec.z * mass_g),
+        BalancingAxis.Z => (e_vec.x * mass_g, e_vec.y * mass_g),
+        BalancingAxis.X => (e_vec.y * mass_g, e_vec.z * mass_g),
+    }
+    let (c_1_g_mm2, c_2_g_mm2): (f64, f64) = if inertia.valid {
+        match axis {
+            BalancingAxis.Y => (-mass_inertia.ixy * 1000.0, -mass_inertia.iyz * 1000.0),
+            BalancingAxis.Z => (-mass_inertia.ixz * 1000.0, -mass_inertia.iyz * 1000.0),
+            BalancingAxis.X => (-mass_inertia.ixy * 1000.0, -mass_inertia.ixz * 1000.0),
+        }
+    } else {
+        (0.0, 0.0)
+    }
+    let couple_unbalance_g_mm2 = (c_1_g_mm2 * c_1_g_mm2 + c_2_g_mm2 * c_2_g_mm2).sqrt()
+    let ax_idx = match axis {
+        BalancingAxis.X => 0u64,
+        BalancingAxis.Y => 1u64,
+        BalancingAxis.Z => 2u64,
+    }
+    let axial_span_mm = (cad_core.materials.Vec3.get(mass_props.bbox_max, ax_idx)
+        - cad_core.materials.Vec3.get(mass_props.bbox_min, ax_idx))
+        .abs()
+    let correction_plane_separation_mm = if axial_span_mm.is_finite() && axial_span_mm > 1e-3 {
+        (0.70 * axial_span_mm).max(1.0)
+    } else {
+        10.0
+    }
+    let u1_0 = 0.5 * u_stat_1 - c_1_g_mm2 / correction_plane_separation_mm
+    let u1_1 = 0.5 * u_stat_2 - c_2_g_mm2 / correction_plane_separation_mm
+    let u2_0 = 0.5 * u_stat_1 + c_1_g_mm2 / correction_plane_separation_mm
+    let u2_1 = 0.5 * u_stat_2 + c_2_g_mm2 / correction_plane_separation_mm
+    let u1_mag = (u1_0 * u1_0 + u1_1 * u1_1).sqrt()
+    let u2_mag = (u2_0 * u2_0 + u2_1 * u2_1).sqrt()
+    let dynamic_g_value_mm_s = if mass_g > 1e-12 && omega_rad_s > 1e-9 {
+        (2.0 * u1_mag.max(u2_mag) / mass_g) * omega_rad_s
+    } else {
+        0.0
+    }
+
+    let (permissible_eccentricity_um, permissible_unbalance_g_mm): (f64, f64) = if omega_rad_s > 1e-9 {
+        let e_per_mm = Iso1940Grade.max_mm_s(target_grade) / omega_rad_s
+        (e_per_mm * 1000.0, mass_g * e_per_mm)
+    } else {
+        (0.0, 0.0)
+    }
+
+    let corr_r_mm = match correction_radius_mm {
+        .Some(r) => {
+            if r.is_finite() && r > 1e-6 {
+                r
+            } else {
+                derive_correction_radius_mm(mass_props, axis, axis_origin_mm, radii_of_gyration_mm)
+            }
+        }
+        .None => derive_correction_radius_mm(mass_props, axis, axis_origin_mm, radii_of_gyration_mm),
+    }
+    let correction_mass_g = if corr_r_mm > 1e-9 { static_unbalance_g_mm / corr_r_mm } else { 0.0 }
+    let plane1_correction_mass_g = if corr_r_mm > 1e-9 { u1_mag / corr_r_mm } else { 0.0 }
+    let plane2_correction_mass_g = if corr_r_mm > 1e-9 { u2_mag / corr_r_mm } else { 0.0 }
+
+    let correction_angle_deg = if e_mm > 1e-12 {
+        counterweight_angle_deg(u_stat_1, u_stat_2)
+    } else {
+        0.0
+    }
+    let plane1_correction_angle_deg = counterweight_angle_deg(u1_0, u1_1)
+    let plane2_correction_angle_deg = counterweight_angle_deg(u2_0, u2_1)
+
+    let centrifugal_unbalance_force_n = static_unbalance_g_mm * 1e-6 * omega_rad_s * omega_rad_s
+    let numerical_uncertainty_um = ((corr_r_mm / 0.85).max(1.0) * 1e-3).clamp(0.05, 5.0)
+
+    let (status, passed, achieved_grade) = if !density_valid {
+        (MetrologyStatus.NotVerified, false, "NotVerified (invalid density)")
+    } else if !inertia.valid {
+        (MetrologyStatus.NotVerified, false, "NotVerified (invalid inertia tensor)")
+    } else if omega_rad_s <= 1e-9 {
+        (MetrologyStatus.NotVerified, false, "NotVerified (rpm <= 0)")
+    } else if mass_kg <= 0.0 {
+        (MetrologyStatus.NotVerified, false, "NotVerified (mass <= 0)")
+    } else if !g_value_mm_s.is_finite()
+        || !dynamic_g_value_mm_s.is_finite()
+        || !couple_unbalance_g_mm2.is_finite()
+        || !plane1_correction_mass_g.is_finite()
+        || !plane2_correction_mass_g.is_finite()
+    {
+        (MetrologyStatus.NotVerified, false, "NotVerified (non-finite unbalance)")
+    } else {
+        let effective_g = g_value_mm_s.max(dynamic_g_value_mm_s)
+        let ok = effective_g <= Iso1940Grade.max_mm_s(target_grade) + 1e-9
+        (
+            if ok { MetrologyStatus.Pass } else { MetrologyStatus.Fail },
+            ok,
+            Iso1940Grade.classify_g_value(effective_g),
+        )
+    }
+
+    BalancingReport {
+        axis: axis,
+        axis_origin_mm: axis_origin_mm,
+        rpm: rpm_clean,
+        omega_rad_s: omega_rad_s,
+        target_grade: target_grade,
+        mass_kg: mass_kg,
+        center_of_mass_mm: com,
+        mass_inertia_kg_mm2: mass_inertia,
+        radii_of_gyration_mm: radii_of_gyration_mm,
+        polar_inertia_kg_mm2: polar_inertia_kg_mm2,
+        eccentricity_um: eccentricity_um,
+        static_unbalance_g_mm: static_unbalance_g_mm,
+        couple_unbalance_g_mm2: couple_unbalance_g_mm2,
+        correction_plane_separation_mm: correction_plane_separation_mm,
+        dynamic_principal_axis_tilt_deg: dynamic_principal_axis_tilt_deg,
+        g_value_mm_s: g_value_mm_s,
+        dynamic_g_value_mm_s: dynamic_g_value_mm_s,
+        achieved_grade: achieved_grade,
+        permissible_eccentricity_um: permissible_eccentricity_um,
+        permissible_unbalance_g_mm: permissible_unbalance_g_mm,
+        correction_radius_mm: corr_r_mm,
+        correction_mass_g: correction_mass_g,
+        correction_angle_deg: correction_angle_deg,
+        plane1_correction_mass_g: plane1_correction_mass_g,
+        plane1_correction_angle_deg: plane1_correction_angle_deg,
+        plane2_correction_mass_g: plane2_correction_mass_g,
+        plane2_correction_angle_deg: plane2_correction_angle_deg,
+        centrifugal_unbalance_force_n: centrifugal_unbalance_force_n,
+        numerical_uncertainty_um: numerical_uncertainty_um,
+        status: status,
+        passed: passed,
+    }
+}
+
+// ============================================================================
+// 2. ISO 2768-1 (f/m/c/v) & ISO 2768-2 (H/K/L) General Tolerance Tables
+// ============================================================================
+
+/// ISO 2768-1 linear & angular general tolerance class (`f`, `m`, `c`, `v`).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum Iso2768LinearClass {
+    Fine,
+    Medium,
+    Coarse,
+    VeryCoarse,
+}
+
+pub fn Iso2768LinearClass.code(c: Iso2768LinearClass) -> str {
+    match c {
+        Iso2768LinearClass.Fine => "f",
+        Iso2768LinearClass.Medium => "m",
+        Iso2768LinearClass.Coarse => "c",
+        Iso2768LinearClass.VeryCoarse => "v",
+    }
+}
+
+/// ISO 2768-2 geometrical general tolerance class (`H`, `K`, `L`).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum Iso2768GeomClass {
+    H,
+    K,
+    L,
+}
+
+pub fn Iso2768GeomClass.code(c: Iso2768GeomClass) -> str {
+    match c {
+        Iso2768GeomClass.H => "H",
+        Iso2768GeomClass.K => "K",
+        Iso2768GeomClass.L => "L",
+    }
+}
+
+/// ISO 2768-1 Table 1: permissible ± deviation in `mm` for linear dimensions (`0.5 ..= 4000 mm`).
+pub fn iso2768_linear_limit_mm(nominal_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !nominal_mm.is_finite() || nominal_mm < 0.5 || nominal_mm > 4000.0 {
+        return .None
+    }
+    let band = if nominal_mm <= 3.0 {
+        0u64
+    } else if nominal_mm <= 6.0 {
+        1u64
+    } else if nominal_mm <= 30.0 {
+        2u64
+    } else if nominal_mm <= 120.0 {
+        3u64
+    } else if nominal_mm <= 400.0 {
+        4u64
+    } else if nominal_mm <= 1000.0 {
+        5u64
+    } else if nominal_mm <= 2000.0 {
+        6u64
+    } else {
+        7u64
+    }
+    match class {
+        Iso2768LinearClass.Fine => {
+            if band == 7u64 {
+                .None
+            } else {
+                let tbl: [f64; 7] = [0.05, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5]
+                .Some(tbl[band])
+            }
+        }
+        Iso2768LinearClass.Medium => {
+            let tbl: [f64; 8] = [0.1, 0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 2.0]
+            .Some(tbl[band])
+        }
+        Iso2768LinearClass.Coarse => {
+            let tbl: [f64; 8] = [0.2, 0.3, 0.5, 0.8, 1.2, 2.0, 3.0, 4.0]
+            .Some(tbl[band])
+        }
+        Iso2768LinearClass.VeryCoarse => {
+            if band == 0u64 {
+                .None
+            } else {
+                let tbl: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.5, 4.0, 6.0, 8.0]
+                .Some(tbl[band])
+            }
+        }
+    }
+}
+
+/// ISO 2768-1 Table 2: permissible ± deviation in `mm` for broken edges (external radii & chamfer heights).
+pub fn iso2768_chamfer_radius_limit_mm(nominal_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !nominal_mm.is_finite() || nominal_mm < 0.5 {
+        return .None
+    }
+    let band = if nominal_mm <= 3.0 {
+        0u64
+    } else if nominal_mm <= 6.0 {
+        1u64
+    } else {
+        2u64
+    }
+    match class {
+        Iso2768LinearClass.Fine => .Some([0.2f64, 0.5, 1.0][band]),
+        Iso2768LinearClass.Medium => .Some([0.2f64, 0.5, 1.0][band]),
+        Iso2768LinearClass.Coarse => .Some([0.4f64, 1.0, 2.0][band]),
+        Iso2768LinearClass.VeryCoarse => .Some([0.4f64, 1.0, 2.0][band]),
+    }
+}
+
+/// ISO 2768-1 Table 3: permissible ± angular deviation in degrees based on the shorter side length (`mm`).
+pub fn iso2768_angular_limit_deg(shorter_side_mm: f64, class: Iso2768LinearClass) -> Option<f64> {
+    if !shorter_side_mm.is_finite() || shorter_side_mm <= 0.0 {
+        return .None
+    }
+    let band = if shorter_side_mm <= 10.0 {
+        0u64
+    } else if shorter_side_mm <= 50.0 {
+        1u64
+    } else if shorter_side_mm <= 120.0 {
+        2u64
+    } else if shorter_side_mm <= 400.0 {
+        3u64
+    } else {
+        4u64
+    }
+    match class {
+        Iso2768LinearClass.Fine => .Some([1.0f64, 0.5, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0][band]),
+        Iso2768LinearClass.Medium => .Some([1.0f64, 0.5, 1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0][band]),
+        Iso2768LinearClass.Coarse => .Some([1.5f64, 1.0, 0.5, 0.25, 1.0 / 6.0][band]),
+        Iso2768LinearClass.VeryCoarse => .Some([3.0f64, 2.0, 1.0, 0.5, 1.0 / 3.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 1: general tolerance in `mm` for straightness and flatness (`0 < L <= 3000 mm`).
+pub fn iso2768_flatness_straightness_mm(nominal_length_mm: f64, class: Iso2768GeomClass) -> Option<f64> {
+    if !nominal_length_mm.is_finite() || nominal_length_mm <= 0.0 || nominal_length_mm > 3000.0 {
+        return .None
+    }
+    let band = if nominal_length_mm <= 10.0 {
+        0u64
+    } else if nominal_length_mm <= 30.0 {
+        1u64
+    } else if nominal_length_mm <= 100.0 {
+        2u64
+    } else if nominal_length_mm <= 300.0 {
+        3u64
+    } else if nominal_length_mm <= 1000.0 {
+        4u64
+    } else {
+        5u64
+    }
+    match class {
+        Iso2768GeomClass.H => .Some([0.02f64, 0.05, 0.1, 0.2, 0.3, 0.4][band]),
+        Iso2768GeomClass.K => .Some([0.05f64, 0.1, 0.2, 0.4, 0.6, 0.8][band]),
+        Iso2768GeomClass.L => .Some([0.1f64, 0.2, 0.4, 0.8, 1.2, 1.6][band]),
+    }
+}
+
+/// ISO 2768-2 Table 2: general tolerance in `mm` for perpendicularity (`0 < L_shorter <= 3000 mm`).
+pub fn iso2768_perpendicularity_mm(shorter_side_mm: f64, class: Iso2768GeomClass) -> Option<f64> {
+    if !shorter_side_mm.is_finite() || shorter_side_mm <= 0.0 || shorter_side_mm > 3000.0 {
+        return .None
+    }
+    let band = if shorter_side_mm <= 100.0 {
+        0u64
+    } else if shorter_side_mm <= 300.0 {
+        1u64
+    } else if shorter_side_mm <= 1000.0 {
+        2u64
+    } else {
+        3u64
+    }
+    match class {
+        Iso2768GeomClass.H => .Some([0.2f64, 0.3, 0.4, 0.5][band]),
+        Iso2768GeomClass.K => .Some([0.4f64, 0.6, 0.8, 1.0][band]),
+        Iso2768GeomClass.L => .Some([0.6f64, 1.0, 1.5, 2.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 3: general tolerance in `mm` for symmetry (`0 < L <= 3000 mm`).
+pub fn iso2768_symmetry_mm(nominal_length_mm: f64, class: Iso2768GeomClass) -> Option<f64> {
+    if !nominal_length_mm.is_finite() || nominal_length_mm <= 0.0 || nominal_length_mm > 3000.0 {
+        return .None
+    }
+    let band = if nominal_length_mm <= 100.0 {
+        0u64
+    } else if nominal_length_mm <= 300.0 {
+        1u64
+    } else if nominal_length_mm <= 1000.0 {
+        2u64
+    } else {
+        3u64
+    }
+    match class {
+        Iso2768GeomClass.H => .Some([0.5f64, 0.5, 0.5, 0.5][band]),
+        Iso2768GeomClass.K => .Some([0.6f64, 0.6, 0.8, 1.0][band]),
+        Iso2768GeomClass.L => .Some([0.6f64, 1.0, 1.5, 2.0][band]),
+    }
+}
+
+/// ISO 2768-2 Table 4: general circular run-out tolerance in `mm`.
+pub fn iso2768_runout_mm(class: Iso2768GeomClass) -> f64 {
+    match class {
+        Iso2768GeomClass.H => 0.1,
+        Iso2768GeomClass.K => 0.2,
+        Iso2768GeomClass.L => 0.5,
+    }
+}
+
+// ============================================================================
+// 3. 1D Tolerance Stack-Up (Worst-Case + RSS 3σ + Cpk + Variance Contribution %)
+// ============================================================================
+
+/// Single dimensional contributor in a 1D tolerance chain.
+@derive(std.Json)
+pub struct ToleranceChainLink {
+    pub name: str,
+    pub nominal_mm: f64,
+    pub plus_tol_mm: f64,
+    pub minus_tol_mm: f64,
+    /// Sign in the 1D closure equation: `+1` (increases gap) or `-1` (decreases gap).
+    pub sign: i8,
+    /// Process capability index `Cpk` (`sigma = half_band / (3 * process_cpk)`; default `1.0`).
+    pub process_cpk: f64,
+}
+
+/// Per-link sensitivity breakdown in a 1D tolerance stack-up report.
+@derive(std.Json)
+pub struct ToleranceStackupContributor {
+    pub name: str,
+    pub sign: i8,
+    pub half_band_mm: f64,
+    pub worst_case_share_pct: f64,
+    pub rss_variance_share_pct: f64,
+}
+
+/// Complete 1D Worst-Case + RSS 3σ statistical tolerance stack-up report.
+@derive(std.Json)
+pub struct ToleranceStackupReport {
+    pub nominal_mm: f64,
+    pub mean_shift_mm: f64,
+    pub mean_mm: f64,
+    pub worst_case_half_band_mm: f64,
+    pub worst_case_min_mm: f64,
+    pub worst_case_max_mm: f64,
+    pub rss_sigma_mm: f64,
+    pub rss_3sigma_half_band_mm: f64,
+    pub rss_min_mm: f64,
+    pub rss_max_mm: f64,
+    pub target_min_mm: Option<f64>,
+    pub target_max_mm: Option<f64>,
+    pub cpk: f64,
+    pub reject_ppm: f64,
+    pub worst_case_passes: bool,
+    pub rss_passes: bool,
+    pub contributors: Vec<ToleranceStackupContributor>,
+}
+
+/// High-precision complementary error function `erfc(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
+pub fn erfc_approx(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x < 0.0 { 2.0 } else { 0.0 }
+    }
+    let ax = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    let erfc_pos = (poly * std.f64.exp(-ax * ax)).clamp(0.0, 1.0)
+    if x >= 0.0 {
+        erfc_pos
+    } else {
+        2.0 - erfc_pos
+    }
+}
+
+struct RawContrib {
+    name: str,
+    sign: i8,
+    half_band_mm: f64,
+    variance_mm2: f64,
+}
+
+fn cmp_str_asc(a: str, b: str) -> std.Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i = 0u64
+    while i < n {
+        if ab[i] < bb[i] {
+            return std.Ordering.Less
+        }
+        if ab[i] > bb[i] {
+            return std.Ordering.Greater
+        }
+        i += 1u64
+    }
+    if ab.len() < bb.len() {
+        std.Ordering.Less
+    } else if ab.len() > bb.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Evaluates a 1D tolerance chain using both Worst-Case arithmetic and statistical RSS (`3σ`),
+/// accounting for asymmetric mean shifts, per-link `Cpk`, assembly `Cpk`, reject PPM (`erfc`),
+/// and variance contribution percentages sorted descending.
+pub fn compute_tolerance_stackup(
+    links: [ToleranceChainLink],
+    target_min_mm: Option<f64>,
+    target_max_mm: Option<f64>,
+) -> ToleranceStackupReport {
+    let nominal_mm = 0.0
+    let mean_shift_mm = 0.0
+    let wc_half = 0.0
+    let total_var = 0.0
+    let raw: Vec<RawContrib> = Vec.with_capacity(links.len())
+
+    let li = 0u64
+    while li < links.len() {
+        let link = links[li]
+        let sign_i8 = if link.sign < 0i8 { -1i8 } else { 1i8 }
+        let s = if sign_i8 < 0i8 { -1.0 } else { 1.0 }
+        let nom = if link.nominal_mm.is_finite() { link.nominal_mm } else { 0.0 }
+        let p = if link.plus_tol_mm.is_finite() { link.plus_tol_mm } else { 0.0 }
+        let m = if link.minus_tol_mm.is_finite() { link.minus_tol_mm } else { 0.0 }
+        let lo = p.min(m)
+        let hi = p.max(m)
+        let mid_shift = 0.5 * (lo + hi)
+        let half_band = 0.5 * (hi - lo)
+        let cpk_i = if link.process_cpk.is_finite() && link.process_cpk > 0.0 {
+            link.process_cpk.clamp(0.05, 100.0)
+        } else {
+            1.0
+        }
+        let sigma_i = half_band / (3.0 * cpk_i)
+        let var_i = if sigma_i.is_finite() && sigma_i <= 1.0e150 {
+            sigma_i * sigma_i
+        } else {
+            0.0
+        }
+
+        nominal_mm += s * nom
+        mean_shift_mm += s * mid_shift
+        wc_half += half_band
+        total_var += var_i
+
+        raw.push(RawContrib {
+            name: link.name.clone(),
+            sign: sign_i8,
+            half_band_mm: half_band,
+            variance_mm2: var_i,
+        })
+        li += 1u64
+    }
+
+    let mean_mm = nominal_mm + mean_shift_mm
+    let worst_case_min_mm = mean_mm - wc_half
+    let worst_case_max_mm = mean_mm + wc_half
+    let rss_sigma_mm = if total_var.is_finite() && total_var >= 0.0 {
+        total_var.sqrt()
+    } else {
+        let max_s = 0.0
+        let ri = 0u64
+        while ri < raw.len() {
+            let s = raw[ri].half_band_mm / 3.0
+            if s > max_s {
+                max_s = s
+            }
+            ri += 1u64
+        }
+        if max_s > 0.0 && max_s.is_finite() {
+            let sq_sum = 0.0
+            let rj = 0u64
+            while rj < raw.len() {
+                let ratio = raw[rj].half_band_mm / (3.0 * max_s)
+                sq_sum += ratio * ratio
+                rj += 1u64
+            }
+            max_s * sq_sum.sqrt()
+        } else {
+            0.0
+        }
+    }
+    let rss_3sigma_half_band_mm = 3.0 * rss_sigma_mm
+    let rss_min_mm = mean_mm - rss_3sigma_half_band_mm
+    let rss_max_mm = mean_mm + rss_3sigma_half_band_mm
+
+    let tmin_clean: Option<f64> = match target_min_mm {
+        .Some(v) => if v.is_finite() { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let tmax_clean: Option<f64> = match target_max_mm {
+        .Some(v) => if v.is_finite() { .Some(v) } else { .None },
+        .None => .None,
+    }
+
+    let wc_lo_ok = match tmin_clean {
+        .Some(tmin) => worst_case_min_mm >= tmin - 1e-12,
+        .None => true,
+    }
+    let wc_hi_ok = match tmax_clean {
+        .Some(tmax) => worst_case_max_mm <= tmax + 1e-12,
+        .None => true,
+    }
+    let worst_case_passes = wc_lo_ok && wc_hi_ok
+
+    let rss_lo_ok = match tmin_clean {
+        .Some(tmin) => rss_min_mm >= tmin - 1e-12,
+        .None => true,
+    }
+    let rss_hi_ok = match tmax_clean {
+        .Some(tmax) => rss_max_mm <= tmax + 1e-12,
+        .None => true,
+    }
+    let rss_passes = rss_lo_ok && rss_hi_ok
+
+    let sqrt_2 = 1.4142135623730951
+    let (cpk, reject_ppm): (f64, f64) = if rss_sigma_mm > 1e-15 {
+        let cpk_lo: Option<f64> = match tmin_clean {
+            .Some(tmin) => .Some((mean_mm - tmin) / (3.0 * rss_sigma_mm)),
+            .None => .None,
+        }
+        let cpk_hi: Option<f64> = match tmax_clean {
+            .Some(tmax) => .Some((tmax - mean_mm) / (3.0 * rss_sigma_mm)),
+            .None => .None,
+        }
+        let cpk_val = match cpk_lo {
+            .Some(a) => match cpk_hi {
+                .Some(b) => a.min(b),
+                .None => a,
+            },
+            .None => match cpk_hi {
+                .Some(b) => b,
+                .None => 1.0,
+            },
+        }
+        let p_lo = match tmin_clean {
+            .Some(tmin) => 0.5 * erfc_approx((mean_mm - tmin) / (sqrt_2 * rss_sigma_mm)),
+            .None => 0.0,
+        }
+        let p_hi = match tmax_clean {
+            .Some(tmax) => 0.5 * erfc_approx((tmax - mean_mm) / (sqrt_2 * rss_sigma_mm)),
+            .None => 0.0,
+        }
+        let prob = (p_lo + p_hi).clamp(0.0, 1.0)
+        (cpk_val, prob * 1000000.0)
+    } else if worst_case_passes {
+        (99.0, 0.0)
+    } else {
+        (0.0, 1000000.0)
+    }
+
+    let contributors: Vec<ToleranceStackupContributor> = Vec.with_capacity(raw.len())
+    let ci = 0u64
+    while ci < raw.len() {
+        let r = raw[ci]
+        let wc_share = if wc_half > 1e-15 { (r.half_band_mm / wc_half) * 100.0 } else { 0.0 }
+        let rss_share = if total_var > 1e-30 { (r.variance_mm2 / total_var) * 100.0 } else { 0.0 }
+        contributors.push(ToleranceStackupContributor {
+            name: r.name.clone(),
+            sign: r.sign,
+            half_band_mm: r.half_band_mm,
+            worst_case_share_pct: wc_share,
+            rss_variance_share_pct: rss_share,
+        })
+        ci += 1u64
+    }
+
+    contributors.sort_by(|a, b| {
+        if b.rss_variance_share_pct < a.rss_variance_share_pct {
+            std.Ordering.Less
+        } else if b.rss_variance_share_pct > a.rss_variance_share_pct {
+            std.Ordering.Greater
+        } else if b.worst_case_share_pct < a.worst_case_share_pct {
+            std.Ordering.Less
+        } else if b.worst_case_share_pct > a.worst_case_share_pct {
+            std.Ordering.Greater
+        } else {
+            cmp_str_asc(a.name, b.name)
+        }
+    })
+
+    ToleranceStackupReport {
+        nominal_mm: nominal_mm,
+        mean_shift_mm: mean_shift_mm,
+        mean_mm: mean_mm,
+        worst_case_half_band_mm: wc_half,
+        worst_case_min_mm: worst_case_min_mm,
+        worst_case_max_mm: worst_case_max_mm,
+        rss_sigma_mm: rss_sigma_mm,
+        rss_3sigma_half_band_mm: rss_3sigma_half_band_mm,
+        rss_min_mm: rss_min_mm,
+        rss_max_mm: rss_max_mm,
+        target_min_mm: tmin_clean,
+        target_max_mm: tmax_clean,
+        cpk: cpk,
+        reject_ppm: reject_ppm,
+        worst_case_passes: worst_case_passes,
+        rss_passes: rss_passes,
+        contributors: contributors,
+    }
+}
+
+// ============================================================================
+// 4. 3x3 Direct Jacobi SVD, SO(3) Kabsch Alignment, 6x6 Observability & GLS Covariance
+// ============================================================================
+
+/// 3x3 double-precision matrix stored in row-major order (`m[r * 3 + c]`).
+pub struct Mat3 {
+    pub m: [f64; 9],
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn Mat3.from_cols(c0: cad_core.materials.Vec3, c1: cad_core.materials.Vec3, c2: cad_core.materials.Vec3) -> Mat3 {
+    Mat3 {
+        m: [
+            c0.x, c1.x, c2.x,
+            c0.y, c1.y, c2.y,
+            c0.z, c1.z, c2.z,
+        ],
+    }
+}
+
+pub fn Mat3.mul_vec(a: Mat3, v: cad_core.materials.Vec3) -> cad_core.materials.Vec3 {
+    cad_core.materials.Vec3.new(
+        a.m[0u64] * v.x + a.m[1u64] * v.y + a.m[2u64] * v.z,
+        a.m[3u64] * v.x + a.m[4u64] * v.y + a.m[5u64] * v.z,
+        a.m[6u64] * v.x + a.m[7u64] * v.y + a.m[8u64] * v.z,
+    )
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    let out: [f64; 9] = [0.0; 9]
+    let r = 0u64
+    while r < 3u64 {
+        let c = 0u64
+        while c < 3u64 {
+            out[r * 3u64 + c] =
+                a.m[r * 3u64] * b.m[c]
+                + a.m[r * 3u64 + 1u64] * b.m[3u64 + c]
+                + a.m[r * 3u64 + 2u64] * b.m[6u64 + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.transpose(a: Mat3) -> Mat3 {
+    Mat3 {
+        m: [
+            a.m[0u64], a.m[3u64], a.m[6u64],
+            a.m[1u64], a.m[4u64], a.m[7u64],
+            a.m[2u64], a.m[5u64], a.m[8u64],
+        ],
+    }
+}
+
+pub fn Mat3.det(a: Mat3) -> f64 {
+    a.m[0u64] * (a.m[4u64] * a.m[8u64] - a.m[5u64] * a.m[7u64])
+        - a.m[1u64] * (a.m[3u64] * a.m[8u64] - a.m[5u64] * a.m[6u64])
+        + a.m[2u64] * (a.m[3u64] * a.m[7u64] - a.m[4u64] * a.m[6u64])
+}
+
+fn orthonormal_basis_perp(n: cad_core.materials.Vec3) -> (cad_core.materials.Vec3, cad_core.materials.Vec3) {
+    let ref_v = if n.x.abs() < 0.85 {
+        cad_core.materials.Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        cad_core.materials.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let proj = cad_core.materials.Vec3.sub(ref_v, cad_core.materials.Vec3.scale(n, cad_core.materials.Vec3.dot(ref_v, n)))
+    let u = match cad_core.materials.Vec3.unit_or_none(proj) {
+        .Some(v) => v,
+        .None => cad_core.materials.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let v = match cad_core.materials.Vec3.unit_or_none(cad_core.materials.Vec3.cross(n, u)) {
+        .Some(w) => w,
+        .None => cad_core.materials.Vec3.new(0.0, 0.0, 1.0),
+    }
+    (u, v)
+}
+
+/// Symmetric 3x3 Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvector_columns)`.
+pub fn sym_3x3_jacobi_eigen(a_in: Mat3) -> ([f64; 3], Mat3) {
+    let a = a_in.m
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let iter = 0u64
+    while iter < 36u64 {
+        let p = 0u64
+        let q = 1u64
+        let max_off = a[1u64].abs()
+        if a[2u64].abs() > max_off {
+            max_off = a[2u64].abs()
+            p = 0u64
+            q = 2u64
+        }
+        if a[5u64].abs() > max_off {
+            max_off = a[5u64].abs()
+            p = 1u64
+            q = 2u64
+        }
+        if max_off < 1e-15 {
+            break
+        }
+        let app = a[p * 3u64 + p]
+        let aqq = a[q * 3u64 + q]
+        let apq = a[p * 3u64 + q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        }
+        let c = 1.0 / (1.0 + t * t).sqrt()
+        let s = t * c
+
+        let r = 3u64 - p - q
+        let arp = a[r * 3u64 + p]
+        let arq = a[r * 3u64 + q]
+        a[p * 3u64 + p] = app - t * apq
+        a[q * 3u64 + q] = aqq + t * apq
+        a[p * 3u64 + q] = 0.0
+        a[q * 3u64 + p] = 0.0
+        let new_rp = c * arp - s * arq
+        let new_rq = s * arp + c * arq
+        a[r * 3u64 + p] = new_rp
+        a[p * 3u64 + r] = new_rp
+        a[r * 3u64 + q] = new_rq
+        a[q * 3u64 + r] = new_rq
+
+        let row = 0u64
+        while row < 3u64 {
+            let vp = v[row * 3u64 + p]
+            let vq = v[row * 3u64 + q]
+            v[row * 3u64 + p] = c * vp - s * vq
+            v[row * 3u64 + q] = s * vp + c * vq
+            row += 1u64
+        }
+        iter += 1u64
+    }
+
+    let order = [0u64, 1u64, 2u64]
+    let i = 0u64
+    while i < 3u64 {
+        let j = i + 1u64
+        while j < 3u64 {
+            let oi = order[i]
+            let oj = order[j]
+            if a[oj * 3u64 + oj] > a[oi * 3u64 + oi] {
+                order[i] = oj
+                order[j] = oi
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let evals = [
+        a[order[0u64] * 3u64 + order[0u64]],
+        a[order[1u64] * 3u64 + order[1u64]],
+        a[order[2u64] * 3u64 + order[2u64]],
+    ]
+    let evecs_m: [f64; 9] = [0.0; 9]
+    let col = 0u64
+    while col < 3u64 {
+        let src = order[col]
+        let row = 0u64
+        while row < 3u64 {
+            evecs_m[row * 3u64 + col] = v[row * 3u64 + src]
+            row += 1u64
+        }
+        col += 1u64
+    }
+    let evecs = Mat3 { m: evecs_m }
+    if Mat3.det(evecs) < 0.0 {
+        let fixed = evecs.m
+        fixed[2u64] = -fixed[2u64]
+        fixed[5u64] = -fixed[5u64]
+        fixed[8u64] = -fixed[8u64]
+        return (evals, Mat3 { m: fixed })
+    }
+    (evals, evecs)
+}
+
+/// Result of direct one-sided Jacobi 3×3 SVD (`H = U * diag(sigma) * V^T`) computed directly
+/// on `H` WITHOUT forming `H^T H` (avoiding condition-number squaring).
+pub struct DirectSvd3x3 {
+    pub u: Mat3,
+    pub sigma: [f64; 3],
+    pub v: Mat3,
+    pub rank: u64,
+    pub condition_number: f64,
+}
+
+/// Computes `H = U * diag(sigma) * V^T` via direct one-sided Jacobi column orthogonalization.
+pub fn svd_3x3_direct(h: Mat3) -> DirectSvd3x3 {
+    let a0 = cad_core.materials.Vec3.new(h.m[0u64], h.m[3u64], h.m[6u64])
+    let a1 = cad_core.materials.Vec3.new(h.m[1u64], h.m[4u64], h.m[7u64])
+    let a2 = cad_core.materials.Vec3.new(h.m[2u64], h.m[5u64], h.m[8u64])
+    let a_cols = [a0, a1, a2]
+    let v_cols = [
+        cad_core.materials.Vec3.new(1.0, 0.0, 0.0),
+        cad_core.materials.Vec3.new(0.0, 1.0, 0.0),
+        cad_core.materials.Vec3.new(0.0, 0.0, 1.0),
+    ]
+    let pairs_p = [0u64, 0u64, 1u64]
+    let pairs_q = [1u64, 2u64, 2u64]
+
+    let sweep = 0u64
+    while sweep < 40u64 {
+        let rotated = false
+        let pi = 0u64
+        while pi < 3u64 {
+            let p = pairs_p[pi]
+            let q = pairs_q[pi]
+            let alpha = cad_core.materials.Vec3.dot(a_cols[p], a_cols[p])
+            let beta = cad_core.materials.Vec3.dot(a_cols[q], a_cols[q])
+            let gamma = cad_core.materials.Vec3.dot(a_cols[p], a_cols[q])
+            let denom = (alpha * beta).sqrt()
+            if denom > 1e-30 && gamma.abs() > 1e-15 * denom {
+                rotated = true
+                let tau = (beta - alpha) / (2.0 * gamma)
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                }
+                let c = 1.0 / (1.0 + t * t).sqrt()
+                let s = c * t
+                let ap = a_cols[p]
+                let aq = a_cols[q]
+                a_cols[p] = cad_core.materials.Vec3.new(c * ap.x - s * aq.x, c * ap.y - s * aq.y, c * ap.z - s * aq.z)
+                a_cols[q] = cad_core.materials.Vec3.new(s * ap.x + c * aq.x, s * ap.y + c * aq.y, s * ap.z + c * aq.z)
+                let vp = v_cols[p]
+                let vq = v_cols[q]
+                v_cols[p] = cad_core.materials.Vec3.new(c * vp.x - s * vq.x, c * vp.y - s * vq.y, c * vp.z - s * vq.z)
+                v_cols[q] = cad_core.materials.Vec3.new(s * vp.x + c * vq.x, s * vp.y + c * vq.y, s * vp.z + c * vq.z)
+            }
+            pi += 1u64
+        }
+        if !rotated {
+            break
+        }
+        sweep += 1u64
+    }
+
+    let sig0 = [
+        cad_core.materials.Vec3.norm(a_cols[0u64]),
+        cad_core.materials.Vec3.norm(a_cols[1u64]),
+        cad_core.materials.Vec3.norm(a_cols[2u64]),
+    ]
+    let order = [0u64, 1u64, 2u64]
+    let i = 0u64
+    while i < 3u64 {
+        let j = i + 1u64
+        while j < 3u64 {
+            if sig0[order[j]] > sig0[order[i]] {
+                let tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let sorted_a = [a_cols[order[0u64]], a_cols[order[1u64]], a_cols[order[2u64]]]
+    let sorted_v = [v_cols[order[0u64]], v_cols[order[1u64]], v_cols[order[2u64]]]
+    let sig = [
+        cad_core.materials.Vec3.norm(sorted_a[0u64]),
+        cad_core.materials.Vec3.norm(sorted_a[1u64]),
+        cad_core.materials.Vec3.norm(sorted_a[2u64]),
+    ]
+
+    let s0 = sig[0u64]
+    let rank_tol = 1e-9 * s0.max(1e-12)
+    let rank = 0u64
+    let ri = 0u64
+    while ri < 3u64 {
+        if sig[ri].is_finite() && sig[ri] > rank_tol {
+            rank += 1u64
+        }
+        ri += 1u64
+    }
+    let condition_number = if sig[2u64] > 1e-30 {
+        s0 / sig[2u64]
+    } else if s0 > 1e-30 {
+        std.f64.INFINITY
+    } else {
+        1.0
+    }
+
+    let v0 = match cad_core.materials.Vec3.unit_or_none(sorted_v[0u64]) {
+        .Some(v) => v,
+        .None => cad_core.materials.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let v1_orth = cad_core.materials.Vec3.sub(
+        sorted_v[1u64],
+        cad_core.materials.Vec3.scale(v0, cad_core.materials.Vec3.dot(sorted_v[1u64], v0)),
+    )
+    let v1 = match cad_core.materials.Vec3.unit_or_none(v1_orth) {
+        .Some(v) => v,
+        .None => orthonormal_basis_perp(v0).0,
+    }
+    let v2 = cad_core.materials.Vec3.cross(v0, v1)
+    if cad_core.materials.Vec3.dot(v2, sorted_v[2u64]) < 0.0 {
+        v2 = cad_core.materials.Vec3.neg(v2)
+    }
+    let flip_last = false
+    if cad_core.materials.Vec3.dot(cad_core.materials.Vec3.cross(v0, v1), v2) < 0.0 {
+        v2 = cad_core.materials.Vec3.neg(v2)
+        flip_last = true
+    }
+
+    let u0 = if sig[0u64] > 1e-15 {
+        cad_core.materials.Vec3.scale(sorted_a[0u64], 1.0 / sig[0u64])
+    } else {
+        cad_core.materials.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let u1 = if sig[1u64] > rank_tol {
+        let raw = cad_core.materials.Vec3.scale(sorted_a[1u64], 1.0 / sig[1u64])
+        let orth = cad_core.materials.Vec3.sub(raw, cad_core.materials.Vec3.scale(u0, cad_core.materials.Vec3.dot(raw, u0)))
+        match cad_core.materials.Vec3.unit_or_none(orth) {
+            .Some(v) => v,
+            .None => orthonormal_basis_perp(u0).0,
+        }
+    } else {
+        orthonormal_basis_perp(u0).0
+    }
+    let u2 = if sig[2u64] > rank_tol {
+        let raw = cad_core.materials.Vec3.scale(sorted_a[2u64], 1.0 / sig[2u64])
+        let orth1 = cad_core.materials.Vec3.sub(raw, cad_core.materials.Vec3.scale(u0, cad_core.materials.Vec3.dot(raw, u0)))
+        let orth2 = cad_core.materials.Vec3.sub(orth1, cad_core.materials.Vec3.scale(u1, cad_core.materials.Vec3.dot(raw, u1)))
+        let cand = match cad_core.materials.Vec3.unit_or_none(orth2) {
+            .Some(v) => v,
+            .None => cad_core.materials.Vec3.cross(u0, u1),
+        }
+        if flip_last { cad_core.materials.Vec3.neg(cand) } else { cand }
+    } else {
+        cad_core.materials.Vec3.cross(u0, u1)
+    }
+
+    DirectSvd3x3 {
+        u: Mat3.from_cols(u0, u1, u2),
+        sigma: sig,
+        v: Mat3.from_cols(v0, v1, v2),
+        rank: rank,
+        condition_number: condition_number,
+    }
+}
+
+/// Checked result of exact Kabsch rigid-body optimal transform `(R, t)` with `R in SO(3)`.
+pub struct KabschResult {
+    pub rot: Mat3,
+    pub trans: cad_core.materials.Vec3,
+    pub rank: u64,
+    pub observable_rot_dof: u64,
+    pub condition_number: f64,
+    pub det_r: f64,
+}
+
+/// Exact Kabsch rigid-body optimal transform `(R, t)` with `R in SO(3)` minimizing
+/// `sum ||R * src[i] + t - dst[i]||^2`, using direct one-sided Jacobi SVD on `H`
+/// with explicit rank check, determinant verification, and observable-DOF accounting.
+pub fn kabsch_rigid_transform_checked(
+    src: [cad_core.materials.Vec3],
+    dst: [cad_core.materials.Vec3],
+) -> KabschResult {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let eye = Mat3.identity()
+    if n < 3u64 {
+        return KabschResult {
+            rot: eye,
+            trans: cad_core.materials.Vec3.zero(),
+            rank: 0u64,
+            observable_rot_dof: 0u64,
+            condition_number: std.f64.INFINITY,
+            det_r: 1.0,
+        }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let cp = cad_core.materials.Vec3.zero()
+    let cq = cad_core.materials.Vec3.zero()
+    let i = 0u64
+    while i < n {
+        cp = cad_core.materials.Vec3.add(cp, src[i])
+        cq = cad_core.materials.Vec3.add(cq, dst[i])
+        i += 1u64
+    }
+    cp = cad_core.materials.Vec3.scale(cp, inv_n)
+    cq = cad_core.materials.Vec3.scale(cq, inv_n)
+
+    let hm: [f64; 9] = [0.0; 9]
+    let hi = 0u64
+    while hi < n {
+        let xp = cad_core.materials.Vec3.sub(src[hi], cp)
+        let yq = cad_core.materials.Vec3.sub(dst[hi], cq)
+        hm[0u64] = hm[0u64] + xp.x * yq.x
+        hm[1u64] = hm[1u64] + xp.x * yq.y
+        hm[2u64] = hm[2u64] + xp.x * yq.z
+        hm[3u64] = hm[3u64] + xp.y * yq.x
+        hm[4u64] = hm[4u64] + xp.y * yq.y
+        hm[5u64] = hm[5u64] + xp.y * yq.z
+        hm[6u64] = hm[6u64] + xp.z * yq.x
+        hm[7u64] = hm[7u64] + xp.z * yq.y
+        hm[8u64] = hm[8u64] + xp.z * yq.z
+        hi += 1u64
+    }
+
+    let svd = svd_3x3_direct(Mat3 { m: hm })
+    if svd.rank < 2u64 || svd.sigma[0u64] <= 1e-12 {
+        return KabschResult {
+            rot: eye,
+            trans: cad_core.materials.Vec3.sub(cq, cp),
+            rank: svd.rank,
+            observable_rot_dof: if svd.rank == 1u64 { 2u64 } else { 0u64 },
+            condition_number: svd.condition_number,
+            det_r: 1.0,
+        }
+    }
+
+    let u_t = Mat3.transpose(svd.u)
+    let rot = Mat3.mul(svd.v, u_t)
+    let det_r = Mat3.det(rot)
+    if det_r < 0.0 {
+        let vm = svd.v.m
+        vm[2u64] = -vm[2u64]
+        vm[5u64] = -vm[5u64]
+        vm[8u64] = -vm[8u64]
+        rot = Mat3.mul(Mat3 { m: vm }, u_t)
+        det_r = Mat3.det(rot)
+    }
+    let trans = cad_core.materials.Vec3.sub(cq, Mat3.mul_vec(rot, cp))
+    KabschResult {
+        rot: rot,
+        trans: trans,
+        rank: svd.rank,
+        observable_rot_dof: 3u64,
+        condition_number: svd.condition_number,
+        det_r: det_r,
+    }
+}
+
+/// Assesses the geometric rank (`0..=3`) of a 3D point cloud via principal covariance eigendecomposition.
+pub fn point_cloud_geometric_rank(pts: [cad_core.materials.Vec3]) -> (u64, [f64; 3]) {
+    if pts.len() == 0u64 {
+        return (0u64, [0.0; 3])
+    }
+    let inv_n = 1.0 / pts.len().to_f64()
+    let c = cad_core.materials.Vec3.zero()
+    let i = 0u64
+    while i < pts.len() {
+        c = cad_core.materials.Vec3.add(c, pts[i])
+        i += 1u64
+    }
+    c = cad_core.materials.Vec3.scale(c, inv_n)
+    let cov: [f64; 9] = [0.0; 9]
+    let j = 0u64
+    while j < pts.len() {
+        let d = cad_core.materials.Vec3.sub(pts[j], c)
+        cov[0u64] = cov[0u64] + d.x * d.x
+        cov[1u64] = cov[1u64] + d.x * d.y
+        cov[2u64] = cov[2u64] + d.x * d.z
+        cov[3u64] = cov[3u64] + d.y * d.x
+        cov[4u64] = cov[4u64] + d.y * d.y
+        cov[5u64] = cov[5u64] + d.y * d.z
+        cov[6u64] = cov[6u64] + d.z * d.x
+        cov[7u64] = cov[7u64] + d.z * d.y
+        cov[8u64] = cov[8u64] + d.z * d.z
+        j += 1u64
+    }
+    let (evals, _) = sym_3x3_jacobi_eigen(Mat3 { m: cov })
+    let s = [
+        evals[0u64].max(0.0).sqrt(),
+        evals[1u64].max(0.0).sqrt(),
+        evals[2u64].max(0.0).sqrt(),
+    ]
+    let tol = 1e-6 * s[0u64].max(1e-9)
+    let rank = 0u64
+    let k = 0u64
+    while k < 3u64 {
+        if s[k].is_finite() && s[k] > tol {
+            rank += 1u64
+        }
+        k += 1u64
+    }
+    (rank, s)
+}
+
+/// Exact Rodrigues rotation matrix `R(w) in SO(3)` for axis-angle vector `w` (radians).
+pub fn rodrigues_mat3(w: cad_core.materials.Vec3) -> Mat3 {
+    let theta = cad_core.materials.Vec3.norm(w)
+    if theta < 1e-12 {
+        return Mat3 {
+            m: [
+                1.0, -w.z, w.y,
+                w.z, 1.0, -w.x,
+                -w.y, w.x, 1.0,
+            ],
+        }
+    }
+    let ux = w.x / theta
+    let uy = w.y / theta
+    let uz = w.z / theta
+    let c = std.f64.cos(theta)
+    let s = std.f64.sin(theta)
+    let t = 1.0 - c
+    Mat3 {
+        m: [
+            t * ux * ux + c, t * ux * uy - s * uz, t * ux * uz + s * uy,
+            t * ux * uy + s * uz, t * uy * uy + c, t * uy * uz - s * ux,
+            t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c,
+        ],
+    }
+}
+
+/// Solves a 6x6 dense real linear system `A x = b` (row-major `[f64; 36]`) with partial pivoting.
+pub fn solve_6x6(mut a: [f64; 36], mut b: [f64; 6]) -> Option<[f64; 6]> {
+    let col = 0u64
+    while col < 6u64 {
+        let pivot = col
+        let max_abs = a[col * 6u64 + col].abs()
+        let row = col + 1u64
+        while row < 6u64 {
+            let av = a[row * 6u64 + col].abs()
+            if av > max_abs {
+                max_abs = av
+                pivot = row
+            }
+            row += 1u64
+        }
+        if !max_abs.is_finite() || max_abs < 1e-14 {
+            return .None
+        }
+        if pivot != col {
+            let k = 0u64
+            while k < 6u64 {
+                let tmp = a[col * 6u64 + k]
+                a[col * 6u64 + k] = a[pivot * 6u64 + k]
+                a[pivot * 6u64 + k] = tmp
+                k += 1u64
+            }
+            let tmp_b = b[col]
+            b[col] = b[pivot]
+            b[pivot] = tmp_b
+        }
+        let diag = a[col * 6u64 + col]
+        let r2 = col + 1u64
+        while r2 < 6u64 {
+            let f = a[r2 * 6u64 + col] / diag
+            a[r2 * 6u64 + col] = 0.0
+            let k = col + 1u64
+            while k < 6u64 {
+                a[r2 * 6u64 + k] = a[r2 * 6u64 + k] - f * a[col * 6u64 + k]
+                k += 1u64
+            }
+            b[r2] = b[r2] - f * b[col]
+            r2 += 1u64
+        }
+        col += 1u64
+    }
+    let x: [f64; 6] = [0.0; 6]
+    let rev = 6u64
+    while rev > 0u64 {
+        let row = rev - 1u64
+        let s = b[row]
+        let k = row + 1u64
+        while k < 6u64 {
+            s -= a[row * 6u64 + k] * x[k]
+            k += 1u64
+        }
+        x[row] = s / a[row * 6u64 + row]
+        rev -= 1u64
+    }
+    .Some(x)
+}
+
+/// Cyclic Jacobi eigensolver for a real symmetric 6×6 matrix (row-major `[f64; 36]`),
+/// returning `(eigenvalues_descending, eigenvectors_columns_row_major)`.
+pub fn sym_6x6_jacobi_eigen(mut a: [f64; 36]) -> ([f64; 6], [f64; 36]) {
+    let v: [f64; 36] = [0.0; 36]
+    let d = 0u64
+    while d < 6u64 {
+        v[d * 6u64 + d] = 1.0
+        d += 1u64
+    }
+    let iter = 0u64
+    while iter < 80u64 {
+        let p = 0u64
+        let q = 1u64
+        let max_off = 0.0
+        let i = 0u64
+        while i < 6u64 {
+            let j = i + 1u64
+            while j < 6u64 {
+                let av = a[i * 6u64 + j].abs()
+                if av > max_off {
+                    max_off = av
+                    p = i
+                    q = j
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        if max_off < 1e-15 {
+            break
+        }
+        let app = a[p * 6u64 + p]
+        let aqq = a[q * 6u64 + q]
+        let apq = a[p * 6u64 + q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        }
+        let c = 1.0 / (1.0 + t * t).sqrt()
+        let s = t * c
+
+        a[p * 6u64 + p] = app - t * apq
+        a[q * 6u64 + q] = aqq + t * apq
+        a[p * 6u64 + q] = 0.0
+        a[q * 6u64 + p] = 0.0
+        let r = 0u64
+        while r < 6u64 {
+            if r != p && r != q {
+                let arp = a[r * 6u64 + p]
+                let arq = a[r * 6u64 + q]
+                let nrp = c * arp - s * arq
+                let nrq = s * arp + c * arq
+                a[r * 6u64 + p] = nrp
+                a[p * 6u64 + r] = nrp
+                a[r * 6u64 + q] = nrq
+                a[q * 6u64 + r] = nrq
+            }
+            r += 1u64
+        }
+        let vr = 0u64
+        while vr < 6u64 {
+            let vp = v[vr * 6u64 + p]
+            let vq = v[vr * 6u64 + q]
+            v[vr * 6u64 + p] = c * vp - s * vq
+            v[vr * 6u64 + q] = s * vp + c * vq
+            vr += 1u64
+        }
+        iter += 1u64
+    }
+
+    let order = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let i = 0u64
+    while i < 6u64 {
+        let j = i + 1u64
+        while j < 6u64 {
+            let oi = order[i]
+            let oj = order[j]
+            if a[oj * 6u64 + oj] > a[oi * 6u64 + oi] {
+                order[i] = oj
+                order[j] = oi
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let evals: [f64; 6] = [0.0; 6]
+    let evecs: [f64; 36] = [0.0; 36]
+    let col = 0u64
+    while col < 6u64 {
+        let src = order[col]
+        evals[col] = a[src * 6u64 + src]
+        let row = 0u64
+        while row < 6u64 {
+            evecs[row * 6u64 + col] = v[row * 6u64 + src]
+            row += 1u64
+        }
+        col += 1u64
+    }
+    (evals, evecs)
+}
+
+/// 6-DOF registration observability diagnostics derived from the eigenvalues of the
+/// length-normalized point-to-plane registration information matrix `H = (1/N) J^T J`.
+@derive(std.Json)
+pub struct RegistrationObservability {
+    pub rank: u64,
+    pub condition_number: f64,
+    pub unobservable_notes: Vec<str>,
+}
+
+/// Evaluates the exact numerical rank and singular-value conditioning `kappa(J)` of the 6-DOF
+/// point-to-plane registration Jacobian `J_i = [((p_i - c) x n_i) / L_char, n_i]`.
+pub fn analyze_icp_registration_observability(
+    pts: [cad_core.materials.Vec3],
+    normals: [cad_core.materials.Vec3],
+) -> RegistrationObservability {
+    let n = if pts.len() < normals.len() { pts.len() } else { normals.len() }
+    if n == 0u64 {
+        let notes: Vec<str> = Vec.with_capacity(1u64)
+        notes.push("Keine gueltigen Korrespondenzen fuer 6-DOF-Beobachtbarkeit.")
+        return RegistrationObservability {
+            rank: 0u64,
+            condition_number: std.f64.INFINITY,
+            unobservable_notes: notes,
+        }
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let c = cad_core.materials.Vec3.zero()
+    let i = 0u64
+    while i < n {
+        c = cad_core.materials.Vec3.add(c, pts[i])
+        i += 1u64
+    }
+    c = cad_core.materials.Vec3.scale(c, inv_n)
+    let scale_sq = 0.0
+    let si = 0u64
+    while si < n {
+        let d = cad_core.materials.Vec3.sub(pts[si], c)
+        scale_sq += cad_core.materials.Vec3.dot(d, d)
+        si += 1u64
+    }
+    let char_len = (scale_sq * inv_n).sqrt().max(1.0)
+
+    let h: [f64; 36] = [0.0; 36]
+    let hi = 0u64
+    while hi < n {
+        match cad_core.materials.Vec3.unit_or_none(normals[hi]) {
+            .Some(normal) => {
+                let pc = cad_core.materials.Vec3.sub(pts[hi], c)
+                let pxn = cad_core.materials.Vec3.cross(pc, normal)
+                let j = [
+                    pxn.x / char_len,
+                    pxn.y / char_len,
+                    pxn.z / char_len,
+                    normal.x,
+                    normal.y,
+                    normal.z,
+                ]
+                let r = 0u64
+                while r < 6u64 {
+                    let col = 0u64
+                    while col < 6u64 {
+                        h[r * 6u64 + col] = h[r * 6u64 + col] + j[r] * j[col] * inv_n
+                        col += 1u64
+                    }
+                    r += 1u64
+                }
+            }
+            .None => {}
+        }
+        hi += 1u64
+    }
+
+    let (evals, evecs) = sym_6x6_jacobi_eigen(mut h)
+    let lmax = evals[0u64].max(0.0)
+    if !lmax.is_finite() || lmax <= 1e-12 {
+        let notes: Vec<str> = Vec.with_capacity(1u64)
+        notes.push("Registrierungs-Jacobi-Matrix ist vollstaendig degeneriert (lambda_max <= 1e-12).")
+        return RegistrationObservability {
+            rank: 0u64,
+            condition_number: std.f64.INFINITY,
+            unobservable_notes: notes,
+        }
+    }
+    let abs_tol = lmax * 1e-5
+    let rank = 0u64
+    let unobservable_notes: Vec<str> = Vec.new()
+    let k = 0u64
+    while k < 6u64 {
+        let lam = evals[k].max(0.0)
+        if lam.is_finite() && lam > abs_tol {
+            rank += 1u64
+        } else {
+            let rot_v = cad_core.materials.Vec3.new(evecs[k], evecs[6u64 + k], evecs[12u64 + k])
+            let trn_v = cad_core.materials.Vec3.new(evecs[18u64 + k], evecs[24u64 + k], evecs[30u64 + k])
+            let rot_norm = cad_core.materials.Vec3.norm(rot_v)
+            let trn_norm = cad_core.materials.Vec3.norm(trn_v)
+            let rel_lam = lam / lmax
+            let rl_s = cad_core.sha256.fmt_f64_sci(rel_lam, 2u64)
+            if rot_norm >= trn_norm && rot_norm > 1e-6 {
+                let ax = cad_core.materials.Vec3.scale(rot_v, 1.0 / rot_norm)
+                let ax0 = cad_core.sha256.fmt_f64_fixed(ax.x, 2u64)
+                let ax1 = cad_core.sha256.fmt_f64_fixed(ax.y, 2u64)
+                let ax2 = cad_core.sha256.fmt_f64_fixed(ax.z, 2u64)
+                unobservable_notes.push("Unbeobachtbarer Freiheitsgrad (Rotation um Achse [${ax0}, ${ax1}, ${ax2}], lambda/lambda_max=${rl_s}).")
+            } else if trn_norm > 1e-6 {
+                let ax = cad_core.materials.Vec3.scale(trn_v, 1.0 / trn_norm)
+                let ax0 = cad_core.sha256.fmt_f64_fixed(ax.x, 2u64)
+                let ax1 = cad_core.sha256.fmt_f64_fixed(ax.y, 2u64)
+                let ax2 = cad_core.sha256.fmt_f64_fixed(ax.z, 2u64)
+                unobservable_notes.push("Unbeobachtbarer Freiheitsgrad (Translation entlang [${ax0}, ${ax1}, ${ax2}], lambda/lambda_max=${rl_s}).")
+            } else {
+                unobservable_notes.push("Unbeobachtbarer Freiheitsgrad #${k} (lambda/lambda_max=${rl_s}).")
+            }
+        }
+        k += 1u64
+    }
+    let lmin = evals[5u64].max(0.0)
+    let condition_number = if lmin > 1e-30 { (lmax / lmin).sqrt() } else { std.f64.INFINITY }
+    let capped_rank = if rank < n { rank } else { n }
+    RegistrationObservability {
+        rank: capped_rank,
+        condition_number: condition_number,
+        unobservable_notes: unobservable_notes,
+    }
+}
+
+/// Full 6×6 SO(3)-rotation-invariant GLS registration covariance model
+/// `Sigma_xi = sigma_dof^2 * (J^T R^-1 J)^-1` with empirical spatial+orientation correlation kernel.
+pub struct IcpRegistrationCovariance {
+    /// 6×6 pose covariance matrix (row-major `[f64; 36]`) in length-normalized `[L_char * dtheta, dt]` coordinates (`um^2`).
+    pub covariance_um2: [f64; 36],
+    pub centroid_mm: cad_core.materials.Vec3,
+    pub char_len_mm: f64,
+    pub effective_sample_count: f64,
+    pub intraclass_correlation: f64,
+    pub spatial_cluster_count: u64,
+    pub rank: u64,
+    pub condition_number: f64,
+    pub per_point_u_reg_um: Vec<f64>,
+    pub max_point_u_reg_um: f64,
+    pub rms_point_u_reg_um: f64,
+    pub max_pose_u_reg_um: f64,
+    pub max_point_3d_u_reg_um: f64,
+}
+
+/// Typed result of 6×6 GLS registration covariance estimation.
+/// Eliminates the dangerous ambiguity of returning an all-zero covariance matrix on invalid,
+/// empty, or numerically failed inputs.
+pub enum CovarianceResult {
+    /// Full 6-DOF observable registration with valid finite GLS covariance `Sigma_xi = (J^T C^-1 J)^-1`.
+    Verified(IcpRegistrationCovariance),
+    /// Information matrix is rank-deficient (`rank < 6`); carries diagnostics and inflated subspace covariance.
+    RankDeficient {
+        covariance: IcpRegistrationCovariance,
+        unobservable_dof: u64,
+    },
+    /// Fewer than 6 valid finite correspondences (including `valid_count == 0`).
+    InsufficientData {
+        valid_count: u64,
+        required_min: u64,
+    },
+    /// Non-finite input/residual, degenerate Jacobian, or Cholesky factorization failure.
+    NumericalFailure(str),
+}
+
+pub fn CovarianceResult.is_verified(r: CovarianceResult) -> bool {
+    match r {
+        CovarianceResult.Verified(_) => true,
+        _ => false,
+    }
+}
+
+fn so3_invariant_corr_kernel(
+    pi: cad_core.materials.Vec3,
+    ni: cad_core.materials.Vec3,
+    pj: cad_core.materials.Vec3,
+    nj: cad_core.materials.Vec3,
+    inv_2lp2: f64,
+    inv_2ln2: f64,
+) -> f64 {
+    let dp = cad_core.materials.Vec3.sub(pi, pj)
+    let dn = cad_core.materials.Vec3.sub(ni, nj)
+    let dp2 = cad_core.materials.Vec3.dot(dp, dp)
+    let dn2 = cad_core.materials.Vec3.dot(dn, dn)
+    let k_orient = std.f64.exp(-dn2 * inv_2ln2)
+    let k_spatial = std.f64.exp(-dp2 * inv_2lp2)
+    0.5 * k_orient + 0.5 * k_orient * k_spatial
+}
+
+fn cholesky_spd(m: u64, a: [f64]) -> Option<Vec<f64>> {
+    let l: Vec<f64> = Vec.with_capacity(m * m)
+    let z = 0u64
+    while z < m * m {
+        l.push(0.0)
+        z += 1u64
+    }
+    let i = 0u64
+    while i < m {
+        let j = 0u64
+        while j <= i {
+            let sum = a[i * m + j]
+            let k = 0u64
+            while k < j {
+                sum -= l[i * m + k] * l[j * m + k]
+                k += 1u64
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-15 {
+                    return .None
+                }
+                l[i * m + j] = sum.sqrt()
+            } else {
+                let diag = l[j * m + j]
+                if !diag.is_finite() || diag <= 1e-15 {
+                    return .None
+                }
+                l[i * m + j] = sum / diag
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Some(l)
+}
+
+/// Computes the SO(3)-rotation-invariant 6×6 Generalized Least-Squares (GLS) registration
+/// covariance `Sigma_xi = sigma_dof^2 * (J^T R^-1 J)^-1` via Cholesky factorization of the
+/// physical spatial+orientation correlation matrix `R`, and propagates it individually to every point.
+pub fn compute_icp_registration_covariance(
+    pts: [cad_core.materials.Vec3],
+    normals: [cad_core.materials.Vec3],
+    signed_residuals_mm: [f64],
+) -> CovarianceResult {
+    let n0 = if pts.len() < normals.len() { pts.len() } else { normals.len() }
+    let n = if n0 < signed_residuals_mm.len() { n0 } else { signed_residuals_mm.len() }
+    if n < 6u64 {
+        return CovarianceResult.InsufficientData {
+            valid_count: n,
+            required_min: 6u64,
+        }
+    }
+
+    let valid_indices: Vec<u64> = Vec.with_capacity(n)
+    let valid_pts: Vec<cad_core.materials.Vec3> = Vec.with_capacity(n)
+    let valid_nrms: Vec<cad_core.materials.Vec3> = Vec.with_capacity(n)
+    let valid_res_um: Vec<f64> = Vec.with_capacity(n)
+
+    let i = 0u64
+    while i < n {
+        if cad_core.materials.Vec3.is_finite(pts[i]) && signed_residuals_mm[i].is_finite() {
+            match cad_core.materials.Vec3.unit_or_none(normals[i]) {
+                .Some(un) => {
+                    valid_indices.push(i)
+                    valid_pts.push(pts[i])
+                    valid_nrms.push(un)
+                    valid_res_um.push(signed_residuals_mm[i] * 1000.0)
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+
+    let nv = valid_pts.len()
+    if nv < 6u64 {
+        return CovarianceResult.InsufficientData {
+            valid_count: nv,
+            required_min: 6u64,
+        }
+    }
+
+    let inv_nv = 1.0 / nv.to_f64()
+    let c = cad_core.materials.Vec3.zero()
+    let ci = 0u64
+    while ci < nv {
+        c = cad_core.materials.Vec3.add(c, valid_pts[ci])
+        ci += 1u64
+    }
+    c = cad_core.materials.Vec3.scale(c, inv_nv)
+    let scale_sq = 0.0
+    let si = 0u64
+    while si < nv {
+        let d = cad_core.materials.Vec3.sub(valid_pts[si], c)
+        scale_sq += cad_core.materials.Vec3.dot(d, d)
+        si += 1u64
+    }
+    let char_len = (scale_sq * inv_nv).sqrt().max(1.0)
+    if !char_len.is_finite() {
+        return CovarianceResult.NumericalFailure("Nicht-endliche charakteristische Laenge")
+    }
+
+    let j_all: Vec<[f64; 6]> = Vec.with_capacity(n)
+    let zi = 0u64
+    while zi < n {
+        j_all.push([0.0; 6])
+        zi += 1u64
+    }
+    let j_valid: Vec<[f64; 6]> = Vec.with_capacity(nv)
+    let h: [f64; 36] = [0.0; 36]
+    let sum_r2_um = 0.0
+    let vi = 0u64
+    while vi < nv {
+        let orig_idx = valid_indices[vi]
+        let pc = cad_core.materials.Vec3.sub(valid_pts[vi], c)
+        let un = valid_nrms[vi]
+        let pxn = cad_core.materials.Vec3.cross(pc, un)
+        let j = [
+            pxn.x / char_len,
+            pxn.y / char_len,
+            pxn.z / char_len,
+            un.x,
+            un.y,
+            un.z,
+        ]
+        j_all[orig_idx] = j
+        j_valid.push(j)
+        let r = 0u64
+        while r < 6u64 {
+            let col = 0u64
+            while col < 6u64 {
+                h[r * 6u64 + col] = h[r * 6u64 + col] + j[r] * j[col]
+                col += 1u64
+            }
+            r += 1u64
+        }
+        sum_r2_um += valid_res_um[vi] * valid_res_um[vi]
+        vi += 1u64
+    }
+    let hi = 0u64
+    while hi < 36u64 {
+        h[hi] = h[hi] * inv_nv
+        hi += 1u64
+    }
+    let rms_um = (sum_r2_um * inv_nv).sqrt()
+    if !rms_um.is_finite() {
+        return CovarianceResult.NumericalFailure("Nicht-endlicher Residuen-RMS")
+    }
+
+    let l_corr = (0.35 * char_len).max(2.0)
+    let inv_2lp2 = 1.0 / (2.0 * l_corr * l_corr)
+    let l_n = 0.35
+    let inv_2ln2 = 1.0 / (2.0 * l_n * l_n)
+
+    let max_exact_gls = 192u64
+    let medoid_count = 96u64
+
+    let node_pts: Vec<cad_core.materials.Vec3> = Vec.new()
+    let node_nrms: Vec<cad_core.materials.Vec3> = Vec.new()
+    let node_j: Vec<[f64; 6]> = Vec.new()
+    let node_counts: Vec<u64> = Vec.new()
+    let node_mean_r: Vec<f64> = Vec.new()
+
+    if nv <= max_exact_gls {
+        let ni = 0u64
+        while ni < nv {
+            node_pts.push(valid_pts[ni])
+            node_nrms.push(valid_nrms[ni])
+            node_j.push(j_valid[ni])
+            node_counts.push(1u64)
+            node_mean_r.push(valid_res_um[ni])
+            ni += 1u64
+        }
+    } else {
+        // Seed medoid 0 strictly SO(3)-invariantly by maximum radial leverage from centroid `c`.
+        let seed0 = 0u64
+        let best_r2 = -1.0
+        let s0i = 0u64
+        while s0i < nv {
+            let d = cad_core.materials.Vec3.sub(valid_pts[s0i], c)
+            let r2 = cad_core.materials.Vec3.dot(d, d)
+            if r2 > best_r2 + 1e-12 {
+                best_r2 = r2
+                seed0 = s0i
+            }
+            s0i += 1u64
+        }
+        let m_target = if medoid_count < nv { medoid_count } else { nv }
+        let medoids: Vec<u64> = Vec.with_capacity(m_target)
+        medoids.push(seed0)
+        let min_d2: Vec<f64> = Vec.with_capacity(nv)
+        let nearest_m: Vec<u64> = Vec.with_capacity(nv)
+        let qi = 0u64
+        while qi < nv {
+            min_d2.push(std.f64.INFINITY)
+            nearest_m.push(0u64)
+            qi += 1u64
+        }
+        let k = 0u64
+        while k < m_target {
+            let m_idx = medoids[k]
+            let mp = valid_pts[m_idx]
+            let mn = valid_nrms[m_idx]
+            let next_seed = 0u64
+            let max_d2 = -1.0
+            let vi2 = 0u64
+            while vi2 < nv {
+                let dp = cad_core.materials.Vec3.sub(valid_pts[vi2], mp)
+                let dn = cad_core.materials.Vec3.sub(valid_nrms[vi2], mn)
+                let d2 = cad_core.materials.Vec3.dot(dp, dp) * inv_2lp2 + cad_core.materials.Vec3.dot(dn, dn) * inv_2ln2
+                if d2 < min_d2[vi2] {
+                    min_d2[vi2] = d2
+                    nearest_m[vi2] = k
+                }
+                if min_d2[vi2] > max_d2 + 1e-12 {
+                    max_d2 = min_d2[vi2]
+                    next_seed = vi2
+                }
+                vi2 += 1u64
+            }
+            if k + 1u64 < m_target {
+                if max_d2 <= 1e-12 {
+                    break
+                }
+                medoids.push(next_seed)
+            }
+            k += 1u64
+        }
+
+        let m_len = medoids.len()
+        let sum_p: Vec<cad_core.materials.Vec3> = Vec.with_capacity(m_len)
+        let sum_n: Vec<cad_core.materials.Vec3> = Vec.with_capacity(m_len)
+        let sum_j: Vec<[f64; 6]> = Vec.with_capacity(m_len)
+        let cnt: Vec<u64> = Vec.with_capacity(m_len)
+        let sum_r: Vec<f64> = Vec.with_capacity(m_len)
+        let gi = 0u64
+        while gi < m_len {
+            sum_p.push(cad_core.materials.Vec3.zero())
+            sum_n.push(cad_core.materials.Vec3.zero())
+            sum_j.push([0.0; 6])
+            cnt.push(0u64)
+            sum_r.push(0.0)
+            gi += 1u64
+        }
+        let vi3 = 0u64
+        while vi3 < nv {
+            let g = nearest_m[vi3]
+            cnt[g] = cnt[g] + 1u64
+            sum_r[g] = sum_r[g] + valid_res_um[vi3]
+            sum_p[g] = cad_core.materials.Vec3.add(sum_p[g], valid_pts[vi3])
+            sum_n[g] = cad_core.materials.Vec3.add(sum_n[g], valid_nrms[vi3])
+            let cur_j = sum_j[g]
+            let vj = j_valid[vi3]
+            let jk = 0u64
+            while jk < 6u64 {
+                cur_j[jk] = cur_j[jk] + vj[jk]
+                jk += 1u64
+            }
+            sum_j[g] = cur_j
+            vi3 += 1u64
+        }
+        let g = 0u64
+        while g < m_len {
+            if cnt[g] > 0u64 {
+                let inv_g = 1.0 / cnt[g].to_f64()
+                node_pts.push(cad_core.materials.Vec3.scale(sum_p[g], inv_g))
+                let un = match cad_core.materials.Vec3.unit_or_none(sum_n[g]) {
+                    .Some(u) => u,
+                    .None => valid_nrms[medoids[g]],
+                }
+                node_nrms.push(un)
+                let sg = sum_j[g]
+                let jg = [
+                    sg[0u64] * inv_g,
+                    sg[1u64] * inv_g,
+                    sg[2u64] * inv_g,
+                    sg[3u64] * inv_g,
+                    sg[4u64] * inv_g,
+                    sg[5u64] * inv_g,
+                ]
+                node_j.push(jg)
+                node_counts.push(cnt[g])
+                node_mean_r.push(sum_r[g] * inv_g)
+            }
+            g += 1u64
+        }
+    }
+
+    let m = node_pts.len()
+    if m == 0u64 {
+        return CovarianceResult.NumericalFailure("Keine gueltigen GLS-Korrelationsknoten")
+    }
+
+    let k_mat: Vec<f64> = Vec.with_capacity(m * m)
+    let kz = 0u64
+    while kz < m * m {
+        k_mat.push(0.0)
+        kz += 1u64
+    }
+    let num_corr = 0.0
+    let den_corr = 0.0
+    let a = 0u64
+    while a < m {
+        k_mat[a * m + a] = 1.0
+        let b = a + 1u64
+        while b < m {
+            let kab = so3_invariant_corr_kernel(
+                node_pts[a],
+                node_nrms[a],
+                node_pts[b],
+                node_nrms[b],
+                inv_2lp2,
+                inv_2ln2,
+            )
+            k_mat[a * m + b] = kab
+            k_mat[b * m + a] = kab
+            let w_ab = kab * node_counts[a].to_f64() * node_counts[b].to_f64()
+            num_corr += w_ab * node_mean_r[a] * node_mean_r[b]
+            den_corr += w_ab
+            b += 1u64
+        }
+        a += 1u64
+    }
+
+    let rho_sys = if rms_um <= 1e-12 {
+        0.05
+    } else {
+        let moran = if den_corr > 1e-12 {
+            (num_corr / (den_corr * rms_um * rms_um)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+        let between_energy = 0.0
+        let ba = 0u64
+        while ba < m {
+            between_energy += node_counts[ba].to_f64() * node_mean_r[ba] * node_mean_r[ba]
+            ba += 1u64
+        }
+        let cluster_corr = if nv > max_exact_gls {
+            ((between_energy * inv_nv) / (rms_um * rms_um)).clamp(0.0, 1.0)
+        } else {
+            moran
+        }
+        moran.max(cluster_corr).clamp(0.05, 0.99)
+    }
+
+    let r_mat: Vec<f64> = Vec.with_capacity(m * m)
+    let ra = 0u64
+    while ra < m {
+        let rb = 0u64
+        while rb < m {
+            let val = rho_sys * k_mat[ra * m + rb]
+            if ra == rb {
+                val += ((1.0 - rho_sys) / node_counts[ra].to_f64()).max(1e-6)
+            }
+            r_mat.push(val)
+            rb += 1u64
+        }
+        ra += 1u64
+    }
+
+    let l_chol = match cholesky_spd(m, r_mat.view_of()) {
+        .Some(l) => l,
+        .None => {
+            let r_jit = r_mat.clone()
+            let ja = 0u64
+            while ja < m {
+                r_jit[ja * m + ja] = r_jit[ja * m + ja] + 1e-4
+                ja += 1u64
+            }
+            match cholesky_spd(m, r_jit.view_of()) {
+                .Some(l2) => l2,
+                .None => return CovarianceResult.NumericalFailure("Cholesky-Faktorisierung der GLS-Korrelationsmatrix fehlgeschlagen"),
+            }
+        }
+    }
+
+    let y_cols: Vec<[f64; 6]> = Vec.with_capacity(m)
+    let yi = 0u64
+    while yi < m {
+        y_cols.push([0.0; 6])
+        yi += 1u64
+    }
+    let fi = 0u64
+    while fi < m {
+        let diag = l_chol[fi * m + fi]
+        let row_y: [f64; 6] = [0.0; 6]
+        let col = 0u64
+        while col < 6u64 {
+            let s = node_j[fi][col]
+            let k = 0u64
+            while k < fi {
+                s -= l_chol[fi * m + k] * y_cols[k][col]
+                k += 1u64
+            }
+            row_y[col] = s / diag
+            col += 1u64
+        }
+        y_cols[fi] = row_y
+        fi += 1u64
+    }
+
+    let m_gls: [f64; 36] = [0.0; 36]
+    let yj = 0u64
+    while yj < m {
+        let ry = y_cols[yj]
+        let r = 0u64
+        while r < 6u64 {
+            let col = 0u64
+            while col < 6u64 {
+                m_gls[r * 6u64 + col] = m_gls[r * 6u64 + col] + ry[r] * ry[col]
+                col += 1u64
+            }
+            r += 1u64
+        }
+        yj += 1u64
+    }
+    let mi = 0u64
+    while mi < 36u64 {
+        if !m_gls[mi].is_finite() {
+            return CovarianceResult.NumericalFailure("GLS-Informationsmatrix enthaelt nicht-endliche Eintraege")
+        }
+        mi += 1u64
+    }
+
+    let tr_h = 0.0
+    let tr_gls = 0.0
+    let ti = 0u64
+    while ti < 6u64 {
+        tr_h += h[ti * 6u64 + ti]
+        tr_gls += m_gls[ti * 6u64 + ti]
+        ti += 1u64
+    }
+    let n_eff = if tr_h > 1e-12 {
+        (tr_gls / tr_h).clamp(1.0, nv.to_f64())
+    } else {
+        1.0
+    }
+    let dof_factor = (n_eff / (n_eff - 6.0).max(1.0)).sqrt()
+    let sigma_um = rms_um * dof_factor
+
+    let (evals, evecs) = sym_6x6_jacobi_eigen(mut m_gls)
+    let lmax = evals[0u64].max(0.0)
+    if !lmax.is_finite() || lmax <= 1e-12 {
+        return CovarianceResult.NumericalFailure("GLS-Informationsmatrix ist vollstaendig degeneriert (lambda_max <= 1e-12)")
+    }
+    let abs_tol = (lmax * 1e-5).max(1e-18)
+    let rank = 0u64
+    let rki = 0u64
+    while rki < 6u64 {
+        if evals[rki].is_finite() && evals[rki] > abs_tol {
+            rank += 1u64
+        }
+        rki += 1u64
+    }
+    let lmin = evals[5u64].max(0.0)
+    let condition_number = if lmin > 1e-30 { (lmax / lmin).sqrt() } else { std.f64.INFINITY }
+
+    let cov: [f64; 36] = [0.0; 36]
+    let sigma2 = sigma_um * sigma_um
+    let max_pose_var = 0.0
+    if sigma2 > 0.0 {
+        let k = 0u64
+        while k < 6u64 {
+            let lam_eff = evals[k].max(abs_tol)
+            let w = sigma2 / lam_eff
+            if w.is_finite() && w > max_pose_var {
+                max_pose_var = w
+            }
+            let r = 0u64
+            while r < 6u64 {
+                let col = 0u64
+                while col < 6u64 {
+                    cov[r * 6u64 + col] = cov[r * 6u64 + col] + w * evecs[r * 6u64 + k] * evecs[col * 6u64 + k]
+                    col += 1u64
+                }
+                r += 1u64
+            }
+            k += 1u64
+        }
+    }
+    let max_pose_u_reg_um = 2.0 * max_pose_var.max(0.0).sqrt()
+
+    let per_point_u_reg_um: Vec<f64> = Vec.with_capacity(n)
+    let max_u = 0.0
+    let max_u_3d = 0.0
+    let sum_u2 = 0.0
+    let idx = 0u64
+    while idx < n {
+        let j = j_all[idx]
+        let q = 0.0
+        let r = 0u64
+        while r < 6u64 {
+            let s = 0.0
+            let col = 0u64
+            while col < 6u64 {
+                s += cov[r * 6u64 + col] * j[col]
+                col += 1u64
+            }
+            q += j[r] * s
+            r += 1u64
+        }
+        let u_k2 = 2.0 * q.max(0.0).sqrt()
+        if u_k2.is_finite() {
+            if u_k2 > max_u {
+                max_u = u_k2
+            }
+            sum_u2 += u_k2 * u_k2
+            per_point_u_reg_um.push(u_k2)
+        } else {
+            per_point_u_reg_um.push(std.f64.NAN)
+        }
+
+        if cad_core.materials.Vec3.is_finite(pts[idx]) {
+            let pc = cad_core.materials.Vec3.sub(pts[idx], c)
+            let rx = pc.x / char_len
+            let ry = pc.y / char_len
+            let rz = pc.z / char_len
+            let j3: [f64; 18] = [
+                0.0, rz, -ry, 1.0, 0.0, 0.0,
+                -rz, 0.0, rx, 0.0, 1.0, 0.0,
+                ry, -rx, 0.0, 0.0, 0.0, 1.0,
+            ]
+            let tr3 = 0.0
+            let r3 = 0u64
+            while r3 < 3u64 {
+                let rr = 0u64
+                while rr < 6u64 {
+                    let s = 0.0
+                    let cc = 0u64
+                    while cc < 6u64 {
+                        s += cov[rr * 6u64 + cc] * j3[r3 * 6u64 + cc]
+                        cc += 1u64
+                    }
+                    tr3 += j3[r3 * 6u64 + rr] * s
+                    rr += 1u64
+                }
+                r3 += 1u64
+            }
+            let u3_k2 = 2.0 * tr3.max(0.0).sqrt()
+            if u3_k2.is_finite() && u3_k2 > max_u_3d {
+                max_u_3d = u3_k2
+            }
+        }
+        idx += 1u64
+    }
+    let rms_u = (sum_u2 / nv.to_f64()).sqrt()
+    let capped_rank = if rank < nv { rank } else { nv }
+
+    let result_cov = IcpRegistrationCovariance {
+        covariance_um2: cov,
+        centroid_mm: c,
+        char_len_mm: char_len,
+        effective_sample_count: n_eff,
+        intraclass_correlation: rho_sys,
+        spatial_cluster_count: m,
+        rank: capped_rank,
+        condition_number: condition_number,
+        per_point_u_reg_um: per_point_u_reg_um,
+        max_point_u_reg_um: max_u,
+        rms_point_u_reg_um: rms_u,
+        max_pose_u_reg_um: max_pose_u_reg_um,
+        max_point_3d_u_reg_um: max_u_3d,
+    }
+    if result_cov.rank < 6u64 {
+        let udof = 6u64 - result_cov.rank
+        CovarianceResult.RankDeficient {
+            covariance: result_cov,
+            unobservable_dof: udof,
+        }
+    } else {
+        CovarianceResult.Verified(result_cov)
+    }
+}
+
+/// One Chen-Medioni Point-to-Plane 6-DOF Gauss-Newton SE(3) alignment step (quadratic convergence
+/// on planar and cylindrical CAD faces, strictly rigid `R in SO(3)` via Rodrigues exponential map).
+pub fn point_to_plane_step(
+    pts: [cad_core.materials.Vec3],
+    targets: [cad_core.materials.Vec3],
+    normals: [cad_core.materials.Vec3],
+    damping: f64,
+) -> Option<(Mat3, cad_core.materials.Vec3)> {
+    let n0 = if pts.len() < targets.len() { pts.len() } else { targets.len() }
+    let n = if n0 < normals.len() { n0 } else { normals.len() }
+    if n < 6u64 {
+        return .None
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let c = cad_core.materials.Vec3.zero()
+    let i = 0u64
+    while i < n {
+        c = cad_core.materials.Vec3.add(c, pts[i])
+        i += 1u64
+    }
+    c = cad_core.materials.Vec3.scale(c, inv_n)
+    let scale_sq = 0.0
+    let si = 0u64
+    while si < n {
+        let d = cad_core.materials.Vec3.sub(pts[si], c)
+        scale_sq += cad_core.materials.Vec3.dot(d, d)
+        si += 1u64
+    }
+    let char_len = (scale_sq * inv_n).sqrt().max(1.0)
+
+    let ata: [f64; 36] = [0.0; 36]
+    let atb: [f64; 6] = [0.0; 6]
+    let pi = 0u64
+    while pi < n {
+        let pc = cad_core.materials.Vec3.sub(pts[pi], c)
+        let normal = normals[pi]
+        let pxn = cad_core.materials.Vec3.cross(pc, normal)
+        let j = [
+            pxn.x / char_len,
+            pxn.y / char_len,
+            pxn.z / char_len,
+            normal.x,
+            normal.y,
+            normal.z,
+        ]
+        let r = cad_core.materials.Vec3.dot(cad_core.materials.Vec3.sub(targets[pi], pts[pi]), normal)
+        let row = 0u64
+        while row < 6u64 {
+            atb[row] = atb[row] + j[row] * r * inv_n
+            let col = 0u64
+            while col < 6u64 {
+                ata[row * 6u64 + col] = ata[row * 6u64 + col] + j[row] * j[col] * inv_n
+                col += 1u64
+            }
+            row += 1u64
+        }
+        pi += 1u64
+    }
+    let k = 0u64
+    while k < 6u64 {
+        ata[k * 6u64 + k] = ata[k * 6u64 + k] + damping
+        k += 1u64
+    }
+    let sol = match solve_6x6(mut ata, mut atb) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let w = cad_core.materials.Vec3.new(
+        (sol[0u64] / char_len).clamp(-0.35, 0.35),
+        (sol[1u64] / char_len).clamp(-0.35, 0.35),
+        (sol[2u64] / char_len).clamp(-0.35, 0.35),
+    )
+    let dt_c = cad_core.materials.Vec3.new(sol[3u64], sol[4u64], sol[5u64])
+    let rot = rodrigues_mat3(w)
+    let rc = Mat3.mul_vec(rot, c)
+    let trans = cad_core.materials.Vec3.sub(cad_core.materials.Vec3.add(c, dt_c), rc)
+    .Some((rot, trans))
+}
+
+// ============================================================================
+// 5. Deterministic 3D Statistical TIR Monte-Carlo Tolerance Simulation
+// ============================================================================
+
+/// Physical geometric deviation kind in a 3D spindle/chuck/workpiece tolerance chain.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum Tolerance3DKind {
+    RadialEccentricity,
+    AngularTilt,
+    FormRoundness,
+    ThermalDrift,
+}
+
+/// One manufacturing or assembly tolerance source in the 3D statistical Monte-Carlo chain.
+@derive(std.Json)
+pub struct Tolerance3DSource {
+    pub name: str,
+    pub kind: Tolerance3DKind,
+    pub tol_3sigma_um: f64,
+    pub reference_length_mm: f64,
+    pub process_cpk: f64,
+}
+
+/// Configuration for deterministic 3D statistical tolerance Monte-Carlo simulation.
+@derive(std.Json)
+pub struct MonteCarlo3DConfig {
+    pub sources: Vec<Tolerance3DSource>,
+    pub eval_overhang_mm: f64,
+    pub target_max_tir_um: f64,
+    pub min_required_cpk: f64,
+    pub sample_count: u64,
+    pub seed: u64,
+}
+
+const DEFAULT_MC_SEED: u64 = 0x4841494E42554348u64
+
+pub fn MonteCarlo3DConfig.default() -> MonteCarlo3DConfig {
+    let sources: Vec<Tolerance3DSource> = Vec.with_capacity(4u64)
+    sources.push(Tolerance3DSource {
+        name: "Spindelnase Rundlauf (A2-6)",
+        kind: Tolerance3DKind.RadialEccentricity,
+        tol_3sigma_um: 2.0,
+        reference_length_mm: 40.0,
+        process_cpk: 1.33,
+    })
+    sources.push(Tolerance3DSource {
+        name: "Spannkegel Winkelpaarung",
+        kind: Tolerance3DKind.AngularTilt,
+        tol_3sigma_um: 4.0,
+        reference_length_mm: 45.0,
+        process_cpk: 1.0,
+    })
+    sources.push(Tolerance3DSource {
+        name: "Spannkopf Rundheit / Form",
+        kind: Tolerance3DKind.FormRoundness,
+        tol_3sigma_um: 3.0,
+        reference_length_mm: 40.0,
+        process_cpk: 1.0,
+    })
+    sources.push(Tolerance3DSource {
+        name: "Thermischer Spindelversatz",
+        kind: Tolerance3DKind.ThermalDrift,
+        tol_3sigma_um: 2.5,
+        reference_length_mm: 40.0,
+        process_cpk: 1.0,
+    })
+    MonteCarlo3DConfig {
+        sources: sources,
+        eval_overhang_mm: 60.0,
+        target_max_tir_um: 15.0,
+        min_required_cpk: 1.0,
+        sample_count: 5000u64,
+        seed: DEFAULT_MC_SEED,
+    }
+}
+
+/// Per-source sensitivity ranking in the 3D tolerance Monte-Carlo report.
+@derive(std.Json)
+pub struct MonteCarlo3DSensitivity {
+    pub name: str,
+    pub kind: Tolerance3DKind,
+    pub effective_3sigma_tir_um: f64,
+    pub variance_contribution_pct: f64,
+    pub pearson_correlation: f64,
+}
+
+/// Complete 3D statistical tolerance Monte-Carlo simulation report.
+@derive(std.Json)
+pub struct MonteCarlo3DReport {
+    pub status: MetrologyStatus,
+    pub passed: bool,
+    pub sample_count: u64,
+    pub target_max_tir_um: f64,
+    pub mean_tir_um: f64,
+    pub median_tir_um: f64,
+    pub std_dev_um: f64,
+    pub min_tir_um: f64,
+    pub max_tir_um: f64,
+    pub p95_tir_um: f64,
+    pub p9973_tir_um: f64,
+    pub cpk: f64,
+    pub cpk_quantile: f64,
+    pub yield_pct: f64,
+    pub yield_lower_95_pct: f64,
+    pub observed_reject_count: u64,
+    pub reject_ppm: f64,
+    pub reject_ppm_upper_95: f64,
+    pub sensitivity_ranking: Vec<MonteCarlo3DSensitivity>,
+    pub warnings: Vec<str>,
+    pub summary_de: str,
+}
+
+@derive(std.Copy)
+struct SplitMix64 {
+    state: u64,
+}
+
+fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = std.u64.wrapping_add(rng.state, 0x9E3779B97F4A7C15u64)
+    let z = rng.state
+    z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58476D1CE4E5B9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94D049BB133111EBu64)
+    z ^ (z >> 31u64)
+}
+
+fn SplitMix64.next_uniform(mut rng: SplitMix64) -> f64 {
+    let bits = SplitMix64.next_u64(mut rng) >> 11u64
+    let denom = 9007199254740992.0 // 2^53
+    (bits.to_f64() + 0.5) / denom
+}
+
+fn SplitMix64.next_normal_pair(mut rng: SplitMix64) -> (f64, f64) {
+    let u1 = SplitMix64.next_uniform(mut rng).max(1e-15)
+    let u2 = SplitMix64.next_uniform(mut rng)
+    let r = (-2.0 * std.f64.ln(u1)).sqrt()
+    let theta = 2.0 * std.f64.PI * u2
+    (r * std.f64.cos(theta), r * std.f64.sin(theta))
+}
+
+fn make_mc_not_verified(cfg: MonteCarlo3DConfig, msg: str) -> MonteCarlo3DReport {
+    let w: Vec<str> = Vec.with_capacity(1u64)
+    w.push(msg.clone())
+    MonteCarlo3DReport {
+        status: MetrologyStatus.NotVerified,
+        passed: false,
+        sample_count: 0u64,
+        target_max_tir_um: if cfg.target_max_tir_um.is_finite() { cfg.target_max_tir_um } else { 0.0 },
+        mean_tir_um: 0.0,
+        median_tir_um: 0.0,
+        std_dev_um: 0.0,
+        min_tir_um: 0.0,
+        max_tir_um: 0.0,
+        p95_tir_um: 0.0,
+        p9973_tir_um: 0.0,
+        cpk: 0.0,
+        cpk_quantile: 0.0,
+        yield_pct: 0.0,
+        yield_lower_95_pct: 0.0,
+        observed_reject_count: 0u64,
+        reject_ppm: 1000000.0,
+        reject_ppm_upper_95: 1000000.0,
+        sensitivity_ranking: Vec.new(),
+        warnings: w,
+        summary_de: "NOT_VERIFIED: ${msg}",
+    }
+}
+
+/// Runs a deterministic 3D vector Monte-Carlo runout & tolerance sensitivity simulation
+/// with exact SplitMix64 + Box-Muller sampling, ISO 22514-2 non-normal quantile `Cpk`,
+/// and conservative 95% upper confidence reject-rate bounds (Clopper-Pearson / Wilson).
+pub fn run_3d_tolerance_monte_carlo(cfg: MonteCarlo3DConfig) -> MonteCarlo3DReport {
+    if cfg.sources.len() == 0u64 {
+        return make_mc_not_verified(cfg, "Keine 3D-Toleranzquellen fuer Monte-Carlo angegeben.")
+    }
+    if !cfg.target_max_tir_um.is_finite() || cfg.target_max_tir_um <= 0.0 {
+        return make_mc_not_verified(cfg, "Ungueltige Ziel-Rundlauftoleranz target_max_tir_um (muss > 0 sein).")
+    }
+    if !cfg.eval_overhang_mm.is_finite() || cfg.eval_overhang_mm < 0.0 {
+        return make_mc_not_verified(cfg, "Ungueltige Auskragung eval_overhang_mm (muss >= 0 sein).")
+    }
+    if !cfg.min_required_cpk.is_finite() || cfg.min_required_cpk < 0.0 {
+        return make_mc_not_verified(cfg, "Ungueltiger Soll-Cpk min_required_cpk.")
+    }
+    let m = cfg.sources.len()
+    let ci = 0u64
+    while ci < m {
+        let s = cfg.sources[ci]
+        if !s.tol_3sigma_um.is_finite() || s.tol_3sigma_um < 0.0 {
+            return make_mc_not_verified(cfg, "Ungueltige Toleranz bei Quelle '${s.name}'.")
+        }
+        if !s.process_cpk.is_finite() || s.process_cpk <= 0.0 {
+            return make_mc_not_verified(cfg, "Ungueltiger Cpk bei Quelle '${s.name}'.")
+        }
+        if s.kind == Tolerance3DKind.AngularTilt && (!s.reference_length_mm.is_finite() || s.reference_length_mm <= 0.1) {
+            return make_mc_not_verified(cfg, "AngularTilt-Quelle '${s.name}' benoetigt reference_length_mm > 0.1 mm.")
+        }
+        ci += 1u64
+    }
+
+    let n = if cfg.sample_count < 200u64 {
+        200u64
+    } else if cfg.sample_count > 250000u64 {
+        250000u64
+    } else {
+        cfg.sample_count
+    }
+    let rng = SplitMix64 { state: if cfg.seed == 0u64 { DEFAULT_MC_SEED } else { cfg.seed } }
+
+    let source_sigmas: Vec<f64> = Vec.with_capacity(m)
+    let src_mags: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let src_energy_sq: Vec<f64> = Vec.with_capacity(m)
+    let si = 0u64
+    while si < m {
+        let s = cfg.sources[si]
+        let base_sigma = s.tol_3sigma_um / (3.0 * s.process_cpk)
+        let eff_sig = match s.kind {
+            Tolerance3DKind.RadialEccentricity => base_sigma * 0.5,
+            Tolerance3DKind.ThermalDrift => base_sigma * 0.5,
+            Tolerance3DKind.AngularTilt => {
+                let lever = (cfg.eval_overhang_mm / s.reference_length_mm).max(0.0)
+                base_sigma * 0.5 * lever
+            }
+            Tolerance3DKind.FormRoundness => base_sigma,
+        }
+        source_sigmas.push(eff_sig)
+        let mv: Vec<f64> = Vec.with_capacity(n)
+        src_mags.push(move mv)
+        src_energy_sq.push(0.0)
+        si += 1u64
+    }
+
+    let tirs: Vec<f64> = Vec.with_capacity(n)
+    let sum_tir = 0.0
+    let within_count = 0u64
+    let pi = std.f64.PI
+
+    let ti = 0u64
+    while ti < n {
+        let dx = 0.0
+        let dz = 0.0
+        let form_sum = 0.0
+        let j = 0u64
+        while j < m {
+            let s = cfg.sources[j]
+            let sig = source_sigmas[j]
+            let (z1, z2) = SplitMix64.next_normal_pair(mut rng)
+            let mag_tir = match s.kind {
+                Tolerance3DKind.RadialEccentricity => {
+                    let rx = z1 * sig
+                    let rz = z2 * sig
+                    dx += rx
+                    dz += rz
+                    2.0 * (rx * rx + rz * rz).sqrt()
+                }
+                Tolerance3DKind.AngularTilt => {
+                    let rx = z1 * sig
+                    let rz = z2 * sig
+                    dx += rx
+                    dz += rz
+                    2.0 * (rx * rx + rz * rz).sqrt()
+                }
+                Tolerance3DKind.ThermalDrift => {
+                    let angle = SplitMix64.next_uniform(mut rng) * 2.0 * pi
+                    let amp = z1 * sig
+                    dx += amp * std.f64.cos(angle)
+                    dz += amp * std.f64.sin(angle)
+                    2.0 * amp.abs()
+                }
+                Tolerance3DKind.FormRoundness => {
+                    let f = z1.abs() * sig
+                    form_sum += f
+                    f
+                }
+            }
+            src_mags[j].push(mag_tir)
+            src_energy_sq[j] = src_energy_sq[j] + mag_tir * mag_tir
+            j += 1u64
+        }
+        let tir = 2.0 * (dx * dx + dz * dz).sqrt() + form_sum
+        tirs.push(tir)
+        sum_tir += tir
+        if tir <= cfg.target_max_tir_um {
+            within_count += 1u64
+        }
+        ti += 1u64
+    }
+
+    let n_f = n.to_f64()
+    let mean_tir_um = sum_tir / n_f
+    let var_sum = 0.0
+    let vi = 0u64
+    while vi < n {
+        let d = tirs[vi] - mean_tir_um
+        var_sum += d * d
+        vi += 1u64
+    }
+    let var_tir = var_sum / (n_f - 1.0).max(1.0)
+    let std_dev_um = var_tir.sqrt()
+
+    let sorted = tirs.clone()
+    sorted.sort_by(|a, b| {
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let min_tir_um = sorted[0u64]
+    let median_tir_um = sorted[n / 2u64]
+    let max_tir_um = sorted[n - 1u64]
+    let i95 = (n_f * 0.95).to_u64()
+    let i9973 = (n_f * 0.9973).to_u64()
+    let i99865 = (n_f * 0.99865).to_u64()
+    let p95_tir_um = sorted[if i95 < n { i95 } else { n - 1u64 }]
+    let p9973_tir_um = sorted[if i9973 < n { i9973 } else { n - 1u64 }]
+    let p99865_tir_um = sorted[if i99865 < n { i99865 } else { n - 1u64 }]
+
+    let observed_reject_count = if n >= within_count { n - within_count } else { 0u64 }
+    let yield_pct = (within_count.to_f64() / n_f) * 100.0
+    let reject_ppm = (observed_reject_count.to_f64() / n_f) * 1000000.0
+
+    let p_upper_95 = if observed_reject_count == 0u64 {
+        1.0 - std.f64.pow(0.05, 1.0 / n_f)
+    } else {
+        let p_hat = observed_reject_count.to_f64() / n_f
+        let z = 1.6448536269514722
+        let z2 = z * z
+        let denom = 1.0 + z2 / n_f
+        let center = p_hat + z2 / (2.0 * n_f)
+        let half = z * ((p_hat * (1.0 - p_hat) + z2 / (4.0 * n_f)) / n_f).sqrt()
+        ((center + half) / denom).clamp(p_hat, 1.0)
+    }
+    let reject_ppm_upper_95 = p_upper_95 * 1000000.0
+    let yield_lower_95_pct = ((1.0 - p_upper_95) * 100.0).clamp(0.0, 100.0)
+
+    let cpk = if std_dev_um > 1e-12 {
+        (cfg.target_max_tir_um - mean_tir_um) / (3.0 * std_dev_um)
+    } else if mean_tir_um <= cfg.target_max_tir_um {
+        9.99
+    } else {
+        0.0
+    }
+    let upper_tail_span = p99865_tir_um - median_tir_um
+    let cpk_quantile = if upper_tail_span > 1e-12 {
+        (cfg.target_max_tir_um - median_tir_um) / upper_tail_span
+    } else if median_tir_um <= cfg.target_max_tir_um {
+        9.99
+    } else {
+        0.0
+    }
+
+    let total_energy_sq: f64 = 0.0
+    let ei = 0u64
+    while ei < m {
+        total_energy_sq += src_energy_sq[ei]
+        ei += 1u64
+    }
+    total_energy_sq = total_energy_sq.max(1e-15)
+
+    let sensitivity_ranking: Vec<MonteCarlo3DSensitivity> = Vec.with_capacity(m)
+    let ri = 0u64
+    while ri < m {
+        let s = cfg.sources[ri]
+        let share_pct = (src_energy_sq[ri] / total_energy_sq) * 100.0
+        let sm_sum = 0.0
+        let k0 = 0u64
+        while k0 < n {
+            sm_sum += src_mags[ri][k0]
+            k0 += 1u64
+        }
+        let mean_s = sm_sum / n_f
+        let cov = 0.0
+        let var_s = 0.0
+        let k1 = 0u64
+        while k1 < n {
+            let ds = src_mags[ri][k1] - mean_s
+            let dt = tirs[k1] - mean_tir_um
+            cov += ds * dt
+            var_s += ds * ds
+            k1 += 1u64
+        }
+        let denom = (var_s * var_tir * (n_f - 1.0)).sqrt()
+        let pearson_correlation = if denom > 1e-12 {
+            (cov / denom).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+        let eff_3sigma = (src_energy_sq[ri] / n_f).sqrt() * 3.0
+        sensitivity_ranking.push(MonteCarlo3DSensitivity {
+            name: s.name.clone(),
+            kind: s.kind,
+            effective_3sigma_tir_um: eff_3sigma,
+            variance_contribution_pct: share_pct,
+            pearson_correlation: pearson_correlation,
+        })
+        ri += 1u64
+    }
+    sensitivity_ranking.sort_by(|a, b| {
+        if b.variance_contribution_pct < a.variance_contribution_pct {
+            std.Ordering.Less
+        } else if b.variance_contribution_pct > a.variance_contribution_pct {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let effective_cpk = cpk.min(cpk_quantile)
+    let passed = effective_cpk >= cfg.min_required_cpk && p9973_tir_um <= cfg.target_max_tir_um
+    let status = if passed { MetrologyStatus.Pass } else { MetrologyStatus.Fail }
+
+    let warnings: Vec<str> = Vec.new()
+    if observed_reject_count == 0u64 {
+        let u95_s = cad_core.sha256.fmt_f64_fixed(reject_ppm_upper_95, 2u64)
+        warnings.push("Statistische Nachweisgrenze (95%-Konfidenz bei N=${n}, 0 beobachtete Fehler): reale Ausschussrate <= ${u95_s} ppm (keine garantierte 0-ppm-Fehlerfreiheit).")
+    }
+    if !passed && sensitivity_ranking.len() > 0u64 {
+        let top = sensitivity_ranking[0u64]
+        let tgt_s = cad_core.sha256.fmt_f64_fixed(cfg.target_max_tir_um, 1u64)
+        let p99_s = cad_core.sha256.fmt_f64_fixed(p9973_tir_um, 2u64)
+        let cpk_s = cad_core.sha256.fmt_f64_fixed(cpk, 2u64)
+        let cpkq_s = cad_core.sha256.fmt_f64_fixed(cpk_quantile, 2u64)
+        let minc_s = cad_core.sha256.fmt_f64_fixed(cfg.min_required_cpk, 2u64)
+        let vp_s = cad_core.sha256.fmt_f64_fixed(top.variance_contribution_pct, 1u64)
+        warnings.push("3D-Rundlaufziel ${tgt_s} um nicht prozesssicher erreicht (P99.73=${p99_s} um, Cpk=${cpk_s}, Cpk_quantil=${cpkq_s} < ${minc_s}). Haupttreiber: '${top.name}' (${vp_s}% Varianzanteil).")
+    }
+
+    let top_driver = if sensitivity_ranking.len() > 0u64 {
+        let top = sensitivity_ranking[0u64]
+        let vp_s = cad_core.sha256.fmt_f64_fixed(top.variance_contribution_pct, 0u64)
+        "${top.name} (${vp_s}%)"
+    } else {
+        "-"
+    }
+    let st_lbl = if passed { "PASS" } else { "FAIL" }
+    let m_s = cad_core.sha256.fmt_f64_fixed(mean_tir_um, 2u64)
+    let p95_s = cad_core.sha256.fmt_f64_fixed(p95_tir_um, 2u64)
+    let p99_s = cad_core.sha256.fmt_f64_fixed(p9973_tir_um, 2u64)
+    let tgt_s = cad_core.sha256.fmt_f64_fixed(cfg.target_max_tir_um, 1u64)
+    let cpk_s = cad_core.sha256.fmt_f64_fixed(cpk, 2u64)
+    let cpkq_s = cad_core.sha256.fmt_f64_fixed(cpk_quantile, 2u64)
+    let yld_s = cad_core.sha256.fmt_f64_fixed(yield_pct, 2u64)
+    let rppm_s = cad_core.sha256.fmt_f64_fixed(reject_ppm, 0u64)
+    let u95_s = cad_core.sha256.fmt_f64_fixed(reject_ppm_upper_95, 1u64)
+    let summary_de =
+        "${st_lbl}: 3D-Monte-Carlo (N=${n}) TIR Mittel=${m_s} um, P95=${p95_s} um, P99.73=${p99_s} um vs Soll ${tgt_s} um | Cpk=${cpk_s} (Quantil ${cpkq_s}), Ausbeute=${yld_s}% (0b=${rppm_s} ppm, 95%-Obergrenze <= ${u95_s} ppm) | Haupttreiber: ${top_driver}."
+
+    MonteCarlo3DReport {
+        status: status,
+        passed: passed,
+        sample_count: n,
+        target_max_tir_um: cfg.target_max_tir_um,
+        mean_tir_um: mean_tir_um,
+        median_tir_um: median_tir_um,
+        std_dev_um: std_dev_um,
+        min_tir_um: min_tir_um,
+        max_tir_um: max_tir_um,
+        p95_tir_um: p95_tir_um,
+        p9973_tir_um: p9973_tir_um,
+        cpk: cpk,
+        cpk_quantile: cpk_quantile,
+        yield_pct: yield_pct,
+        yield_lower_95_pct: yield_lower_95_pct,
+        observed_reject_count: observed_reject_count,
+        reject_ppm: reject_ppm,
+        reject_ppm_upper_95: reject_ppm_upper_95,
+        sensitivity_ranking: sensitivity_ranking,
+        warnings: warnings,
+        summary_de: summary_de,
+    }
+}

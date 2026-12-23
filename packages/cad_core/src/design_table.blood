@@ -1,0 +1,792 @@
+namespace cad_core.design_table
+
+// CSV Configuration Design Tables (Hainbuch CAD Konfigurationstabellen).
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/design_table.rs`):
+// - Exports & imports parametric part configurations with per-configuration global parameter
+//   overrides, `$MATERIAL` overrides, and `$SUPPRESS:<FeatureName>` suppression columns.
+// - RFC-4180 CSV escaping/parsing, automatic `,` / `;` delimiter detection, UTF-8 BOM stripping,
+//   comment-line skipping, baseline capture protection (no active override leakage across rows),
+//   downstream dependent parameter validation, suppression-cascade aware positive-field binding checks.
+
+// Note: Blood uses fully-qualified module paths (`cad_core.dag.DependencyGraph`, etc.) without `import`.
+
+/// Named parametric part configuration overriding parameters, material, and feature suppressions.
+@derive(std.Json)
+pub struct PartConfiguration {
+    pub name: str,
+    pub suppressed_features: Vec<u64>,
+    pub parameter_overrides: Map<str, str>,
+    pub material_override: Option<cad_core.materials.MaterialKind>,
+}
+
+/// Parametric document state consumed by Design Tables and the Unified Command Engine.
+@derive(std.Json)
+pub struct PartDesignDocument {
+    pub name: str,
+    pub material: cad_core.materials.MaterialKind,
+    pub features: Vec<cad_core.dag.FeatureDescriptor>,
+    pub parameters: Vec<cad_core.params.GlobalParameter>,
+    pub parameter_bindings: Vec<cad_core.params.ParameterBinding>,
+    pub configurations: Vec<PartConfiguration>,
+    pub active_configuration: Option<str>,
+    pub config_baseline_captured: bool,
+    pub config_baseline_parameters: Vec<cad_core.params.GlobalParameter>,
+    pub config_baseline_material: Option<cad_core.materials.MaterialKind>,
+    /// Optional feature geometric parameter values (e.g. Fillet radius_mm, Chamfer distance_mm, Shell thickness_mm)
+    /// keyed by `"<feature_id>:<field>"` so verified GeometryFit repairs apply deterministically.
+    pub feature_numeric_fields: Map<str, f64>,
+}
+
+pub fn PartDesignDocument.empty(name: str) -> PartDesignDocument {
+    PartDesignDocument {
+        name: name.clone(),
+        material: cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        features: Vec.new(),
+        parameters: Vec.new(),
+        parameter_bindings: Vec.new(),
+        configurations: Vec.new(),
+        active_configuration: Option<str>.None,
+        config_baseline_captured: false,
+        config_baseline_parameters: Vec.new(),
+        config_baseline_material: Option<cad_core.materials.MaterialKind>.None,
+        feature_numeric_fields: Map.new(),
+    }
+}
+
+pub fn PartDesignDocument.set_parameter(
+    mut doc: PartDesignDocument,
+    move param: cad_core.params.GlobalParameter,
+) {
+    let i = 0u64
+    while i < doc.parameters.len() {
+        if doc.parameters[i].name == param.name {
+            doc.parameters[i] = move param
+            return
+        }
+        i += 1u64
+    }
+    doc.parameters.push(move param)
+}
+
+pub fn PartDesignDocument.bind_parameter(
+    mut doc: PartDesignDocument,
+    feature_id: u64,
+    field: str,
+    expr: str,
+) {
+    doc.parameter_bindings.push(cad_core.params.ParameterBinding {
+        feature_id: feature_id,
+        field: field.clone(),
+        expr: expr.clone(),
+    })
+}
+
+/// Activates a saved configuration by name, capturing baseline parameters/material on first switch.
+pub fn PartDesignDocument.activate_configuration(mut doc: PartDesignDocument, cfg_name: str) -> bool {
+    let found_idx: Option<u64> = for i in 0u64..doc.configurations.len() {
+        if doc.configurations[i].name == cfg_name {
+            break Option<u64>.Some(i)
+        }
+    } else {
+        Option<u64>.None
+    }
+    let idx = match found_idx {
+        .Some(k) => k,
+        .None => return false,
+    }
+    if !doc.config_baseline_captured {
+        doc.config_baseline_parameters = doc.parameters.clone()
+        doc.config_baseline_material = Option<cad_core.materials.MaterialKind>.Some(doc.material)
+        doc.config_baseline_captured = true
+    }
+    let cfg = doc.configurations[idx].clone()
+    doc.parameters = doc.config_baseline_parameters.clone()
+    let keys = cfg.parameter_overrides.keys()
+    let ki = 0u64
+    while ki < keys.len() {
+        let pname = keys[ki].clone()
+        match cfg.parameter_overrides.lookup_str(pname) {
+            .Some(pexpr) => {
+                let updated = false
+                let pi = 0u64
+                while pi < doc.parameters.len() {
+                    if doc.parameters[pi].name == pname {
+                        doc.parameters[pi].expr = pexpr.clone()
+                        updated = true
+                        break
+                    }
+                    pi += 1u64
+                }
+                if !updated {
+                    doc.parameters.push(cad_core.params.GlobalParameter.new(pname, pexpr))
+                }
+            }
+            .None => {}
+        }
+        ki += 1u64
+    }
+    let base_mat = doc.config_baseline_material ?? doc.material
+    doc.material = cfg.material_override ?? base_mat
+
+    let fi = 0u64
+    while fi < doc.features.len() {
+        let fid = doc.features[fi].id
+        let is_sup = for s in cfg.suppressed_features {
+            if s == fid { break true }
+        } else { false }
+        doc.features[fi].suppressed = is_sup
+        fi += 1u64
+    }
+    doc.active_configuration = Option<str>.Some(cfg.name)
+    true
+}
+
+/// Summary returned by `import_configurations_csv`.
+@derive(std.Eq, std.Json)
+pub struct DesignTableImportReport {
+    pub configs_imported: u64,
+    pub parameters_mapped: u64,
+    pub warnings: Vec<str>,
+}
+
+/// Structured error returned by `import_configurations_csv`.
+@derive(std.Eq, std.Json)
+pub struct DesignTableError {
+    pub message: str,
+}
+
+fn material_csv_token(mat: cad_core.materials.MaterialKind) -> str {
+    match mat {
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4 => "42CrMo4",
+        cad_core.materials.MaterialKind.Aluminum6061 => "Aluminum6061",
+        cad_core.materials.MaterialKind.Stainless304 => "Stainless304",
+        cad_core.materials.MaterialKind.TitaniumTi6Al4V => "TitaniumTi6Al4V",
+        cad_core.materials.MaterialKind.BrassCuZn39Pb3 => "BrassCuZn39Pb3",
+        cad_core.materials.MaterialKind.PomDelrin => "PomDelrin",
+        cad_core.materials.MaterialKind.CarbonFiberCFRP => "CarbonFiberCFRP",
+        cad_core.materials.MaterialKind.Inconel718 => "Inconel718",
+        cad_core.materials.MaterialKind.MagnesiumAZ91D => "MagnesiumAZ91D",
+        cad_core.materials.MaterialKind.CarbonCeramicCCMR => "CarbonCeramicCCMR",
+        cad_core.materials.MaterialKind.RubberMotorsport => "RubberMotorsport",
+    }
+}
+
+fn csv_escape(field: str) -> str {
+    let bytes = std.bytes.of_str(field)
+    let needs_quote = for b in bytes {
+        if b == 44u8 || b == 34u8 || b == 10u8 || b == 13u8 || b == 59u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if needs_quote {
+        let escaped = field.replace("\"", "\"\"")
+        "\"${escaped}\""
+    } else {
+        field.clone()
+    }
+}
+
+fn parse_csv_line(line: str, delim: u8) -> Vec<str> {
+    let fields: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let bytes = std.bytes.of_str(line)
+    let len = bytes.len()
+    let i = 0u64
+    let in_quotes = false
+
+    while i < len {
+        let b = bytes[i]
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1u64 < len && bytes[i + 1u64] == 34u8 {
+                    cur.push(34u8)
+                    i += 2u64
+                    continue
+                } else {
+                    in_quotes = false
+                }
+            } else {
+                cur.push(b)
+            }
+        } else if b == 34u8 && cur.is_empty() {
+            in_quotes = true
+        } else if b == delim {
+            let s = std.bytes.Bytes.from_vec(cur.clone()).into_str_lossy()
+            fields.push(s.trim().clone())
+            cur.clear()
+        } else {
+            cur.push(b)
+        }
+        i += 1u64
+    }
+    let tail = std.bytes.Bytes.from_vec(move cur).into_str_lossy()
+    fields.push(tail.trim().clone())
+    fields
+}
+
+fn detect_delimiter(header_line: str) -> u8 {
+    let in_quotes = false
+    let commas = 0u64
+    let semis = 0u64
+    let bytes = std.bytes.of_str(header_line)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            in_quotes = !in_quotes
+        } else if !in_quotes {
+            if b == 44u8 {
+                commas += 1u64
+            } else if b == 59u8 {
+                semis += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if commas == 0u64 && semis > 0u64 { 59u8 } else { 44u8 }
+}
+
+fn is_valid_param_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() {
+        return false
+    }
+    let b0 = bytes[0]
+    let first_ok = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8) || b0 == 95u8
+    if !first_ok {
+        return false
+    }
+    let i = 1u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ascii_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn eq_ignore_ascii(a: str, b: str) -> bool {
+    ascii_upper(a) == ascii_upper(b)
+}
+
+fn parse_suppress_cell(raw: str) -> Option<bool> {
+    let u = ascii_upper(raw.trim())
+    if u == "" || u == "U" || u == "UNSUPPRESSED" || u == "0" || u == "FALSE" || u == "NO"
+        || u == "NEIN" || u == "ACTIVE" || u == "AKTIV"
+    {
+        return Option<bool>.Some(false)
+    }
+    if u == "S" || u == "SUPPRESSED" || u == "1" || u == "TRUE" || u == "YES" || u == "JA"
+        || u == "X" || u == "UNTERDRUECKT" || u == "UNTERDRÜCKT" || u == "UNTERDRüCKT"
+    {
+        return Option<bool>.Some(true)
+    }
+    Option<bool>.None
+}
+
+fn join_with(parts: [str], sep: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(parts[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn strip_utf8_bom(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() >= 3u64 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        s[3u64..bytes.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn split_nonempty_data_lines(s: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let bytes = std.bytes.of_str(s)
+    let start = 0u64
+    let i = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 10u8 {
+            let end = i
+            if end > start && bytes[end - 1u64] == 13u8 {
+                end -= 1u64
+            }
+            let slice = s[start..end].trim()
+            if !slice.is_empty() && !slice.starts_with("#") {
+                lines.push(slice.clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+fn try_parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+}
+
+fn is_positive_only_field(field: str) -> bool {
+    field == "depth_mm"
+        || field == "radius_mm"
+        || field == "distance_mm"
+        || field == "dist1_mm"
+        || field == "distance_1_mm"
+        || field == "dist2_mm"
+        || field == "distance_2_mm"
+        || field == "thickness_mm"
+        || field == "diameter_mm"
+        || field == "nominal_dia_mm"
+        || field == "pitch_mm"
+        || field == "length_mm"
+        || field == "bolt_circle_dia_mm"
+        || field == "hole_dia_mm"
+        || field == "height_mm"
+        || field == "outer_dia_mm"
+        || field == "width_mm"
+        || field == "bottom_dia_mm"
+        || field == "mid_dia_mm"
+        || field == "top_dia_mm"
+}
+
+enum ColumnKind {
+    ConfigName,
+    Parameter(str),
+    Material,
+    Suppress(u64),
+    Ignored,
+}
+
+/// Exports the document's configurations as a CSV Design Table.
+pub fn export_configurations_csv(doc: PartDesignDocument) -> str {
+    let suppressed_ids: Set<u64> = Set.new()
+    for feat in doc.features {
+        if feat.suppressed {
+            let _ = suppressed_ids.insert(feat.id)
+        }
+    }
+    for cfg in doc.configurations {
+        for fid in cfg.suppressed_features {
+            let _ = suppressed_ids.insert(fid)
+        }
+    }
+
+    let suppress_ids: Vec<u64> = Vec.new()
+    let suppress_names: Vec<str> = Vec.new()
+    for feat in doc.features {
+        if suppressed_ids.contains(feat.id) {
+            suppress_ids.push(feat.id)
+            suppress_names.push(feat.name.clone())
+        }
+    }
+
+    // Resolve authoritative baseline parameter list & baseline material (zero active override leakage)
+    let baseline_params: Vec<cad_core.params.GlobalParameter> = if doc.config_baseline_captured {
+        let list = doc.config_baseline_parameters.clone()
+        for p in doc.parameters {
+            let exists = for bp in list {
+                if bp.name == p.name { break true }
+            } else { false }
+            if !exists {
+                list.push(p.clone())
+            }
+        }
+        list
+    } else {
+        doc.parameters.clone()
+    }
+    for cfg in doc.configurations {
+        let keys = cfg.parameter_overrides.keys()
+        for pname in keys {
+            let exists = for bp in baseline_params {
+                if bp.name == pname { break true }
+            } else { false }
+            if !exists {
+                let pexpr = cfg.parameter_overrides.lookup_str(pname) ?? "0"
+                baseline_params.push(cad_core.params.GlobalParameter.new(pname, pexpr))
+            }
+        }
+    }
+    let baseline_material = doc.config_baseline_material ?? doc.material
+
+    let header: Vec<str> = Vec.new()
+    header.push("ConfigName")
+    for p in baseline_params {
+        header.push(csv_escape(p.name))
+    }
+    header.push("$$MATERIAL")
+    for fname in suppress_names {
+        header.push(csv_escape("$$SUPPRESS:${fname}"))
+    }
+
+    let lines: Vec<str> = Vec.new()
+    lines.push(join_with(header.view_of(), ","))
+
+    if doc.configurations.is_empty() {
+        let row: Vec<str> = Vec.new()
+        let active_name = doc.active_configuration.clone() ?? "Standard"
+        row.push(csv_escape(active_name))
+        for p in baseline_params {
+            let expr = for dp in doc.parameters {
+                if dp.name == p.name { break dp.expr.clone() }
+            } else { p.expr.clone() }
+            row.push(csv_escape(expr))
+        }
+        row.push(csv_escape(material_csv_token(doc.material)))
+        for fid in suppress_ids {
+            let is_sup = for f in doc.features {
+                if f.id == fid { break f.suppressed }
+            } else { false }
+            row.push(if is_sup { "S" } else { "U" })
+        }
+        lines.push(join_with(row.view_of(), ","))
+    } else {
+        for cfg in doc.configurations {
+            let row: Vec<str> = Vec.new()
+            row.push(csv_escape(cfg.name))
+            for p in baseline_params {
+                let expr = cfg.parameter_overrides.lookup_str(p.name) ?? p.expr.clone()
+                row.push(csv_escape(expr))
+            }
+            let mat = cfg.material_override ?? baseline_material
+            row.push(csv_escape(material_csv_token(mat)))
+            for fid in suppress_ids {
+                let is_sup = for sf in cfg.suppressed_features {
+                    if sf == fid { break true }
+                } else { false }
+                row.push(if is_sup { "S" } else { "U" })
+            }
+            lines.push(join_with(row.view_of(), ","))
+        }
+    }
+
+    let body = join_with(lines.view_of(), "\n")
+    "${body}\n"
+}
+
+/// Imports a CSV Design Table into `doc.configurations`, validating all overridden expressions,
+/// downstream dependent parameters, and active feature bindings BEFORE mutating `doc`.
+pub fn import_configurations_csv(
+    mut doc: PartDesignDocument,
+    csv: str,
+) -> DesignTableImportReport fails { DesignTableError } {
+    let cleaned = strip_utf8_bom(csv)
+    let raw_lines = split_nonempty_data_lines(cleaned)
+    if raw_lines.is_empty() {
+        fail DesignTableError {
+            message: "Konfigurationstabelle (CSV) ist leer",
+        }
+    }
+    if raw_lines.len() < 2u64 {
+        fail DesignTableError {
+            message: "Konfigurationstabelle benötigt mindestens Kopfzeile und eine Datenzeile",
+        }
+    }
+
+    let delim = detect_delimiter(raw_lines[0])
+    let headers = parse_csv_line(raw_lines[0], delim)
+    if headers.is_empty() {
+        fail DesignTableError {
+            message: "Ungültige CSV-Kopfzeile",
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    let columns: Vec<ColumnKind> = Vec.new()
+    let config_col_idx: Option<u64> = Option<u64>.None
+    let mapped_param_names: Set<str> = Set.new()
+
+    let hidx = 0u64
+    while hidx < headers.len() {
+        let col = headers[hidx].trim()
+        let upper = ascii_upper(col)
+        if hidx == 0u64
+            && (upper == "CONFIGNAME" || upper == "CONFIG" || upper == "CONFIGURATION"
+                || upper == "KONFIGURATION" || upper == "NAME")
+        {
+            config_col_idx = Option<u64>.Some(hidx)
+            columns.push(ColumnKind.ConfigName)
+        } else if upper == "$$MATERIAL" {
+            columns.push(ColumnKind.Material)
+        } else if upper.starts_with("$$SUPPRESS:") {
+            let col_len = std.bytes.of_str(col).len()
+            let target = col[10u64..col_len].trim()
+            let resolved_id: Option<u64> = for f in doc.features {
+                if f.name == target { break Option<u64>.Some(f.id) }
+            } else { Option<u64>.None }
+            if resolved_id.is_none() {
+                resolved_id = for f in doc.features {
+                    if eq_ignore_ascii(f.name, target) { break Option<u64>.Some(f.id) }
+                } else { Option<u64>.None }
+            }
+            if resolved_id.is_none() && target.starts_with("#") {
+                let tlen = std.bytes.of_str(target).len()
+                match try_parse_u64_opt(target[1u64..tlen]) {
+                    .Some(fid) => {
+                        resolved_id = for f in doc.features {
+                            if f.id == fid { break Option<u64>.Some(f.id) }
+                        } else { Option<u64>.None }
+                    }
+                    .None => {}
+                }
+            }
+            match resolved_id {
+                .Some(fid) => columns.push(ColumnKind.Suppress(fid)),
+                .None => {
+                    warnings.push("Spalte '${col}' ignoriert: Feature '${target}' im Bauteil nicht gefunden")
+                    columns.push(ColumnKind.Ignored)
+                }
+            }
+        } else if col.starts_with("$$") {
+            warnings.push("Unbekannte Systemspalte '${col}' ignoriert")
+            columns.push(ColumnKind.Ignored)
+        } else {
+            let canonical: Option<str> = for p in doc.parameters {
+                if p.name == col { break Option<str>.Some(p.name.clone()) }
+            } else { Option<str>.None }
+            if canonical.is_none() {
+                canonical = for p in doc.parameters {
+                    if eq_ignore_ascii(p.name, col) { break Option<str>.Some(p.name.clone()) }
+                } else { Option<str>.None }
+            }
+            let cname = canonical ?? col.clone()
+            if is_valid_param_name(cname) {
+                let _ = mapped_param_names.insert(cname.clone())
+                columns.push(ColumnKind.Parameter(cname))
+            } else {
+                warnings.push("Ungültiger Parameter-Spaltenname '${col}' ignoriert")
+                columns.push(ColumnKind.Ignored)
+            }
+        }
+        hidx += 1u64
+    }
+
+    let cfg_idx = match config_col_idx {
+        .Some(ci) => ci,
+        .None => {
+            let first = headers[0].clone()
+            fail DesignTableError {
+                message: "Erste Spalte muss 'ConfigName' sein (gefunden: '${first}')",
+            }
+        }
+    }
+
+    let staged_configs: Vec<PartConfiguration> = Vec.new()
+    let row_i = 1u64
+    while row_i < raw_lines.len() {
+        let row_num = row_i + 1u64
+        let cells = parse_csv_line(raw_lines[row_i], delim)
+        let config_name = if cfg_idx < cells.len() { cells[cfg_idx].trim().clone() } else { "" }
+        if config_name.is_empty() {
+            warnings.push("Zeile ${row_num} übersprungen: leerer Konfigurationsname")
+            row_i += 1u64
+            continue
+        }
+
+        let parameter_overrides: Map<str, str> = Map.new()
+        let material_override: Option<cad_core.materials.MaterialKind> = Option<cad_core.materials.MaterialKind>.None
+        let suppressed_features: Vec<u64> = Vec.new()
+
+        let cidx = 0u64
+        while cidx < columns.len() {
+            let cell = if cidx < cells.len() { cells[cidx].trim() } else { "" }
+            match columns[cidx].clone() {
+                ColumnKind.ConfigName => {}
+                ColumnKind.Ignored => {}
+                ColumnKind.Parameter(pname) => {
+                    if !cell.is_empty() {
+                        parameter_overrides.insert(pname, cell.clone())
+                    }
+                }
+                ColumnKind.Material => {
+                    if !cell.is_empty() {
+                        match cad_core.materials.MaterialKind.from_str_alias(cell) {
+                            .Some(mat) => {
+                                material_override = Option<cad_core.materials.MaterialKind>.Some(mat)
+                            }
+                            .None => {
+                                warnings.push("Zeile ${row_num} ('${config_name}'): unbekanntes Material '${cell}' ignoriert")
+                            }
+                        }
+                    }
+                }
+                ColumnKind.Suppress(fid) => {
+                    match parse_suppress_cell(cell) {
+                        .Some(is_sup) => {
+                            if is_sup {
+                                let dup = for s in suppressed_features {
+                                    if s == fid { break true }
+                                } else { false }
+                                if !dup {
+                                    suppressed_features.push(fid)
+                                }
+                            }
+                        }
+                        .None => {
+                            warnings.push("Zeile ${row_num} ('${config_name}'): ungültiger Unterdrückungswert '${cell}' (erwartet S/U oder 1/0)")
+                        }
+                    }
+                }
+            }
+            cidx += 1u64
+        }
+
+        // Validate overridden expressions + downstream dependent parameters
+        let base_params = if doc.config_baseline_captured || !doc.config_baseline_parameters.is_empty() {
+            doc.config_baseline_parameters.clone()
+        } else {
+            doc.parameters.clone()
+        }
+        let base_res = cad_core.params.resolve_parameters(base_params.view_of())
+        let baseline_broken: Set<str> = Set.new()
+        for be in base_res.errors {
+            let _ = baseline_broken.insert(be.name.clone())
+        }
+
+        let test_params = base_params.clone()
+        let ov_keys = parameter_overrides.keys()
+        for pname in ov_keys {
+            let pexpr = parameter_overrides.lookup_str(pname) ?? ""
+            let updated = false
+            let ti = 0u64
+            while ti < test_params.len() {
+                if test_params[ti].name == pname {
+                    test_params[ti].expr = pexpr.clone()
+                    updated = true
+                    break
+                }
+                ti += 1u64
+            }
+            if !updated {
+                test_params.push(cad_core.params.GlobalParameter.new(pname, pexpr))
+            }
+        }
+        let eval_res = cad_core.params.resolve_parameters(test_params.view_of())
+        for pe in eval_res.errors {
+            if parameter_overrides.contains_str(pe.name) || !baseline_broken.contains_str(pe.name) {
+                let err_msg = cad_core.params.ParamError.message_de(pe.error)
+                let bad_name = pe.name.clone()
+                fail DesignTableError {
+                    message: "Zeile ${row_num} ('${config_name}'): ungültiger Ausdruck oder Folge-Parameterfehler für '${bad_name}': ${err_msg}",
+                }
+            }
+        }
+
+        // Effective suppressed set including DAG suppression cascade
+        let eff_suppressed: Set<u64> = Set.new()
+        for sid in suppressed_features {
+            let _ = eff_suppressed.insert(sid)
+            let cascade = cad_core.dag.DependencyGraph.suppression_cascade(doc.features.view_of(), sid)
+            for cid in cascade {
+                let _ = eff_suppressed.insert(cid)
+            }
+        }
+
+        // Validate every active feature parameter binding
+        for b in doc.parameter_bindings {
+            if eff_suppressed.contains(b.feature_id) {
+                continue
+            }
+            let val = try {
+                cad_core.params.eval_expression(b.expr, eval_res.values)?
+            } catch {
+                e => {
+                    let emsg = cad_core.params.ParamError.message_de(e)
+                    let bf = b.field.clone()
+                    let bex = b.expr.clone()
+                    fail DesignTableError {
+                        message: "Zeile ${row_num} ('${config_name}'): Parameterbindung '${bf}' (${bex}) fehlgeschlagen: ${emsg}",
+                    }
+                }
+            }
+            if !val.is_finite() {
+                let bf = b.field.clone()
+                let bex = b.expr.clone()
+                fail DesignTableError {
+                    message: "Zeile ${row_num} ('${config_name}'): Parameterbindung '${bf}' (${bex}) ergibt nicht-endlichen Wert",
+                }
+            }
+            if is_positive_only_field(b.field) && val <= 0.0 {
+                let bf = b.field.clone()
+                let bex = b.expr.clone()
+                let vs = cad_core.sha256.fmt_f64_fixed(val, 4u64)
+                fail DesignTableError {
+                    message: "Zeile ${row_num} ('${config_name}'): Parameterbindung '${bf}' (${bex}) ergibt ungültigen Wert ${vs} <= 0",
+                }
+            }
+        }
+
+        staged_configs.push(PartConfiguration {
+            name: config_name,
+            suppressed_features: suppressed_features,
+            parameter_overrides: parameter_overrides,
+            material_override: material_override,
+        })
+        row_i += 1u64
+    }
+
+    if staged_configs.is_empty() {
+        fail DesignTableError {
+            message: "Keine gültigen Konfigurationszeilen gefunden",
+        }
+    }
+
+    let configs_imported = staged_configs.len()
+    for cfg in staged_configs {
+        let replaced = false
+        let ci = 0u64
+        while ci < doc.configurations.len() {
+            if doc.configurations[ci].name == cfg.name {
+                doc.configurations[ci] = cfg.clone()
+                replaced = true
+                break
+            }
+            ci += 1u64
+        }
+        if !replaced {
+            doc.configurations.push(cfg.clone())
+        }
+    }
+
+    DesignTableImportReport {
+        configs_imported: configs_imported,
+        parameters_mapped: mapped_param_names.len(),
+        warnings: warnings,
+    }
+}

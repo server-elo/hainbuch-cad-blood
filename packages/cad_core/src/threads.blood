@@ -1,0 +1,956 @@
+namespace cad_core.threads
+
+// Industrial Thread Engineering Database & ISO 965-1:2013 Tolerance Engine:
+// - Complete ISO 261 / DIN 13 Metric Coarse (M2..M36) & Metric Fine
+// - ISO 228-1 Whitworth Pipe (G1/8..G1/2)
+// - DIN 103 ISO Metric Trapezoidal (Tr10x2..Tr60x9)
+// - ASME B1.1 Unified Inch (UNC / UNF) & ASME B1.20.1 Taper Pipe (NPT)
+// - Exact ISO 965-1:2013 Tables 1-5 + ISO 3 R40 rounding + mating clearance checker.
+
+@derive(std.Eq, std.Json)
+pub struct ThreadError {
+    pub message: str,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ThreadSide {
+    Internal,
+    External,
+}
+
+@derive(std.Eq, std.Json)
+pub struct IsoThreadSpec {
+    pub designation: str,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub core_drill_mm: f64,
+    pub minor_dia_mm: f64,
+    pub clearance_medium_mm: f64,
+    pub countersink_90_dia_mm: f64,
+    pub din76_undercut_width_mm: f64,
+    pub din76_undercut_dia_mm: f64,
+    pub is_fine: bool,
+}
+
+pub fn IsoThreadSpec.is_pipe(s: IsoThreadSpec) -> bool {
+    s.designation.starts_with("G")
+}
+
+fn spec_entry(
+    designation: str,
+    nominal_dia_mm: f64,
+    pitch_mm: f64,
+    core_drill_mm: f64,
+    minor_dia_mm: f64,
+    clearance_medium_mm: f64,
+    countersink_90_dia_mm: f64,
+    din76_undercut_width_mm: f64,
+    din76_undercut_dia_mm: f64,
+    is_fine: bool,
+) -> IsoThreadSpec {
+    IsoThreadSpec {
+        designation: designation.clone(),
+        nominal_dia_mm,
+        pitch_mm,
+        core_drill_mm,
+        minor_dia_mm,
+        clearance_medium_mm,
+        countersink_90_dia_mm,
+        din76_undercut_width_mm,
+        din76_undercut_dia_mm,
+        is_fine,
+    }
+}
+
+/// Returns all 36 ISO 261 / DIN 13 Metric Coarse, Metric Fine, and ISO 228 Pipe specs.
+pub fn iso_thread_specs() -> Vec<IsoThreadSpec> {
+    let v: Vec<IsoThreadSpec> = Vec.with_capacity(36u64)
+    // Metric Coarse M2..M36
+    v.push(spec_entry("M2", 2.0, 0.4, 1.6, 1.509, 2.4, 4.4, 1.4, 1.4, false))
+    v.push(spec_entry("M2.5", 2.5, 0.45, 2.05, 1.948, 2.9, 5.5, 1.6, 1.8, false))
+    v.push(spec_entry("M3", 3.0, 0.5, 2.5, 2.387, 3.4, 6.3, 1.8, 2.2, false))
+    v.push(spec_entry("M3.5", 3.5, 0.6, 2.9, 2.764, 3.9, 7.4, 2.1, 2.6, false))
+    v.push(spec_entry("M4", 4.0, 0.7, 3.3, 3.141, 4.5, 8.4, 2.4, 3.0, false))
+    v.push(spec_entry("M5", 5.0, 0.8, 4.2, 4.019, 5.5, 10.4, 2.8, 3.9, false))
+    v.push(spec_entry("M6", 6.0, 1.0, 5.0, 4.773, 6.6, 12.4, 3.5, 4.7, false))
+    v.push(spec_entry("M7", 7.0, 1.0, 6.0, 5.773, 7.6, 14.4, 3.5, 5.7, false))
+    v.push(spec_entry("M8", 8.0, 1.25, 6.8, 6.466, 9.0, 16.4, 4.0, 6.2, false))
+    v.push(spec_entry("M10", 10.0, 1.5, 8.5, 8.160, 11.0, 20.4, 4.5, 7.9, false))
+    v.push(spec_entry("M12", 12.0, 1.75, 10.2, 9.853, 13.5, 24.4, 5.0, 9.5, false))
+    v.push(spec_entry("M14", 14.0, 2.0, 12.0, 11.546, 15.5, 27.6, 5.5, 11.2, false))
+    v.push(spec_entry("M16", 16.0, 2.0, 14.0, 13.546, 17.5, 31.0, 5.5, 13.2, false))
+    v.push(spec_entry("M18", 18.0, 2.5, 15.5, 14.933, 20.0, 34.5, 6.5, 14.5, false))
+    v.push(spec_entry("M20", 20.0, 2.5, 17.5, 16.933, 22.0, 37.6, 6.5, 16.5, false))
+    v.push(spec_entry("M22", 22.0, 2.5, 19.5, 18.933, 24.0, 40.5, 6.5, 18.5, false))
+    v.push(spec_entry("M24", 24.0, 3.0, 21.0, 20.319, 26.0, 41.0, 7.5, 19.8, false))
+    v.push(spec_entry("M27", 27.0, 3.0, 24.0, 23.319, 30.0, 45.0, 7.5, 22.8, false))
+    v.push(spec_entry("M30", 30.0, 3.5, 26.5, 25.706, 33.0, 50.0, 8.5, 25.1, false))
+    v.push(spec_entry("M33", 33.0, 3.5, 29.5, 28.706, 36.0, 55.0, 8.5, 28.1, false))
+    v.push(spec_entry("M36", 36.0, 4.0, 32.0, 31.093, 39.0, 60.0, 9.5, 30.4, false))
+    // Metric Fine
+    v.push(spec_entry("M6x0.75", 6.0, 0.75, 5.2, 5.080, 6.6, 12.4, 2.6, 5.0, true))
+    v.push(spec_entry("M8x1.0", 8.0, 1.0, 7.0, 6.773, 9.0, 16.4, 3.5, 6.7, true))
+    v.push(spec_entry("M10x1.0", 10.0, 1.0, 9.0, 8.773, 11.0, 20.4, 3.5, 8.7, true))
+    v.push(spec_entry("M10x1.25", 10.0, 1.25, 8.8, 8.466, 11.0, 20.4, 4.0, 8.2, true))
+    v.push(spec_entry("M12x1.25", 12.0, 1.25, 10.8, 10.466, 13.5, 24.4, 4.0, 10.2, true))
+    v.push(spec_entry("M12x1.5", 12.0, 1.5, 10.5, 10.160, 13.5, 24.4, 4.5, 9.9, true))
+    v.push(spec_entry("M14x1.5", 14.0, 1.5, 12.5, 12.160, 15.5, 27.6, 4.5, 11.9, true))
+    v.push(spec_entry("M16x1.5", 16.0, 1.5, 14.5, 14.160, 17.5, 31.0, 4.5, 13.9, true))
+    v.push(spec_entry("M20x1.5", 20.0, 1.5, 18.5, 18.160, 22.0, 37.6, 4.5, 17.9, true))
+    v.push(spec_entry("M24x1.5", 24.0, 1.5, 22.5, 22.160, 26.0, 41.0, 4.5, 21.9, true))
+    v.push(spec_entry("M30x1.5", 30.0, 1.5, 28.5, 28.160, 33.0, 50.0, 4.5, 27.9, true))
+    // ISO 228-1 Pipe G1/8..G1/2
+    v.push(spec_entry("G1/8", 9.728, 0.907, 8.8, 8.566, 10.5, 11.5, 3.2, 8.2, false))
+    v.push(spec_entry("G1/4", 13.157, 1.337, 11.8, 11.445, 14.0, 15.0, 4.2, 11.1, false))
+    v.push(spec_entry("G3/8", 16.662, 1.337, 15.25, 14.950, 17.5, 18.5, 4.2, 14.6, false))
+    v.push(spec_entry("G1/2", 20.955, 1.814, 19.0, 18.631, 22.0, 23.0, 5.2, 18.2, false))
+    v
+}
+
+/// Returns all 25 extended industrial thread specs: DIN 103 Tr, ASME UNC/UNF, and ASME NPT.
+pub fn extended_thread_specs() -> Vec<IsoThreadSpec> {
+    let v: Vec<IsoThreadSpec> = Vec.with_capacity(25u64)
+    // DIN 103 Trapezoidal
+    v.push(spec_entry("Tr10x2", 10.0, 2.0, 8.0, 7.5, 11.0, 11.5, 5.0, 7.2, false))
+    v.push(spec_entry("Tr12x3", 12.0, 3.0, 9.0, 8.5, 13.5, 14.0, 7.0, 8.1, false))
+    v.push(spec_entry("Tr16x4", 16.0, 4.0, 12.0, 11.5, 17.5, 18.0, 9.0, 11.0, false))
+    v.push(spec_entry("Tr20x4", 20.0, 4.0, 16.0, 15.5, 22.0, 22.5, 9.0, 15.0, false))
+    v.push(spec_entry("Tr24x5", 24.0, 5.0, 19.0, 18.5, 26.0, 26.5, 11.0, 18.0, false))
+    v.push(spec_entry("Tr28x5", 28.0, 5.0, 23.0, 22.5, 30.0, 30.5, 11.0, 22.0, false))
+    v.push(spec_entry("Tr32x6", 32.0, 6.0, 26.0, 25.0, 34.0, 35.0, 13.0, 24.5, false))
+    v.push(spec_entry("Tr36x6", 36.0, 6.0, 30.0, 29.0, 39.0, 39.5, 13.0, 28.5, false))
+    v.push(spec_entry("Tr40x7", 40.0, 7.0, 33.0, 32.0, 43.0, 43.5, 15.0, 31.5, false))
+    v.push(spec_entry("Tr48x8", 48.0, 8.0, 40.0, 39.0, 52.0, 52.5, 17.0, 38.5, false))
+    v.push(spec_entry("Tr50x8", 50.0, 8.0, 42.0, 41.0, 54.0, 54.5, 17.0, 40.5, false))
+    v.push(spec_entry("Tr60x9", 60.0, 9.0, 51.0, 50.0, 64.0, 64.5, 19.0, 49.5, false))
+    // ASME B1.1 UNC / UNF
+    v.push(spec_entry("1/4-20UNC", 6.350, 1.270, 5.10, 4.976, 6.80, 7.40, 3.6, 4.8, false))
+    v.push(spec_entry("5/16-18UNC", 7.938, 1.411, 6.60, 6.411, 8.60, 9.20, 4.0, 6.2, false))
+    v.push(spec_entry("3/8-16UNC", 9.525, 1.588, 8.00, 7.805, 10.30, 11.00, 4.5, 7.6, false))
+    v.push(spec_entry("1/2-13UNC", 12.700, 1.954, 10.80, 10.584, 13.50, 14.50, 5.4, 10.3, false))
+    v.push(spec_entry("1/4-28UNF", 6.350, 0.907, 5.50, 5.368, 6.80, 7.40, 2.8, 5.2, true))
+    v.push(spec_entry("3/8-24UNF", 9.525, 1.058, 8.50, 8.379, 10.30, 11.00, 3.2, 8.2, true))
+    v.push(spec_entry("1/2-20UNF", 12.700, 1.270, 11.50, 11.326, 13.50, 14.50, 3.6, 11.1, true))
+    // ASME B1.20.1 NPT
+    v.push(spec_entry("1/8NPT", 10.287, 0.941, 8.40, 8.780, 11.0, 11.5, 3.0, 8.4, false))
+    v.push(spec_entry("1/4NPT", 13.716, 1.411, 11.10, 11.456, 14.5, 15.0, 4.0, 11.0, false))
+    v.push(spec_entry("3/8NPT", 17.145, 1.411, 14.50, 14.885, 18.0, 18.5, 4.0, 14.4, false))
+    v.push(spec_entry("1/2NPT", 21.336, 1.814, 17.80, 18.432, 22.5, 23.0, 5.0, 18.0, false))
+    v.push(spec_entry("3/4NPT", 26.670, 1.814, 23.00, 23.766, 28.0, 28.5, 5.0, 23.3, false))
+    v.push(spec_entry("1NPT", 33.401, 2.209, 29.00, 29.866, 35.0, 35.5, 6.0, 29.3, false))
+    v
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn normalize_thread_upper(raw: str) -> str {
+    let cleaned = raw.trim().replace("×", "X").replace("*", "X").replace(",", ".")
+    let b = std.bytes.Bytes.with_capacity(cleaned.len())
+    for i in 0u64..cleaned.len() {
+        let c = cleaned.byte(i)
+        if c == 32u8 || c == 9u8 || c == 34u8 {
+            continue
+        }
+        if c >= 97u8 && c <= 122u8 {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+fn trim_end_hyphens(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 45u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn try_parse_f64(s: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(s.trim())?
+        if v.is_finite() { Option<f64>.Some(v) } else { Option<f64>.None }
+    } catch {
+        std.Malformed { .. } => Option<f64>.None,
+    }
+}
+
+fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    try {
+        let pos = s.find(sep)?
+        let left = s[0u64..pos].clone()
+        let right = s[(pos + sep.len())..s.len()].clone()
+        Option.Some((left, right))
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+}
+
+/// Looks up an extended industrial thread (`Tr`, `UNC`, `UNF`, `NPT`), iteratively stripping
+/// trailing class and handedness suffixes (`-LH`, `-RH`, `LH`, `RH`, `-7E`, `-7H`, `-2A`, `-2B`, ...).
+pub fn lookup_extended_thread_spec(designation: str) -> Option<IsoThreadSpec> {
+    let norm = normalize_thread_upper(designation)
+    if norm.is_empty() {
+        return .None
+    }
+    let suffixes: [str; 12] = [
+        "-LH", "-RH", "-7E", "-7H", "-8E", "-8H", "-2A", "-2B", "-3A", "-3B", "LH", "RH",
+    ]
+    while true {
+        let changed = for sfx in suffixes {
+            if norm.ends_with(sfx) {
+                let raw_cand = norm[0u64..(norm.len() - sfx.len())].clone()
+                let cand = trim_end_hyphens(raw_cand).clone()
+                let last_is_digit = if !cand.is_empty() {
+                    let lb = cand.byte(cand.len() - 1u64)
+                    lb >= 48u8 && lb <= 57u8
+                } else {
+                    false
+                }
+                if !cand.is_empty() && (sfx.starts_with("-") || last_is_digit) {
+                    norm = cand
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !changed {
+            break
+        }
+    }
+    let specs = extended_thread_specs()
+    for sp in specs {
+        if eq_ascii_ci(sp.designation, norm) {
+            return .Some(sp.clone())
+        }
+    }
+    if norm.starts_with("TR") {
+        let rest: str = norm[2u64..norm.len()]
+        if split_once_str(rest, "X") is .Some((d_s, p_s)) {
+            if try_parse_f64(d_s) is .Some(d) {
+                if try_parse_f64(p_s) is .Some(p) {
+                    for sp in specs {
+                        if sp.designation.starts_with("Tr")
+                            && (sp.nominal_dia_mm - d).abs() < 1e-3
+                            && (sp.pitch_mm - p).abs() < 1e-3
+                        {
+                            return .Some(sp.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up an ISO 261 / DIN 13 / ISO 228 / DIN 103 / ASME thread spec by designation.
+pub fn lookup_thread_spec(designation: str) -> Option<IsoThreadSpec> {
+    let norm = normalize_thread_upper(designation)
+    if norm.is_empty() {
+        return .None
+    }
+    let suffixes: [str; 13] = [
+        "-LH", "-RH", "LH", "RH", "-6H", "-6G", "-5H", "-4G", "-4H", "-7H", "-8G", "6H", "6G",
+    ]
+    while true {
+        let changed = for sfx in suffixes {
+            if norm.ends_with(sfx) {
+                let cand = norm[0u64..(norm.len() - sfx.len())].clone()
+                if !cand.is_empty() {
+                    norm = cand
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !changed {
+            break
+        }
+    }
+    let specs = iso_thread_specs()
+    for sp in specs {
+        if eq_ascii_ci(sp.designation, norm) {
+            return .Some(sp.clone())
+        }
+    }
+    if norm.starts_with("M") {
+        let rest: str = norm[1u64..norm.len()]
+        if split_once_str(rest, "X") is .Some((nom_s, pitch_s)) {
+            if try_parse_f64(nom_s) is .Some(nom) {
+                if try_parse_f64(pitch_s) is .Some(pitch) {
+                    for sp in specs {
+                        if sp.designation.starts_with("M")
+                            && (sp.nominal_dia_mm - nom).abs() < 1e-3
+                            && (sp.pitch_mm - pitch).abs() < 1e-3
+                        {
+                            return .Some(sp.clone())
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+        if try_parse_f64(rest) is .Some(nom) {
+            for sp in specs {
+                if sp.designation.starts_with("M")
+                    && !sp.is_fine
+                    && (sp.nominal_dia_mm - nom).abs() < 1e-3
+                {
+                    return .Some(sp.clone())
+                }
+            }
+        }
+    }
+    lookup_extended_thread_spec(designation)
+}
+
+// ============================================================================
+// ISO 965-1:2013 Metric Thread Tolerance Engine (Tables 1-5 + ISO 3 R40)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Json)
+pub enum Iso965Position {
+    InternalG,
+    InternalH,
+    ExternalE,
+    ExternalF,
+    ExternalG,
+    ExternalH,
+}
+
+pub fn Iso965Position.from_byte(b: u8) -> Option<Iso965Position> {
+    if b == 71u8 { .Some(.InternalG) }       // 'G'
+    else if b == 72u8 { .Some(.InternalH) }  // 'H'
+    else if b == 101u8 { .Some(.ExternalE) } // 'e'
+    else if b == 102u8 { .Some(.ExternalF) } // 'f'
+    else if b == 103u8 { .Some(.ExternalG) } // 'g'
+    else if b == 104u8 { .Some(.ExternalH) } // 'h'
+    else { .None }
+}
+
+pub fn Iso965Position.letter(p: Iso965Position) -> str {
+    match p {
+        .InternalG => "G",
+        .InternalH => "H",
+        .ExternalE => "e",
+        .ExternalF => "f",
+        .ExternalG => "g",
+        .ExternalH => "h",
+    }
+}
+
+pub fn Iso965Position.side(p: Iso965Position) -> ThreadSide {
+    match p {
+        .InternalG | .InternalH => .Internal,
+        .ExternalE | .ExternalF | .ExternalG | .ExternalH => .External,
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct Iso965ToleranceClass {
+    pub pitch_grade: u8,
+    pub crest_grade: u8,
+    pub position: Iso965Position,
+}
+
+fn valid_iso965_grades(pg: u8, cg: u8, pos: Iso965Position) -> bool {
+    match pos.side() {
+        .Internal => pg >= 4u8 && pg <= 8u8 && cg >= 4u8 && cg <= 8u8,
+        .External => pg >= 3u8 && pg <= 9u8 && cg >= 4u8 && cg <= 8u8,
+    }
+}
+
+pub fn Iso965ToleranceClass.parse(token: str) -> Option<Iso965ToleranceClass> {
+    let t = token.trim()
+    if t.len() == 2u64 {
+        let b0 = t.byte(0u64)
+        let b1 = t.byte(1u64)
+        if b0 >= 48u8 && b0 <= 57u8 {
+            let g = b0 - 48u8
+            let .Some(pos) = Iso965Position.from_byte(b1) else { return .None }
+            if !valid_iso965_grades(g, g, pos) { return .None }
+            return .Some(Iso965ToleranceClass { pitch_grade: g, crest_grade: g, position: pos })
+        }
+    }
+    if t.len() == 4u64 {
+        let b0 = t.byte(0u64)
+        let b1 = t.byte(1u64)
+        let b2 = t.byte(2u64)
+        let b3 = t.byte(3u64)
+        if b0 >= 48u8 && b0 <= 57u8 && b2 >= 48u8 && b2 <= 57u8 {
+            let pg = b0 - 48u8
+            let cg = b2 - 48u8
+            let .Some(pos1) = Iso965Position.from_byte(b1) else { return .None }
+            let .Some(pos2) = Iso965Position.from_byte(b3) else { return .None }
+            if pos1 != pos2 || !valid_iso965_grades(pg, cg, pos1) { return .None }
+            return .Some(Iso965ToleranceClass { pitch_grade: pg, crest_grade: cg, position: pos1 })
+        }
+    }
+    .None
+}
+
+pub fn Iso965ToleranceClass.code(c: Iso965ToleranceClass) -> str {
+    let ch = c.position.letter()
+    let pg = c.pitch_grade.to_u64()
+    if c.pitch_grade == c.crest_grade {
+        "${pg}${ch}"
+    } else {
+        let cg = c.crest_grade.to_u64()
+        "${pg}${ch}${cg}${ch}"
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct Iso965ThreadLimits {
+    pub designation: str,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub side: ThreadSide,
+    pub tolerance_class: str,
+    pub fundamental_deviation_um: f64,
+    pub pitch_tolerance_um: f64,
+    pub crest_tolerance_um: f64,
+    pub nominal_pitch_dia_mm: f64,
+    pub major_min_mm: f64,
+    pub major_max_mm: Option<f64>,
+    pub pitch_min_mm: f64,
+    pub pitch_max_mm: f64,
+    pub minor_min_mm: f64,
+    pub minor_max_mm: f64,
+    pub tap_drill_recommended_mm: Option<f64>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct Iso965ThreadFitReport {
+    pub external: Iso965ThreadLimits,
+    pub internal: Iso965ThreadLimits,
+    pub min_pitch_clearance_um: f64,
+    pub max_pitch_clearance_um: f64,
+    pub min_major_clearance_um: f64,
+    pub min_minor_clearance_um: f64,
+    pub interference_free: bool,
+    pub summary_de: str,
+}
+
+const ISO3_R40_MANTISSAS: [f64; 40] = [
+    1.00, 1.06, 1.12, 1.18, 1.25, 1.32, 1.40, 1.50, 1.60, 1.70, 1.80, 1.90, 2.00, 2.12, 2.24, 2.36,
+    2.50, 2.65, 2.80, 3.00, 3.15, 3.35, 3.55, 3.75, 4.00, 4.25, 4.50, 4.75, 5.00, 5.30, 5.60, 6.00,
+    6.30, 6.70, 7.10, 7.50, 8.00, 8.50, 9.00, 9.50,
+]
+
+fn div_euclid_i32(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0i32 { q - 1i32 } else { q }
+}
+
+fn rem_euclid_i32(a: i32, b: i32) -> i32 {
+    let r = a % b
+    if r < 0i32 { r + b } else { r }
+}
+
+fn iso3_r40_from_step(step: i32) -> f64 {
+    let decade = div_euclid_i32(step, 40i32)
+    let slot = rem_euclid_i32(step, 40i32).to_u64()
+    let raw = ISO3_R40_MANTISSAS[slot] * std.f64.pow(10.0, decade.to_f64())
+    if raw < 100.0 && (raw - 42.5).abs() < 1e-6 {
+        42.0
+    } else {
+        raw.round()
+    }
+}
+
+fn iso3_r40_nearest_step(raw_um: f64) -> Option<i32> {
+    if !raw_um.is_finite() || raw_um <= 0.0 {
+        return .None
+    }
+    let decade = raw_um.log10().floor().to_i32()
+    let best_step = 40i32 * (decade + 1i32)
+    let best_val = std.f64.pow(10.0, (decade + 1i32).to_f64())
+    let best_ratio = std.f64.max(best_val / raw_um, raw_um / best_val)
+    let dec_scale = std.f64.pow(10.0, decade.to_f64())
+    for slot in 0u64..40u64 {
+        let cand_step = 40i32 * decade + slot.to_i32()
+        let cand_val = ISO3_R40_MANTISSAS[slot] * dec_scale
+        let ratio = std.f64.max(cand_val / raw_um, raw_um / cand_val)
+        if ratio < best_ratio - 1e-12
+            || ((ratio - best_ratio).abs() <= 1e-12 && cand_step > best_step)
+        {
+            best_ratio = ratio
+            best_step = cand_step
+        }
+    }
+    .Some(best_step)
+}
+
+fn iso3_r40_round_um(raw_um: f64) -> f64 {
+    match iso3_r40_nearest_step(raw_um) {
+        .Some(st) => iso3_r40_from_step(st),
+        .None => 0.0,
+    }
+}
+
+fn iso965_diameter_step_geom_mean(d_mm: f64) -> f64 {
+    let lo_b: [f64; 9] = [0.99, 1.4, 2.8, 5.6, 11.2, 22.4, 45.0, 90.0, 180.0]
+    let hi_b: [f64; 9] = [1.4, 2.8, 5.6, 11.2, 22.4, 45.0, 90.0, 180.0, 355.0]
+    for i in 0u64..9u64 {
+        if d_mm > lo_b[i] && d_mm <= hi_b[i] {
+            return (lo_b[i] * hi_b[i]).sqrt()
+        }
+    }
+    std.f64.clamp(d_mm, 1.0, 355.0)
+}
+
+/// Computes exact ISO 965-1:2013 dimensional limits for metric thread `(d_mm, p_mm, class)`.
+pub fn compute_iso965_thread_limits(
+    nominal_dia_mm: f64,
+    pitch_mm: f64,
+    class: Iso965ToleranceClass,
+) -> Iso965ThreadLimits fails { ThreadError } {
+    if !nominal_dia_mm.is_finite() || !pitch_mm.is_finite()
+        || nominal_dia_mm < 1.0 || nominal_dia_mm > 355.0
+        || pitch_mm < 0.2 || pitch_mm > 8.0
+    {
+        fail ThreadError { message: "ISO 965-1 Parameter ausserhalb des gueltigen Bereichs" }
+    }
+
+    let dev_um = match class.position {
+        .InternalH | .ExternalH => 0.0,
+        .InternalG => iso3_r40_round_um(15.0 + 11.0 * pitch_mm),
+        .ExternalG => -iso3_r40_round_um(15.0 + 11.0 * pitch_mm),
+        .ExternalF => {
+            if pitch_mm < 0.3 {
+                fail ThreadError { message: "ISO 965-1 Position 'f' ist erst ab Steigung P >= 0.3 mm definiert" }
+            }
+            -iso3_r40_round_um(30.0 + 11.0 * pitch_mm)
+        }
+        .ExternalE => {
+            if pitch_mm < 0.5 {
+                fail ThreadError { message: "ISO 965-1 Position 'e' ist erst ab Steigung P >= 0.5 mm definiert" }
+            }
+            -iso3_r40_round_um(50.0 + 11.0 * pitch_mm)
+        }
+    }
+
+    let d_geom = iso965_diameter_step_geom_mean(nominal_dia_mm)
+    let td2_6_raw = 90.0 * std.f64.pow(pitch_mm, 0.4) * std.f64.pow(d_geom, 0.1)
+    let .Some(td2_6_step) = iso3_r40_nearest_step(td2_6_raw) else {
+        fail ThreadError { message: "ISO 965-1 Flankendurchmesser-Toleranz nicht berechenbar" }
+    }
+    let pitch_extra: i32 = match class.position.side() { .External => 0i32, .Internal => 5i32 }
+    let pitch_tol_um = iso3_r40_from_step(td2_6_step + 4i32 * (class.pitch_grade.to_i32() - 6i32) + pitch_extra)
+
+    let crest_6_raw = match class.position.side() {
+        .Internal => {
+            if pitch_mm < 1.0 {
+                433.0 * pitch_mm - 190.0 * std.f64.pow(pitch_mm, 1.22)
+            } else {
+                230.0 * std.f64.pow(pitch_mm, 0.7)
+            }
+        }
+        .External => 180.0 * std.f64.pow(pitch_mm, 2.0 / 3.0) - 3.15 / pitch_mm.sqrt(),
+    }
+    let .Some(crest_6_step) = iso3_r40_nearest_step(crest_6_raw) else {
+        fail ThreadError { message: "ISO 965-1 Kerndurchmesser-/Aussendurchmesser-Toleranz nicht berechenbar" }
+    }
+    let crest_tol_um = iso3_r40_from_step(crest_6_step + 4i32 * (class.crest_grade.to_i32() - 6i32))
+
+    let h_tri = 0.8660254037844386 * pitch_mm
+    let d2_nom = nominal_dia_mm - 0.75 * h_tri
+    let d1_nom = nominal_dia_mm - 1.25 * h_tri
+    let d3_nom = nominal_dia_mm - (17.0 / 12.0) * h_tri
+
+    let dev_mm = dev_um * 1e-3
+    let pitch_tol_mm = pitch_tol_um * 1e-3
+    let crest_tol_mm = crest_tol_um * 1e-3
+
+    let (major_min, major_max, pitch_min, pitch_max, minor_min, minor_max, tap_drill) =
+        match class.position.side() {
+            .External => {
+                let d_max = nominal_dia_mm + dev_mm
+                let d_min = d_max - crest_tol_mm
+                let d2_max = d2_nom + dev_mm
+                let d2_min = d2_max - pitch_tol_mm
+                let d3_max = d3_nom + dev_mm
+                let d3_min = d3_max - pitch_tol_mm - (h_tri / 6.0)
+                (d_min, Option<f64>.Some(d_max), d2_min, d2_max, d3_min, d3_max, Option<f64>.None)
+            }
+            .Internal => {
+                let d_min = nominal_dia_mm + dev_mm
+                let d2_min = d2_nom + dev_mm
+                let d2_max = d2_min + pitch_tol_mm
+                let d1_min = d1_nom + dev_mm
+                let d1_max = d1_min + crest_tol_mm
+                let drill_target = d1_min + 0.35 * crest_tol_mm
+                let drill_05 = (drill_target * 20.0).round() / 20.0
+                let drill_clamped = std.f64.clamp(drill_05, d1_min, d1_max)
+                (d_min, Option<f64>.None, d2_min, d2_max, d1_min, d1_max, Option<f64>.Some(drill_clamped))
+            }
+        }
+
+    if !minor_min.is_finite() || !pitch_min.is_finite() || !major_min.is_finite()
+        || minor_min <= 0.0 || pitch_min <= minor_min || major_min <= pitch_min
+    {
+        fail ThreadError { message: "Physikalisch unzulaessiges ISO-965-1-Gewindeprofil (Kerndurchmesser <= 0 oder invertiert)" }
+    }
+
+    let class_code = class.code()
+    let d_s = cad_core.sha256.fmt_f64_fixed(nominal_dia_mm, 2u64)
+    let p_s = cad_core.sha256.fmt_f64_fixed(pitch_mm, 2u64)
+    Iso965ThreadLimits {
+        designation: "M${d_s}x${p_s}-${class_code}",
+        nominal_dia_mm,
+        pitch_mm,
+        side: class.position.side(),
+        tolerance_class: class_code,
+        fundamental_deviation_um: dev_um,
+        pitch_tolerance_um: pitch_tol_um,
+        crest_tolerance_um: crest_tol_um,
+        nominal_pitch_dia_mm: d2_nom,
+        major_min_mm: major_min,
+        major_max_mm: major_max,
+        pitch_min_mm: pitch_min,
+        pitch_max_mm: pitch_max,
+        minor_min_mm: minor_min,
+        minor_max_mm: minor_max,
+        tap_drill_recommended_mm: tap_drill,
+    }
+}
+
+fn split_whitespace_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Parses metric ISO 965-1 thread callouts: `"M10-6g"`, `"M10-6g LH"`, `"M 10 x 1.5 - 6g LH"`, `"M10 6g LH"`.
+pub fn parse_iso965_thread_limits(designation: str) -> Iso965ThreadLimits fails { ThreadError } {
+    let raw = designation.trim()
+    if raw.is_empty() {
+        fail ThreadError { message: "Leere Gewindebezeichnung" }
+    }
+    let cleaned = raw.replace("×", "x").replace("*", "x").replace(",", ".")
+    let hyphen_segs = cleaned.split("-")
+    let base_buf = std.bytes.Bytes.new()
+    let base_count = 0u64
+    let class_opt: Option<Iso965ToleranceClass> = .None
+    let seg_idx = 0u64
+
+    for seg in hyphen_segs {
+        let trimmed = seg.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let words = split_whitespace_tokens(trimmed)
+        if seg_idx == 0u64 {
+            for w in words {
+                if eq_ascii_ci(w, "LH") || eq_ascii_ci(w, "RH") {
+                    continue
+                }
+                if class_opt.is_none() && base_count > 0u64 {
+                    if Iso965ToleranceClass.parse(w) is .Some(cls) {
+                        class_opt = .Some(cls)
+                        continue
+                    }
+                }
+                base_buf.push_str(w)
+                base_count = base_count + 1u64
+            }
+        } else {
+            for w in words {
+                if eq_ascii_ci(w, "LH") || eq_ascii_ci(w, "RH") {
+                    continue
+                }
+                if class_opt.is_none() {
+                    if Iso965ToleranceClass.parse(w) is .Some(cls) {
+                        class_opt = .Some(cls)
+                    }
+                }
+            }
+        }
+        seg_idx = seg_idx + 1u64
+    }
+
+    let base_part = base_buf.into_str_lossy()
+    let .Some(cls) = class_opt else {
+        fail ThreadError { message: "Keine gueltige ISO 965-1 Toleranzklasse in '${raw}' gefunden" }
+    }
+    let base_upper = to_ascii_upper(base_part)
+    if !base_upper.starts_with("M") {
+        fail ThreadError { message: "ISO 965-1 erfordert metrisches M-Gewinde, erhalten: '${raw}'" }
+    }
+    let rest: str = base_upper[1u64..base_upper.len()]
+    let (d_mm, p_mm) = match split_once_str(rest, "X") {
+        .Some((d_s, p_s)) => {
+            let .Some(d) = try_parse_f64(d_s) else {
+                fail ThreadError { message: "Ungueltiger Nenndurchmesser in '${raw}'" }
+            }
+            let .Some(p) = try_parse_f64(p_s) else {
+                fail ThreadError { message: "Ungueltige Steigung in '${raw}'" }
+            }
+            (d, p)
+        }
+        .None => {
+            let .Some(sp) = lookup_thread_spec(base_upper) else {
+                fail ThreadError { message: "Regelgewinde '${base_part}' nicht in ISO 261/DIN 13 Tabelle gefunden" }
+            }
+            (sp.nominal_dia_mm, sp.pitch_mm)
+        }
+    }
+    compute_iso965_thread_limits(d_mm, p_mm, cls)?
+}
+
+/// Checks mating flank, major, and minor clearance between an external and internal ISO 965-1 thread pair.
+pub fn check_iso965_thread_fit(
+    external_designation: str,
+    internal_designation: str,
+) -> Iso965ThreadFitReport fails { ThreadError } {
+    let ext = parse_iso965_thread_limits(external_designation)?
+    let int = parse_iso965_thread_limits(internal_designation)?
+    if ext.side != .External {
+        fail ThreadError { message: "Erster Operand '${external_designation}' ist kein Aussengewinde" }
+    }
+    if int.side != .Internal {
+        fail ThreadError { message: "Zweiter Operand '${internal_designation}' ist kein Innengewinde" }
+    }
+    if (ext.nominal_dia_mm - int.nominal_dia_mm).abs() > 1e-4
+        || (ext.pitch_mm - int.pitch_mm).abs() > 1e-4
+    {
+        fail ThreadError { message: "Gewindepaarung inkompatibel (Durchmesser oder Steigung weicht ab)" }
+    }
+    let ext_major_max = ext.major_max_mm ?? ext.major_min_mm
+    let min_pitch_clearance_um = (int.pitch_min_mm - ext.pitch_max_mm) * 1000.0
+    let max_pitch_clearance_um = (int.pitch_max_mm - ext.pitch_min_mm) * 1000.0
+    let min_major_clearance_um = (int.major_min_mm - ext_major_max) * 1000.0
+    let min_minor_clearance_um = (int.minor_min_mm - ext.minor_max_mm) * 1000.0
+    let interference_free = min_pitch_clearance_um >= -1e-6
+        && min_major_clearance_um >= -1e-6
+        && min_minor_clearance_um >= -1e-6
+    let verdict = if interference_free { "PASS (spielfrei montierbar)" } else { "FAIL (Uebermass / Klemmen)" }
+    let min_p_s = cad_core.sha256.fmt_f64_fixed(min_pitch_clearance_um, 1u64)
+    let max_p_s = cad_core.sha256.fmt_f64_fixed(max_pitch_clearance_um, 1u64)
+    let summary_de = "ISO 965-1 Paarung ${ext.designation} / ${int.designation}: Flankenspiel ${min_p_s}..${max_p_s} um (${verdict})"
+    Iso965ThreadFitReport {
+        external: ext,
+        internal: int,
+        min_pitch_clearance_um,
+        max_pitch_clearance_um,
+        min_major_clearance_um,
+        min_minor_clearance_um,
+        interference_free,
+        summary_de,
+    }
+}
+
+/// Finds the closest `IsoThreadSpec` whose internal core-drill diameter matches `dia_mm`
+/// within `±tol_mm`. Ties (within `1e-4 mm`) prefer metric coarse over fine and ISO 228 pipe threads.
+pub fn match_internal_core_diameter(dia_mm: f64, tol_mm: f64) -> Option<IsoThreadSpec> {
+    if !dia_mm.is_finite() || !tol_mm.is_finite() || dia_mm <= 0.0 || tol_mm < 0.0 {
+        return .None
+    }
+    let specs = iso_thread_specs()
+    let has_best = false
+    let best_idx = 0u64
+    let best_err = 0.0
+    let idx = 0u64
+    while idx < specs.len() {
+        let err = (specs[idx].core_drill_mm - dia_mm).abs()
+        if err <= tol_mm + 1e-9 {
+            let replace = if !has_best {
+                true
+            } else {
+                err + 1e-4 < best_err || ((err - best_err).abs() <= 1e-4 && idx < best_idx)
+            }
+            if replace {
+                has_best = true
+                best_idx = idx
+                best_err = err
+            }
+        }
+        idx += 1u64
+    }
+    if has_best {
+        .Some(specs[best_idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Finds the closest `IsoThreadSpec` whose external nominal diameter matches `dia_mm`
+/// within `±tol_mm`. Ties prefer standard coarse threads.
+pub fn match_external_nominal_diameter(dia_mm: f64, tol_mm: f64) -> Option<IsoThreadSpec> {
+    if !dia_mm.is_finite() || !tol_mm.is_finite() || dia_mm <= 0.0 || tol_mm < 0.0 {
+        return .None
+    }
+    let specs = iso_thread_specs()
+    let has_best = false
+    let best_idx = 0u64
+    let best_err = 0.0
+    let idx = 0u64
+    while idx < specs.len() {
+        let err = (specs[idx].nominal_dia_mm - dia_mm).abs()
+        if err <= tol_mm + 1e-9 {
+            let replace = if !has_best {
+                true
+            } else {
+                err + 1e-4 < best_err || ((err - best_err).abs() <= 1e-4 && idx < best_idx)
+            }
+            if replace {
+                has_best = true
+                best_idx = idx
+                best_err = err
+            }
+        }
+        idx += 1u64
+    }
+    if has_best {
+        .Some(specs[best_idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// DIN 82 standardized knurling patterns (Rändelformen).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum KnurlPattern {
+    StraightRAA,
+    DiamondRGE,
+    LeftRBL,
+    RightRBR,
+}
+
+/// DIN 82 standardized knurling pitches `t` in mm.
+pub const DIN82_PITCHES_MM: [f64; 6] = [0.5, 0.6, 0.8, 1.0, 1.2, 1.6]
+
+pub fn KnurlPattern.all() -> [KnurlPattern; 4] {
+    [
+        KnurlPattern.StraightRAA,
+        KnurlPattern.DiamondRGE,
+        KnurlPattern.LeftRBL,
+        KnurlPattern.RightRBR,
+    ]
+}
+
+pub fn KnurlPattern.code(k: KnurlPattern) -> str {
+    match k {
+        KnurlPattern.StraightRAA => "RAA",
+        KnurlPattern.DiamondRGE => "RGE",
+        KnurlPattern.LeftRBL => "RBL",
+        KnurlPattern.RightRBR => "RBR",
+    }
+}
+
+pub fn KnurlPattern.from_code(code: str) -> Option<KnurlPattern> {
+    let t = code.trim()
+    let bytes = std.bytes.of_str(t)
+    let up: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            up.push(b - 32u8)
+        } else {
+            up.push(b)
+        }
+        i += 1u64
+    }
+    let key = std.bytes.Bytes.from_vec(move up).into_str_lossy()
+    if key == "RAA" || key == "STRAIGHT" || key == "PARALLEL" {
+        return .Some(KnurlPattern.StraightRAA)
+    }
+    if key == "RGE" || key == "DIAMOND" || key == "KREUZ" {
+        return .Some(KnurlPattern.DiamondRGE)
+    }
+    if key == "RBL" || key == "LEFT" || key == "LINKS" {
+        return .Some(KnurlPattern.LeftRBL)
+    }
+    if key == "RBR" || key == "RIGHT" || key == "RECHTS" {
+        return .Some(KnurlPattern.RightRBR)
+    }
+    .None
+}
+
+pub fn KnurlPattern.label_de(k: KnurlPattern) -> str {
+    match k {
+        KnurlPattern.StraightRAA => "RAA – Achsparallel (gerade)",
+        KnurlPattern.DiamondRGE => "RGE – Kreuzrändel (Spitzen erhöht, ±30°)",
+        KnurlPattern.LeftRBL => "RBL – Linksrändel (-30°)",
+        KnurlPattern.RightRBR => "RBR – Rechtsrändel (+30°)",
+    }
+}
+
+pub fn KnurlPattern.to_kernel_code(k: KnurlPattern) -> u8 {
+    match k {
+        KnurlPattern.StraightRAA => 0u8,
+        KnurlPattern.DiamondRGE => 1u8,
+        KnurlPattern.LeftRBL => 2u8,
+        KnurlPattern.RightRBR => 3u8,
+    }
+}
+
+pub fn KnurlPattern.mirrored(k: KnurlPattern) -> KnurlPattern {
+    match k {
+        KnurlPattern.LeftRBL => KnurlPattern.RightRBR,
+        KnurlPattern.RightRBR => KnurlPattern.LeftRBL,
+        KnurlPattern.StraightRAA => KnurlPattern.StraightRAA,
+        KnurlPattern.DiamondRGE => KnurlPattern.DiamondRGE,
+    }
+}
+
+/// Standardized DIN 82 drawing callout string, e.g. `"RGE 0,8 DIN 82"`.
+pub fn KnurlPattern.din82_callout(k: KnurlPattern, pitch_mm: f64) -> str {
+    let p_str = if (pitch_mm * 10.0 - (pitch_mm * 10.0).round()).abs() < 1e-4 {
+        cad_core.sha256.fmt_f64_fixed(pitch_mm, 1u64).replace(".", ",")
+    } else {
+        let s2 = cad_core.sha256.fmt_f64_fixed(pitch_mm, 2u64)
+        let b = std.bytes.of_str(s2)
+        let end = b.len()
+        while end > 0u64 && b[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        s2[0u64..end].clone().replace(".", ",")
+    }
+    let c = k.code()
+    "${c} ${p_str} DIN 82"
+}

@@ -1,0 +1,294 @@
+namespace cad_core.job
+
+// Cooperative cancellation, post-mesh resource ceilings, and linearizable global fuel accounting
+// with compile-time linear `ReservedSubtaskBudget` enforcement (zero leaked reservations!).
+
+const U64_MAX: u64 = 18446744073709551615u64
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > U64_MAX - a { U64_MAX } else { a + b }
+}
+
+fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > U64_MAX - a { .None } else { .Some(a + b) }
+}
+
+/// Reason a long-running engineering computation stopped early.
+@derive(Copy, std.Eq, std.Json)
+pub enum JobError {
+    Cancelled,
+    DeadlineExceeded,
+    ResourceBudgetExceeded,
+    OutOfFuel,
+}
+
+pub fn JobError.message_de(e: JobError) -> str {
+    match e {
+        .Cancelled => "Berechnung wurde durch Benutzer abgebrochen",
+        .DeadlineExceeded => "Zeitlimit der Berechnung ueberschritten",
+        .ResourceBudgetExceeded => "Ressourcenbudget (DOFs / Speicher) der Berechnung ueberschritten",
+        .OutOfFuel => "Deterministisches Arbeitsbudget (Fuel) der Berechnung erschoepft",
+    }
+}
+
+/// Jointly synchronized fuel accounting pair `(spent, reserved)` guaranteeing linearizability:
+/// `spent + reserved <= limit` across concurrent workers with zero double-counting spikes.
+@derive(Copy, std.Eq)
+pub struct FuelCounters {
+    pub spent: u64,
+    pub reserved: u64,
+}
+
+pub fn FuelCounters.zero() -> FuelCounters {
+    FuelCounters { spent: 0u64, reserved: 0u64 }
+}
+
+/// Thread-safe mutex-protected fuel state.
+pub linear struct FuelState {
+    inner: std.sync.Mutex<FuelCounters>,
+}
+
+pub fn FuelState.new() -> FuelState {
+    FuelState { inner: std.sync.Mutex.new(FuelCounters.zero()) }
+}
+
+pub fn FuelState.close(move fs: FuelState) -> FuelCounters {
+    let FuelState { inner } = move fs
+    std.sync.Mutex.into_inner(move inner)
+}
+
+pub fn FuelState.set_spent(fs: FuelState, spent: u64) {
+    fs.inner.with { mut c => c.spent = spent }
+}
+
+pub fn FuelState.load_spent(fs: FuelState) -> u64 {
+    fs.inner.with { mut c => c.spent }
+}
+
+pub fn FuelState.load_reserved(fs: FuelState) -> u64 {
+    fs.inner.with { mut c => c.reserved }
+}
+
+pub fn FuelState.load_committed(fs: FuelState) -> u64 {
+    fs.inner.with { mut c => sat_add_u64(c.spent, c.reserved) }
+}
+
+pub fn FuelState.consume_checked(fs: FuelState, units: u64, limit: Option<u64>) -> u64 fails { JobError } {
+    let res: Result<u64, JobError> = fs.inner.with { mut c =>
+        let next_spent = sat_add_u64(c.spent, units)
+        let committed = sat_add_u64(next_spent, c.reserved)
+        c.spent = next_spent
+        if limit is .Some(lim) {
+            if committed > lim {
+                Result.Err(JobError.OutOfFuel)
+            } else {
+                Result.Ok(next_spent)
+            }
+        } else {
+            Result.Ok(next_spent)
+        }
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn FuelState.reserve_checked(fs: FuelState, requested: u64, limit: Option<u64>) fails { JobError } {
+    let ok: bool = fs.inner.with { mut c =>
+        if limit is .Some(lim) {
+            let .Some(s1) = checked_add_u64(c.spent, c.reserved) else { return false }
+            let .Some(committed) = checked_add_u64(s1, requested) else { return false }
+            if committed > lim {
+                return false
+            }
+        }
+        c.reserved = sat_add_u64(c.reserved, requested)
+        true
+    }
+    if !ok {
+        fail JobError.OutOfFuel
+    }
+}
+
+pub fn FuelState.settle_reservation(fs: FuelState, actual_spent: u64, reserved_units: u64) {
+    fs.inner.with { mut c =>
+        c.reserved = sat_sub_u64(c.reserved, reserved_units)
+        c.spent = sat_add_u64(c.spent, actual_spent)
+    }
+}
+
+/// Shared execution context for solvers, meshers, and optimization loops.
+pub linear struct JobContext {
+    cancelled: std.sync.Atomic<u64>,
+    progress_permille: std.sync.Atomic<u64>,
+    pub max_dofs: Option<u64>,
+    pub memory_budget_bytes: Option<u64>,
+    pub fuel_limit: Option<u64>,
+    pub fuel_state: FuelState,
+}
+
+pub fn JobContext.close(move ctx: JobContext) -> FuelCounters {
+    let JobContext { fuel_state, .. } = move ctx
+    fuel_state.close()
+}
+
+pub fn JobContext.new() -> JobContext {
+    JobContext {
+        cancelled: std.sync.Atomic.new(0u64),
+        progress_permille: std.sync.Atomic.new(0u64),
+        max_dofs: .None,
+        memory_budget_bytes: .None,
+        fuel_limit: .None,
+        fuel_state: FuelState.new(),
+    }
+}
+
+pub fn JobContext.with_fuel_limit(limit: u64) -> JobContext {
+    JobContext {
+        cancelled: std.sync.Atomic.new(0u64),
+        progress_permille: std.sync.Atomic.new(0u64),
+        max_dofs: .None,
+        memory_budget_bytes: .None,
+        fuel_limit: .Some(limit),
+        fuel_state: FuelState.new(),
+    }
+}
+
+pub fn JobContext.with_resource_limits(
+    max_dofs: Option<u64>,
+    memory_budget_bytes: Option<u64>,
+    fuel_limit: Option<u64>,
+) -> JobContext {
+    JobContext {
+        cancelled: std.sync.Atomic.new(0u64),
+        progress_permille: std.sync.Atomic.new(0u64),
+        max_dofs,
+        memory_budget_bytes,
+        fuel_limit,
+        fuel_state: FuelState.new(),
+    }
+}
+
+pub fn JobContext.cancel(ctx: JobContext) {
+    ctx.cancelled.store(1u64, .Release)
+}
+
+pub fn JobContext.is_cancelled(ctx: JobContext) -> bool {
+    ctx.cancelled.load(.Acquire) != 0u64
+}
+
+pub fn JobContext.check(ctx: JobContext) fails { JobError } {
+    if ctx.is_cancelled() {
+        fail JobError.Cancelled
+    }
+    if ctx.fuel_limit is .Some(lim) {
+        if ctx.fuel_state.load_committed() > lim {
+            fail JobError.OutOfFuel
+        }
+    }
+}
+
+pub fn JobContext.check_mesh_budget(
+    ctx: JobContext,
+    actual_dofs: u64,
+    estimated_solver_bytes: u64,
+) fails { JobError } {
+    if ctx.max_dofs is .Some(limit_dofs) {
+        if actual_dofs > limit_dofs {
+            fail JobError.ResourceBudgetExceeded
+        }
+    }
+    if ctx.memory_budget_bytes is .Some(limit_bytes) {
+        if estimated_solver_bytes > limit_bytes {
+            fail JobError.ResourceBudgetExceeded
+        }
+    }
+}
+
+pub fn JobContext.consume_fuel(ctx: JobContext, units: u64) fails { JobError } {
+    if ctx.is_cancelled() {
+        fail JobError.Cancelled
+    }
+    let _ = ctx.fuel_state.consume_checked(units, ctx.fuel_limit)?
+}
+
+pub fn JobContext.fuel_spent(ctx: JobContext) -> u64 {
+    ctx.fuel_state.load_spent()
+}
+
+pub fn JobContext.fuel_reserved(ctx: JobContext) -> u64 {
+    ctx.fuel_state.load_reserved()
+}
+
+pub fn JobContext.set_progress(ctx: JobContext, fraction: f64) {
+    let clamped = if fraction.is_finite() {
+        std.f64.clamp(fraction, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let permille = (clamped * 1000.0).round().to_u64()
+    let bounded = if permille > 1000u64 { 1000u64 } else { permille }
+    ctx.progress_permille.store(bounded, .Release)
+}
+
+pub fn JobContext.progress_fraction(ctx: JobContext) -> f64 {
+    let p = ctx.progress_permille.load(.Acquire)
+    let bounded = if p > 1000u64 { 1000u64 } else { p }
+    bounded.to_f64() / 1000.0
+}
+
+/// Creates an isolated child `JobContext` with its own deterministic fuel ceiling.
+pub fn JobContext.subtask_budget(ctx: JobContext, subtask_fuel_limit: u64) -> JobContext {
+    let child = JobContext.with_resource_limits(
+        ctx.max_dofs,
+        ctx.memory_budget_bytes,
+        .Some(subtask_fuel_limit),
+    )
+    if ctx.is_cancelled() {
+        child.cancel()
+    }
+    child
+}
+
+pub fn JobContext.merge_subtask_fuel(ctx: JobContext, subtask: JobContext) fails { JobError } {
+    ctx.consume_fuel(subtask.fuel_spent())?
+}
+
+/// Compile-time linear handle for an upfront-reserved parallel subtask budget.
+///
+/// Because `ReservedSubtaskBudget` is `linear`, Blood's compiler statically proves at compile time
+/// that EVERY reserved budget is explicitly settled via `settle(move b, parent)` — it is
+/// impossible to forget or leak a fuel reservation!
+pub linear struct ReservedSubtaskBudget {
+    pub child: JobContext,
+    pub reserved_units: u64,
+}
+
+/// Atomically reserves `requested_limit` fuel units upfront from `parent` BEFORE launching a subtask.
+pub fn reserve_subtask_budget(
+    parent: JobContext,
+    requested_limit: u64,
+) -> ReservedSubtaskBudget fails { JobError } {
+    parent.check()?
+    parent.fuel_state.reserve_checked(requested_limit, parent.fuel_limit)?
+    ReservedSubtaskBudget {
+        child: parent.subtask_budget(requested_limit),
+        reserved_units: requested_limit,
+    }
+}
+
+/// Atomically charges actual subtask work (`min(child.fuel_spent(), reserved_units)`) into
+/// `parent` and refunds all unused reserved units in a single critical section.
+pub fn ReservedSubtaskBudget.settle(move b: ReservedSubtaskBudget, parent: JobContext) -> u64 {
+    let ReservedSubtaskBudget { child, reserved_units } = move b
+    let spent = child.fuel_spent()
+    let _ = child.close()
+    let actual_spent = if spent < reserved_units { spent } else { reserved_units }
+    parent.fuel_state.settle_reservation(actual_spent, reserved_units)
+    actual_spent
+}

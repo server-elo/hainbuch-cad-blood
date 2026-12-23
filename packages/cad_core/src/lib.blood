@@ -1,0 +1,5 @@
+namespace cad_core
+
+pub fn version() -> str {
+    "0.1.0-phase1"
+}

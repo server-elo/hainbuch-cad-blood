@@ -1,0 +1,803 @@
+namespace cad_core.workholding
+
+// Multi-Fidelity Precision Workholding Optimization Engine.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/workholding.rs`):
+// - Stage 1: Deterministic 144-candidate parametric grid + radial/chordal ligament & mass screening
+// - Stage 2: Uncertainty-aware DIN 6386 clamping + 4-corner worst-case (+10K/-15K thermal x ±5% draw)
+// - Stage 3: Exact solid mass/inertia + radial wall geometry + full 12-node EngineeringEvidenceGraph
+//   + Stage-3 multi-corner worst-case re-evaluation + true non-dominated 4-objective Pareto frontier!
+
+/// Explicit engineering requirements for a precision workholding system optimization study.
+@derive(std.Json)
+pub struct WorkholdingRequirements {
+    pub operating_rpm: cad_core.engineering.Rpm,
+    pub manufacturer_max_rpm: cad_core.engineering.Rpm,
+    pub max_runout_um: f64,
+    pub min_clamping_force_kn: f64,
+    pub min_wall_thickness_mm: cad_core.engineering.LengthMm,
+    pub max_mass_kg: f64,
+    pub workpiece_od: cad_core.engineering.LengthMm,
+    pub workpiece_id: cad_core.engineering.LengthMm,
+    pub cutting_torque: cad_core.engineering.TorqueNm,
+    pub delta_temp_k: cad_core.engineering.TemperatureDeltaK,
+    pub chuck_material: cad_core.materials.MaterialKind,
+    pub workpiece_material: cad_core.materials.MaterialKind,
+    pub workpiece_friction_mu: f64,
+    pub friction_uncertainty_pct: f64,
+    pub bearing_stiffness_n_mm: f64,
+    pub max_brep_finalists: u64,
+    pub manufacturer_spec: Option<cad_core.engineering.ManufacturerSpecBinding>,
+}
+
+pub fn WorkholdingRequirements.default() -> WorkholdingRequirements {
+    WorkholdingRequirements {
+        operating_rpm: cad_core.engineering.Rpm.new(8_000.0),
+        manufacturer_max_rpm: cad_core.engineering.Rpm.new(10_000.0),
+        max_runout_um: 14.0,
+        min_clamping_force_kn: 25.0,
+        min_wall_thickness_mm: cad_core.engineering.LengthMm.new(2.5),
+        max_mass_kg: 4.5,
+        workpiece_od: cad_core.engineering.LengthMm.new(40.0),
+        workpiece_id: cad_core.engineering.LengthMm.new(20.0),
+        cutting_torque: cad_core.engineering.TorqueNm.new(100.0),
+        delta_temp_k: cad_core.engineering.TemperatureDeltaK.new(20.0),
+        chuck_material: cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        workpiece_material: cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        workpiece_friction_mu: 0.22,
+        friction_uncertainty_pct: 15.0,
+        bearing_stiffness_n_mm: 240_000.0,
+        max_brep_finalists: 3u64,
+        manufacturer_spec: Option<cad_core.engineering.ManufacturerSpecBinding>.None,
+    }
+}
+
+/// Parametric geometry & actuation specification of a workholding chuck body candidate.
+@derive(std.Json)
+pub struct WorkholdingCandidateParams {
+    pub candidate_id: str,
+    pub outer_diameter_mm: f64,
+    pub body_length_mm: f64,
+    pub bore_diameter_mm: f64,
+    pub wedge_angle_deg: f64,
+    pub axial_draw_force_kn: f64,
+    pub overhang_mm: f64,
+    pub bolt_circle_dia_mm: f64,
+    pub bolt_circle_hole_count: u64,
+    pub bolt_hole_dia_mm: f64,
+}
+
+/// High-fidelity verified finalist from Stage 3 with full `EngineeringEvidenceGraph` provenance.
+@derive(std.Json)
+pub struct WorkholdingFinalist {
+    pub rank: u64,
+    pub params: WorkholdingCandidateParams,
+    pub pareto_score: f64,
+    pub is_pareto_optimal: bool,
+    pub exact_mass_kg: f64,
+    pub radial_clamping_force_kn: f64,
+    pub conservative_grip_sf: f64,
+    pub worst_case_grip_sf: f64,
+    pub worst_case_crush_sf: f64,
+    pub worst_case_corner_label: str,
+    pub robustness_margin: f64,
+    pub crush_sf: f64,
+    pub min_wall_thickness_mm: f64,
+    pub p9973_tir_um: f64,
+    pub overall_verdict: cad_core.engineering.VerificationVerdict,
+    pub release_allowed: bool,
+    pub evidence_graph: cad_core.evidence.EngineeringEvidenceGraph,
+}
+
+/// Complete multi-fidelity precision workholding optimization report.
+@derive(std.Json)
+pub struct WorkholdingOptimizationReport {
+    pub requirements: WorkholdingRequirements,
+    pub stage1_generated: u64,
+    pub stage1_passed_geometry: u64,
+    pub stage2_passed_physics: u64,
+    pub stage3_brep_evaluated: u64,
+    pub stage3_verified_count: u64,
+    pub best_candidate_id: Option<str>,
+    pub pareto_frontier_ids: Vec<str>,
+    pub finalists: Vec<WorkholdingFinalist>,
+    pub documented_limitations: Vec<str>,
+    pub summary_de: str,
+}
+
+/// Validation error returned when optimization requirements are physically invalid.
+@derive(std.Eq, std.Json)
+pub struct WorkholdingError {
+    pub message: str,
+}
+
+struct MultiCornerWorstCase {
+    min_grip_sf: f64,
+    min_crush_sf: f64,
+    all_windows_valid: bool,
+    governing_corner: str,
+}
+
+fn evaluate_multicorner_worst_case(
+    base_cfg: cad_core.clamping.ClampingSystemConfig,
+) -> Option<MultiCornerWorstCase> {
+    let labels = [
+        "+10K Spindelspitze / -5% Zugkraft",
+        "-15K KSS-Abkuehlung / -5% Zugkraft",
+        "+10K Spindelspitze / +5% Druckspitze",
+        "-15K KSS-Abkuehlung / +5% Druckspitze",
+    ]
+    let draw_scales: [f64; 4] = [0.95, 0.95, 1.05, 1.05]
+    let dt_shifts: [f64; 4] = [10.0, -15.0, 10.0, -15.0]
+
+    let min_grip_sf = std.f64.INFINITY
+    let min_crush_sf = std.f64.INFINITY
+    let all_windows_valid = true
+    let governing_corner = ""
+
+    let ci = 0u64
+    while ci < 4u64 {
+        let cfg = base_cfg.clone()
+        cfg.axial_draw_force_n *= draw_scales[ci]
+        cfg.delta_temp_c += dt_shifts[ci]
+        let rep = try {
+            cad_core.clamping.analyze_clamping_system(cfg)?
+        } catch {
+            cad_core.clamping.ClampingError { .. } => return Option<MultiCornerWorstCase>.None,
+        }
+        if !rep.operating_envelope.has_valid_window {
+            all_windows_valid = false
+        }
+        let gsf = rep.operating_point.conservative_grip_safety_factor
+        let csf = rep.operating_point.crush_safety_factor
+        if gsf < min_grip_sf {
+            min_grip_sf = gsf
+            governing_corner = labels[ci].clone()
+        }
+        if csf < min_crush_sf {
+            min_crush_sf = csf
+        }
+        ci += 1u64
+    }
+    Option<MultiCornerWorstCase>.Some(MultiCornerWorstCase {
+        min_grip_sf: min_grip_sf,
+        min_crush_sf: min_crush_sf,
+        all_windows_valid: all_windows_valid,
+        governing_corner: governing_corner,
+    })
+}
+
+/// Computes exact analytical solid `EvidenceGeometrySnapshot` for a symmetric chuck body
+/// (outer cylinder − central bore − N symmetric through bolt-circle holes using Steiner's
+/// parallel-axis theorem for the exact 3x3 inertia tensor and exact minimum radial/chordal ligament).
+pub fn build_workholding_geometry_snapshot(
+    params: WorkholdingCandidateParams,
+    material: cad_core.materials.MaterialKind,
+) -> cad_core.evidence.EvidenceGeometrySnapshot {
+    let pi = std.f64.PI
+    let ro = params.outer_diameter_mm * 0.5
+    let ri = params.bore_diameter_mm * 0.5
+    let h = params.body_length_mm
+    let n_holes = params.bolt_circle_hole_count.to_f64()
+    let rh = params.bolt_hole_dia_mm * 0.5
+    let r_bc = params.bolt_circle_dia_mm * 0.5
+
+    let v_outer = pi * ro * ro * h
+    let v_bore = pi * ri * ri * h
+    let v_hole = pi * rh * rh * h
+    let v_net = v_outer - v_bore - n_holes * v_hole
+    let vol = if v_net > 0.0 { v_net } else { 0.0 }
+
+    let area_ends = 2.0 * (pi * (ro * ro - ri * ri) - n_holes * pi * rh * rh)
+    let area_cyls = 2.0 * pi * (ro + ri + n_holes * rh) * h
+    let area = if area_ends + area_cyls > 0.0 { area_ends + area_cyls } else { 0.0 }
+
+    // Exact volume-weighted inertia around CG (0, h/2, 0) along spin axis Y:
+    // Solid cylinder of radius R, height H: I_yy = 0.5 * V * R^2, I_xx = I_zz = V * (R^2 / 4 + H^2 / 12)
+    // Symmetric N >= 3 bolt circle on radius R_bc: sum(x_k^2) = sum(z_k^2) = 0.5 * N * R_bc^2, sum(x_k*z_k) = 0!
+    let iyy_outer = 0.5 * v_outer * ro * ro
+    let iyy_bore = 0.5 * v_bore * ri * ri
+    let iyy_holes = n_holes * v_hole * (0.5 * rh * rh + r_bc * r_bc)
+    let iyy_raw = iyy_outer - iyy_bore - iyy_holes
+    let iyy = if iyy_raw > 1e-6 { iyy_raw } else { 1e-6 }
+
+    let ixx_outer = v_outer * (0.25 * ro * ro + h * h / 12.0)
+    let ixx_bore = v_bore * (0.25 * ri * ri + h * h / 12.0)
+    let ixx_holes = n_holes * v_hole * (0.25 * rh * rh + h * h / 12.0 + 0.5 * r_bc * r_bc)
+    let ixx_raw = ixx_outer - ixx_bore - ixx_holes
+    let ixx = if ixx_raw > 1e-6 { ixx_raw } else { 1e-6 }
+
+    let mass_props = cad_core.materials.MassProperties {
+        volume_mm3: vol,
+        surface_area_mm2: area,
+        center_of_mass: cad_core.materials.Vec3 { x: 0.0, y: 0.5 * h, z: 0.0 },
+        bbox_min: cad_core.materials.Vec3 { x: -ro, y: 0.0, z: -ro },
+        bbox_max: cad_core.materials.Vec3 { x: ro, y: h, z: ro },
+        num_faces: (4u64 + params.bolt_circle_hole_count).to_u32(),
+        num_edges: (6u64 + 2u64 * params.bolt_circle_hole_count).to_u32(),
+        num_solids: 1u32,
+    }
+    let (i1, i2, i3, p1, p2, p3) = if iyy <= ixx {
+        (
+            iyy,
+            ixx,
+            ixx,
+            cad_core.materials.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            cad_core.materials.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            cad_core.materials.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        )
+    } else {
+        (
+            ixx,
+            ixx,
+            iyy,
+            cad_core.materials.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            cad_core.materials.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+            cad_core.materials.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        )
+    }
+    let inertia = cad_core.materials.InertiaTensor {
+        ixx_mm5: ixx,
+        iyy_mm5: iyy,
+        izz_mm5: ixx,
+        ixy_mm5: 0.0,
+        ixz_mm5: 0.0,
+        iyz_mm5: 0.0,
+        i1_mm5: i1,
+        i2_mm5: i2,
+        i3_mm5: i3,
+        p1_dir: p1,
+        p2_dir: p2,
+        p3_dir: p3,
+        valid: vol > 0.0,
+    }
+
+    let outer_lig = 0.5 * (params.outer_diameter_mm - params.bolt_circle_dia_mm) - 0.5 * params.bolt_hole_dia_mm
+    let inner_lig = 0.5 * (params.bolt_circle_dia_mm - params.bore_diameter_mm) - 0.5 * params.bolt_hole_dia_mm
+    let chord_pitch = if params.bolt_circle_hole_count > 1u64 {
+        params.bolt_circle_dia_mm * (pi / n_holes).sin()
+    } else {
+        params.outer_diameter_mm
+    }
+    let hole_lig = chord_pitch - params.bolt_hole_dia_mm
+    let min_lig = outer_lig
+    if inner_lig < min_lig { min_lig = inner_lig }
+    if hole_lig < min_lig { min_lig = hole_lig }
+
+    let fp = std.json.encode(params)
+    cad_core.evidence.EvidenceGeometrySnapshot {
+        part_name: "Hainbuch_Spannfutter_${params.candidate_id}",
+        material: material,
+        geometry_fingerprint: fp,
+        has_solid: vol > 0.0 && min_lig > 0.0,
+        mass_props: mass_props,
+        inertia: inertia,
+        min_wall_mm: min_lig,
+        wall_uncertainty_mm: 0.015,
+        wall_area_coverage_pct: 100.0,
+        wall_sampling_coverage_pct: 100.0,
+        geometry_stale: false,
+        blocked_feature_count: 0u64,
+    }
+}
+
+fn validate_requirements(req: WorkholdingRequirements) fails { WorkholdingError } {
+    if !req.operating_rpm.value.is_finite() || req.operating_rpm.value <= 0.0 {
+        fail WorkholdingError { message: "operating_rpm muss endlich und > 0 sein" }
+    }
+    if !req.manufacturer_max_rpm.value.is_finite() || req.manufacturer_max_rpm.value <= 0.0 {
+        fail WorkholdingError { message: "manufacturer_max_rpm muss endlich und > 0 sein" }
+    }
+    if !req.max_runout_um.is_finite() || req.max_runout_um <= 0.0 {
+        fail WorkholdingError { message: "max_runout_um muss endlich und > 0 sein" }
+    }
+    if !req.min_clamping_force_kn.is_finite() || req.min_clamping_force_kn <= 0.0 {
+        fail WorkholdingError { message: "min_clamping_force_kn muss endlich und > 0 sein" }
+    }
+    if !req.min_wall_thickness_mm.value.is_finite() || req.min_wall_thickness_mm.value <= 0.2 {
+        fail WorkholdingError { message: "min_wall_thickness_mm muss endlich und > 0.2 mm sein" }
+    }
+    if !req.max_mass_kg.is_finite() || req.max_mass_kg <= 0.05 {
+        fail WorkholdingError { message: "max_mass_kg muss endlich und > 0.05 kg sein" }
+    }
+    if !req.workpiece_od.value.is_finite() || req.workpiece_od.value <= 4.0 {
+        fail WorkholdingError { message: "workpiece_od muss endlich und > 4 mm sein" }
+    }
+    if !req.workpiece_id.value.is_finite()
+        || req.workpiece_id.value < 0.0
+        || req.workpiece_id.value >= req.workpiece_od.value - 0.5
+    {
+        fail WorkholdingError { message: "workpiece_id muss in [0, workpiece_od - 0.5 mm) liegen" }
+    }
+    if !req.cutting_torque.value.is_finite() || req.cutting_torque.value < 0.0 {
+        fail WorkholdingError { message: "cutting_torque muss endlich und >= 0 sein" }
+    }
+    if !req.delta_temp_k.value.is_finite() || req.delta_temp_k.value.abs() > 250.0 {
+        fail WorkholdingError { message: "delta_temp_k muss endlich und in [-250, +250] K liegen" }
+    }
+    if !req.workpiece_friction_mu.is_finite()
+        || req.workpiece_friction_mu < 0.01
+        || req.workpiece_friction_mu > 1.2
+    {
+        fail WorkholdingError { message: "workpiece_friction_mu muss endlich und in [0.01, 1.2] liegen" }
+    }
+    if !req.friction_uncertainty_pct.is_finite()
+        || req.friction_uncertainty_pct < 0.0
+        || req.friction_uncertainty_pct >= 80.0
+    {
+        fail WorkholdingError { message: "friction_uncertainty_pct muss endlich und in [0, 80)% liegen" }
+    }
+    if !req.bearing_stiffness_n_mm.is_finite() || req.bearing_stiffness_n_mm <= 0.0 {
+        fail WorkholdingError { message: "bearing_stiffness_n_mm muss endlich und > 0 sein" }
+    }
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn pad_cand_id(n: u64) -> str {
+    if n < 10u64 {
+        "C00${n}"
+    } else if n < 100u64 {
+        "C0${n}"
+    } else {
+        "C${n}"
+    }
+}
+
+struct Stage1Item {
+    params: WorkholdingCandidateParams,
+    est_mass_kg: f64,
+    min_lig: f64,
+}
+
+struct Stage2Item {
+    params: WorkholdingCandidateParams,
+    score: f64,
+}
+
+fn sort_stage2_desc(mut items: Vec<Stage2Item>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].score < key.score {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+fn finalist_better(a: WorkholdingFinalist, b: WorkholdingFinalist) -> bool {
+    if a.release_allowed != b.release_allowed {
+        return a.release_allowed
+    }
+    if a.is_pareto_optimal != b.is_pareto_optimal {
+        return a.is_pareto_optimal
+    }
+    a.pareto_score > b.pareto_score
+}
+
+fn sort_finalists_best_first(mut items: Vec<WorkholdingFinalist>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && finalist_better(key, items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+/// Runs the 3-stage multi-fidelity precision workholding optimization funnel and returns
+/// Evidence-Graph-backed true 4-objective Pareto finalists.
+pub fn optimize_workholding_system(
+    req: WorkholdingRequirements,
+) -> WorkholdingOptimizationReport fails { WorkholdingError } {
+    validate_requirements(req)?
+
+    let limitations: Vec<str> = Vec.new()
+    limitations.push("Digitale Multi-Fidelity-Vorauswahl ersetzt keine physische Spannkraftmessung (DIN 6386), Wuchtmaschinenpruefung (ISO 21940-11) oder Hersteller-Drehzahlfreigabe.")
+    limitations.push("Finale Kandidaten werden mit Wandstaerkenpruefung, 2-Ebenen-Wuchten, 4-DOF-Campbell, Lamé-Spannkraft und 3D-TIR-Monte-Carlo verifiziert.")
+
+    // Hard safety gate: never optimize above manufacturer speed limit!
+    if req.operating_rpm.value > req.manufacturer_max_rpm.value {
+        let op_s = cad_core.sha256.fmt_f64_fixed(req.operating_rpm.value, 0u64)
+        let mx_s = cad_core.sha256.fmt_f64_fixed(req.manufacturer_max_rpm.value, 0u64)
+        return WorkholdingOptimizationReport {
+            requirements: req.clone(),
+            stage1_generated: 0u64,
+            stage1_passed_geometry: 0u64,
+            stage2_passed_physics: 0u64,
+            stage3_brep_evaluated: 0u64,
+            stage3_verified_count: 0u64,
+            best_candidate_id: Option<str>.None,
+            pareto_frontier_ids: Vec.new(),
+            finalists: Vec.new(),
+            documented_limitations: limitations,
+            summary_de: "ABGELEHNT: Betriebsdrehzahl ${op_s} rpm ueberschreitet Hersteller-Maximaldrehzahl ${mx_s} rpm.",
+        }
+    }
+
+    let pi = std.f64.PI
+    let bore_dia = req.workpiece_od.value + 4.0
+    let bolt_hole_dia = 8.4f64
+    let bolt_count = 6u64
+    let density_kg_mm3 = cad_core.materials.MaterialKind.density_g_cm3(req.chuck_material) * 1e-6
+
+    let od_offsets: [f64; 4] = [34.0, 46.0, 58.0, 72.0]
+    let lengths: [f64; 3] = [42.0, 56.0, 72.0]
+    let wedge_angles: [f64; 3] = [12.0, 15.0, 18.0]
+    let draw_forces_kn: [f64; 4] = [20.0, 32.0, 44.0, 56.0]
+
+    let stage1_generated = 0u64
+    let stage1_survivors: Vec<Stage1Item> = Vec.new()
+
+    let oi = 0u64
+    while oi < 4u64 {
+        let od = bore_dia + od_offsets[oi]
+        let bolt_circle_dia = 0.5 * (od + bore_dia)
+        let li = 0u64
+        while li < 3u64 {
+            let len = lengths[li]
+            let oh_raw = len * 0.85
+            let overhang = if oh_raw > 30.0 { oh_raw } else { 30.0 }
+            let outer_lig = 0.5 * (od - bolt_circle_dia) - 0.5 * bolt_hole_dia
+            let inner_lig = 0.5 * (bolt_circle_dia - bore_dia) - 0.5 * bolt_hole_dia
+            let chord_pitch = bolt_circle_dia * (pi / bolt_count.to_f64()).sin()
+            let hole_lig = chord_pitch - bolt_hole_dia
+            let min_lig = outer_lig
+            if inner_lig < min_lig { min_lig = inner_lig }
+            if hole_lig < min_lig { min_lig = hole_lig }
+
+            let net_area = 0.25 * pi * (od * od - bore_dia * bore_dia)
+                - bolt_count.to_f64() * 0.25 * pi * bolt_hole_dia * bolt_hole_dia
+            let est_raw = net_area * len * density_kg_mm3
+            let est_mass_kg = if est_raw > 0.0 { est_raw } else { 0.0 }
+
+            let wi = 0u64
+            while wi < 3u64 {
+                let wedge = wedge_angles[wi]
+                let fi = 0u64
+                while fi < 4u64 {
+                    let draw_kn = draw_forces_kn[fi]
+                    stage1_generated += 1u64
+                    if min_lig >= req.min_wall_thickness_mm.value + 0.35
+                        && est_mass_kg > 0.05
+                        && est_mass_kg <= req.max_mass_kg * 1.02
+                    {
+                        stage1_survivors.push(Stage1Item {
+                            params: WorkholdingCandidateParams {
+                                candidate_id: pad_cand_id(stage1_generated),
+                                outer_diameter_mm: od,
+                                body_length_mm: len,
+                                bore_diameter_mm: bore_dia,
+                                wedge_angle_deg: wedge,
+                                axial_draw_force_kn: draw_kn,
+                                overhang_mm: overhang,
+                                bolt_circle_dia_mm: bolt_circle_dia,
+                                bolt_circle_hole_count: bolt_count,
+                                bolt_hole_dia_mm: bolt_hole_dia,
+                            },
+                            est_mass_kg: est_mass_kg,
+                            min_lig: min_lig,
+                        })
+                    }
+                    fi += 1u64
+                }
+                wi += 1u64
+            }
+            li += 1u64
+        }
+        oi += 1u64
+    }
+    let stage1_passed_geometry = stage1_survivors.len()
+
+    // Stage 2: Uncertainty-aware analytical multi-physics + 4-corner worst-case screening
+    let stage2_ranked: Vec<Stage2Item> = Vec.new()
+    let max_rpm_a = req.manufacturer_max_rpm.value * 1.25
+    let max_rpm_b = req.operating_rpm.value * 1.5
+    let sweep_max_rpm = if max_rpm_a > max_rpm_b { max_rpm_a } else { max_rpm_b }
+
+    for s1 in stage1_survivors {
+        let ccfg = cad_core.clamping.ClampingSystemConfig.default()
+        ccfg.axial_draw_force_n = s1.params.axial_draw_force_kn * 1_000.0
+        ccfg.cone_half_angle_deg = s1.params.wedge_angle_deg
+        ccfg.operating_rpm = req.operating_rpm.value
+        ccfg.manufacturer_max_rpm = Option<f64>.Some(req.manufacturer_max_rpm.value)
+        ccfg.max_rpm = sweep_max_rpm
+        ccfg.workpiece_od_mm = req.workpiece_od.value
+        ccfg.workpiece_id_mm = req.workpiece_id.value
+        ccfg.workpiece_friction_mu = req.workpiece_friction_mu
+        ccfg.friction_uncertainty_pct = req.friction_uncertainty_pct
+        ccfg.cutting_torque_nm = req.cutting_torque.value
+        ccfg.delta_temp_c = req.delta_temp_k.value
+        ccfg.chuck_material = req.chuck_material
+        ccfg.workpiece_material = req.workpiece_material
+
+        let crep = try {
+            cad_core.clamping.analyze_clamping_system(ccfg)?
+        } catch {
+            cad_core.clamping.ClampingError { .. } => continue,
+        }
+        let radial_kn = crep.operating_point.effective_radial_force_n / 1_000.0
+        if crep.verdict != cad_core.clamping.ClampingVerdict.Pass
+            || !crep.operating_envelope.has_valid_window
+            || radial_kn < req.min_clamping_force_kn
+        {
+            continue
+        }
+
+        let wc = match evaluate_multicorner_worst_case(ccfg) {
+            .Some(w) => w,
+            .None => continue,
+        }
+        let worst_wall_mm = s1.min_lig - 0.15
+        if !wc.all_windows_valid
+            || wc.min_grip_sf < 1.25
+            || wc.min_crush_sf < 1.25
+            || worst_wall_mm < req.min_wall_thickness_mm.value
+        {
+            continue
+        }
+
+        let mass_term = (1.0 - clamp_f64(s1.est_mass_kg / req.max_mass_kg, 0.0, 1.0)) * 30.0
+        let robust_term = (clamp_f64(wc.min_grip_sf - 1.25, 0.0, 2.5) / 2.5) * 20.0
+        let force_term = (clamp_f64(radial_kn / req.min_clamping_force_kn - 1.0, 0.0, 1.5) / 1.5) * 20.0
+        let sf_term = (clamp_f64(crep.operating_point.conservative_grip_safety_factor - 1.5, 0.0, 3.0) / 3.0) * 10.0
+        let wall_term = (clamp_f64(worst_wall_mm / req.min_wall_thickness_mm.value - 1.0, 0.0, 2.0) / 2.0) * 10.0
+        let compact_term = (1.0 - clamp_f64((s1.params.overhang_mm - 30.0) / 60.0, 0.0, 1.0)) * 10.0
+        let score = clamp_f64(mass_term + robust_term + force_term + sf_term + wall_term + compact_term, 0.0, 100.0)
+        stage2_ranked.push(Stage2Item {
+            params: s1.params.clone(),
+            score: score,
+        })
+    }
+    sort_stage2_desc(mut stage2_ranked)
+    let stage2_passed_physics = stage2_ranked.len()
+
+    // Stage 3: Full 12-node Engineering Evidence Graph + Stage-3 multi-corner verification
+    let top_k = if req.max_brep_finalists < 1u64 {
+        1u64
+    } else if req.max_brep_finalists > 6u64 {
+        6u64
+    } else {
+        req.max_brep_finalists
+    }
+    let finalists: Vec<WorkholdingFinalist> = Vec.new()
+    let eval_limit = if stage2_ranked.len() < top_k { stage2_ranked.len() } else { top_k }
+    let ki = 0u64
+    while ki < eval_limit {
+        let cand = stage2_ranked[ki].clone()
+        let snap = build_workholding_geometry_snapshot(cand.params, req.chuck_material)
+        let exact_mass_kg = snap.mass_props.volume_mm3 * density_kg_mm3
+
+        let scenario = cad_core.engineering.EngineeringScenario {
+            operating_rpm: req.operating_rpm,
+            manufacturer_max_rpm: Option<cad_core.engineering.Rpm>.Some(req.manufacturer_max_rpm),
+            manufacturer_spec: req.manufacturer_spec.clone(),
+            delta_temp_k: req.delta_temp_k,
+            axial_draw_force: cad_core.engineering.ForceN.new(cand.params.axial_draw_force_kn * 1_000.0),
+            cone_half_angle_deg: cand.params.wedge_angle_deg,
+            cutting_torque: req.cutting_torque,
+            axial_cutting_force: cad_core.engineering.ForceN.new(2_000.0),
+            workpiece_od: req.workpiece_od,
+            workpiece_id: req.workpiece_id,
+            workpiece_material: req.workpiece_material,
+            workpiece_friction_mu: req.workpiece_friction_mu,
+            friction_uncertainty_pct: req.friction_uncertainty_pct,
+            min_wall: req.min_wall_thickness_mm,
+            overhang: cad_core.engineering.LengthMm.new(cand.params.overhang_mm),
+            bearing_stiffness_n_mm: req.bearing_stiffness_n_mm,
+            target_max_tir_um: req.max_runout_um,
+            spin_axis: cad_core.metrology.BalancingAxis.Y,
+        }
+        let graph = cad_core.evidence.EngineeringEvidenceGraph.build(snap, scenario)
+
+        if !snap.has_solid {
+            graph.release_allowed = false
+            graph.overall_verdict = cad_core.engineering.VerificationVerdict.Fail
+            graph.limiting_factors.push("Stage-3 Geometrie-Rebuild fehlgeschlagen.")
+            cad_core.evidence.EngineeringEvidenceGraph.recompute_certificate(mut graph)
+        }
+
+        let radial_kn = match graph.nodes.lookup_str(cad_core.evidence.NODE_CLAMPING) {
+            .Some(n) => (n.key_metrics.lookup_str("radial_force_n") ?? 0.0) / 1_000.0,
+            .None => 0.0,
+        }
+        let cons_grip_sf = match graph.nodes.lookup_str(cad_core.evidence.NODE_CLAMPING) {
+            .Some(n) => n.key_metrics.lookup_str("conservative_grip_safety_factor") ?? 0.0,
+            .None => 0.0,
+        }
+        let crush_sf = match graph.nodes.lookup_str(cad_core.evidence.NODE_CLAMPING) {
+            .Some(n) => n.key_metrics.lookup_str("crush_safety_factor") ?? 0.0,
+            .None => 0.0,
+        }
+        let min_wall_mm = match graph.nodes.lookup_str(cad_core.evidence.NODE_WALL_THICKNESS) {
+            .Some(n) => n.key_metrics.lookup_str("min_thickness_mm") ?? 0.0,
+            .None => 0.0,
+        }
+        let p9973_tir_um = match graph.nodes.lookup_str(cad_core.evidence.NODE_MONTE_CARLO) {
+            .Some(n) => n.key_metrics.lookup_str("p9973_tir_um") ?? std.f64.INFINITY,
+            .None => std.f64.INFINITY,
+        }
+
+        if !exact_mass_kg.is_finite() || exact_mass_kg <= 0.0 || exact_mass_kg > req.max_mass_kg {
+            graph.release_allowed = false
+            graph.overall_verdict = cad_core.engineering.VerificationVerdict.Fail
+            let ms = cad_core.sha256.fmt_f64_fixed(exact_mass_kg, 3u64)
+            let mx = cad_core.sha256.fmt_f64_fixed(req.max_mass_kg, 3u64)
+            graph.limiting_factors.push("Exakte Masse ${ms} kg > Zielmasse ${mx} kg")
+            cad_core.evidence.EngineeringEvidenceGraph.recompute_certificate(mut graph)
+        }
+        if !radial_kn.is_finite() || radial_kn < req.min_clamping_force_kn {
+            graph.release_allowed = false
+            graph.overall_verdict = cad_core.engineering.VerificationVerdict.Fail
+            let rs = cad_core.sha256.fmt_f64_fixed(radial_kn, 1u64)
+            let rt = cad_core.sha256.fmt_f64_fixed(req.min_clamping_force_kn, 1u64)
+            graph.limiting_factors.push("Spannkraft ${rs} kN < Zielkraft ${rt} kN")
+            cad_core.evidence.EngineeringEvidenceGraph.recompute_certificate(mut graph)
+        }
+
+        // Stage-3 Multi-corner worst-case re-evaluation using exact inferred chuck parameters
+        let stage3_cfg = cad_core.clamping.infer_clamping_config_from_mass_props(snap.mass_props, req.chuck_material)
+        stage3_cfg.axial_draw_force_n = cand.params.axial_draw_force_kn * 1_000.0
+        stage3_cfg.cone_half_angle_deg = cand.params.wedge_angle_deg
+        stage3_cfg.operating_rpm = req.operating_rpm.value
+        stage3_cfg.manufacturer_max_rpm = Option<f64>.Some(req.manufacturer_max_rpm.value)
+        stage3_cfg.max_rpm = sweep_max_rpm
+        stage3_cfg.workpiece_od_mm = req.workpiece_od.value
+        stage3_cfg.workpiece_id_mm = req.workpiece_id.value
+        stage3_cfg.workpiece_friction_mu = req.workpiece_friction_mu
+        stage3_cfg.friction_uncertainty_pct = req.friction_uncertainty_pct
+        stage3_cfg.cutting_torque_nm = req.cutting_torque.value
+        stage3_cfg.axial_cutting_force_n = scenario.axial_cutting_force.value
+        stage3_cfg.delta_temp_c = req.delta_temp_k.value
+        stage3_cfg.chuck_material = req.chuck_material
+        stage3_cfg.workpiece_material = req.workpiece_material
+
+        let wc_grip = 0.0f64
+        let wc_crush = 0.0f64
+        let wc_label = "Stage-3 Worst-Case-Fehler"
+        let wc_ok = false
+        match evaluate_multicorner_worst_case(stage3_cfg) {
+            .Some(wc) => {
+                wc_grip = if wc.min_grip_sf < cons_grip_sf { wc.min_grip_sf } else { cons_grip_sf }
+                wc_crush = if wc.min_crush_sf < crush_sf { wc.min_crush_sf } else { crush_sf }
+                wc_label = wc.governing_corner
+                wc_ok = wc.all_windows_valid
+                    && wc_grip.is_finite()
+                    && wc_crush.is_finite()
+                    && wc_grip >= 1.25
+                    && wc_crush >= 1.25
+            }
+            .None => {}
+        }
+
+        let exact_worst_wall = min_wall_mm - 0.15
+        if !wc_ok || exact_worst_wall < req.min_wall_thickness_mm.value {
+            graph.release_allowed = false
+            graph.overall_verdict = cad_core.engineering.VerificationVerdict.Fail
+            let gs = cad_core.sha256.fmt_f64_fixed(wc_grip, 2u64)
+            let cs = cad_core.sha256.fmt_f64_fixed(wc_crush, 2u64)
+            let ws = cad_core.sha256.fmt_f64_fixed(exact_worst_wall, 2u64)
+            graph.limiting_factors.push(
+                "Stage-3 Worst-Case (${wc_label}): S_grip_min=${gs}, S_crush_min=${cs}, t_min_wc=${ws} mm"
+            )
+            cad_core.evidence.EngineeringEvidenceGraph.recompute_certificate(mut graph)
+        }
+
+        let rob_margin = if wc_grip - 1.25 > 0.0 { wc_grip - 1.25 } else { 0.0 }
+        let ov_fin = graph.overall_verdict
+        let rel_fin = graph.release_allowed
+        finalists.push(WorkholdingFinalist {
+            rank: 0u64,
+            params: cand.params,
+            pareto_score: cand.score,
+            is_pareto_optimal: false,
+            exact_mass_kg: exact_mass_kg,
+            radial_clamping_force_kn: radial_kn,
+            conservative_grip_sf: cons_grip_sf,
+            worst_case_grip_sf: wc_grip,
+            worst_case_crush_sf: wc_crush,
+            worst_case_corner_label: wc_label,
+            robustness_margin: rob_margin,
+            crush_sf: crush_sf,
+            min_wall_thickness_mm: min_wall_mm,
+            p9973_tir_um: p9973_tir_um,
+            overall_verdict: ov_fin,
+            release_allowed: rel_fin,
+            evidence_graph: move graph,
+        })
+        ki += 1u64
+    }
+
+    // Compute TRUE non-dominated 4-objective Pareto frontier across verified finalists
+    let n_fin = finalists.len()
+    let i = 0u64
+    while i < n_fin {
+        if finalists[i].release_allowed {
+            let a = finalists[i].clone()
+            let dominated = for j in 0u64..n_fin {
+                if i == j || !finalists[j].release_allowed {
+                    continue
+                }
+                let b = finalists[j].clone()
+                let no_worse = b.exact_mass_kg <= a.exact_mass_kg + 1e-6
+                    && b.worst_case_grip_sf >= a.worst_case_grip_sf - 1e-6
+                    && b.p9973_tir_um <= a.p9973_tir_um + 1e-6
+                    && b.min_wall_thickness_mm >= a.min_wall_thickness_mm - 1e-6
+                let strictly_better = b.exact_mass_kg < a.exact_mass_kg - 1e-6
+                    || b.worst_case_grip_sf > a.worst_case_grip_sf + 1e-6
+                    || b.p9973_tir_um < a.p9973_tir_um - 1e-6
+                    || b.min_wall_thickness_mm > a.min_wall_thickness_mm + 1e-6
+                if no_worse && strictly_better {
+                    break true
+                }
+            } else {
+                false
+            }
+            finalists[i].is_pareto_optimal = !dominated
+        }
+        i += 1u64
+    }
+
+    sort_finalists_best_first(mut finalists)
+    let r = 0u64
+    while r < finalists.len() {
+        finalists[r].rank = r + 1u64
+        r += 1u64
+    }
+
+    let pareto_frontier_ids: Vec<str> = Vec.new()
+    let verified_count = 0u64
+    let best_candidate_id: Option<str> = Option<str>.None
+    for f in finalists {
+        if f.is_pareto_optimal {
+            pareto_frontier_ids.push(f.params.candidate_id.clone())
+        }
+        if f.release_allowed {
+            verified_count += 1u64
+            if best_candidate_id.is_none() {
+                best_candidate_id = Option<str>.Some(f.params.candidate_id.clone())
+            }
+        }
+    }
+
+    let stage3_brep_evaluated = finalists.len()
+    let summary_de = match best_candidate_id {
+        .Some(best) => {
+            let top = finalists[0u64].clone()
+            let ms = cad_core.sha256.fmt_f64_fixed(top.exact_mass_kg, 2u64)
+            let fs = cad_core.sha256.fmt_f64_fixed(top.radial_clamping_force_kn, 1u64)
+            let ws = cad_core.sha256.fmt_f64_fixed(top.min_wall_thickness_mm, 2u64)
+            let ts = cad_core.sha256.fmt_f64_fixed(top.p9973_tir_um, 1u64)
+            "Multi-Fidelity-Optimierung abgeschlossen: ${stage1_generated} -> ${stage1_passed_geometry} Geometrie -> ${stage2_passed_physics} Physik -> ${stage3_brep_evaluated} Finalisten (${verified_count} verifiziert). Sieger ${best}: m=${ms} kg, F_rad=${fs} kN, t_min=${ws} mm, TIR_P99.73=${ts} um."
+        }
+        .None => {
+            "Kein vollstaendig verifizierter Spannmittel-Kandidat gefunden (${stage1_generated} generiert -> ${stage1_passed_geometry} Geometrie -> ${stage2_passed_physics} Physik -> ${stage3_brep_evaluated} geprueft)."
+        }
+    }
+
+    WorkholdingOptimizationReport {
+        requirements: req.clone(),
+        stage1_generated: stage1_generated,
+        stage1_passed_geometry: stage1_passed_geometry,
+        stage2_passed_physics: stage2_passed_physics,
+        stage3_brep_evaluated: stage3_brep_evaluated,
+        stage3_verified_count: verified_count,
+        best_candidate_id: best_candidate_id,
+        pareto_frontier_ids: pareto_frontier_ids,
+        finalists: finalists,
+        documented_limitations: limitations,
+        summary_de: summary_de,
+    }
+}

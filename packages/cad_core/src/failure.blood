@@ -1,0 +1,348 @@
+namespace cad_core.failure
+
+// Typed geometric failure diagnostics: stable `FailureCode`, `ErrorClass`, floor-free
+// direction-aware `GeometryFit`, cryptographic `RepairProvenance`, and `GeometryRemedy`.
+
+@derive(Copy, std.Eq, std.Json)
+pub enum ErrorClass {
+    Refusal,
+    Defect,
+    ResourceLimit,
+    Unclassed,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum FitBound {
+    AtMost,
+    AtLeast,
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum FitMeasure {
+    Radius,
+    ChamferDistance,
+    WallThickness,
+    OffsetDistance,
+    AngleDeg,
+    Chord,
+}
+
+pub fn FitMeasure.label_de(m: FitMeasure) -> str {
+    match m {
+        .Radius => "Radius",
+        .ChamferDistance => "Fasenabstand",
+        .WallThickness => "Wandstaerke",
+        .OffsetDistance => "Versatz",
+        .AngleDeg => "Winkel",
+        .Chord => "Sehnenbreite",
+    }
+}
+
+pub fn FitMeasure.unit(m: FitMeasure) -> str {
+    match m {
+        .AngleDeg => "deg",
+        _ => "mm",
+    }
+}
+
+/// Exact passing geometric size bound computed when a feature/operation refuses an input size.
+@derive(Copy, std.Eq, std.Json)
+pub struct GeometryFit {
+    pub size: f64,
+    pub measure: FitMeasure,
+    pub bound: FitBound,
+    pub inclusive: bool,
+    pub entity_id: Option<u32>,
+}
+
+pub fn GeometryFit.closed(size: f64, measure: FitMeasure, bound: FitBound, entity_id: Option<u32>) -> GeometryFit {
+    GeometryFit { size, measure, bound, inclusive: true, entity_id }
+}
+
+pub fn GeometryFit.open(size: f64, measure: FitMeasure, bound: FitBound, entity_id: Option<u32>) -> GeometryFit {
+    GeometryFit { size, measure, bound, inclusive: false, entity_id }
+}
+
+pub fn GeometryFit.names_a_size(f: GeometryFit) -> bool {
+    f.size.is_finite() && f.size > 0.0
+}
+
+pub fn GeometryFit.operator_str(f: GeometryFit) -> str {
+    match f.bound {
+        .AtMost => if f.inclusive { "<=" } else { "<" },
+        .AtLeast => if f.inclusive { ">=" } else { ">" },
+    }
+}
+
+/// Formats a geometric magnitude cleanly across macro, sub-millimeter, and micro scales
+/// (never prints `0.000000` for positive micro-bounds like `1e-6`).
+pub fn GeometryFit.format_size_value(val: f64) -> str {
+    let a = val.abs()
+    if a > 0.0 && a < 1e-4 {
+        cad_core.sha256.fmt_f64_sci(val, 3u64)
+    } else if a > 0.0 && a < 0.01 {
+        cad_core.sha256.fmt_f64_fixed(val, 6u64)
+    } else {
+        cad_core.sha256.fmt_f64_fixed(val, 3u64)
+    }
+}
+
+pub fn GeometryFit.format_bound_de(f: GeometryFit) -> str {
+    let lbl = f.measure.label_de()
+    let op = f.operator_str()
+    let val = GeometryFit.format_size_value(f.size)
+    let unit = f.measure.unit()
+    "${lbl} ${op} ${val} ${unit}"
+}
+
+pub fn GeometryFit.is_satisfied_by(f: GeometryFit, val: f64) -> bool {
+    if !f.names_a_size() || !val.is_finite() || val <= 0.0 {
+        return false
+    }
+    match f.bound {
+        .AtMost => if f.inclusive { val <= f.size } else { val < f.size },
+        .AtLeast => if f.inclusive { val >= f.size } else { val > f.size },
+    }
+}
+
+/// Direction-aware, scale-adaptive rounding that NEVER violates `f` (no hardcoded `0.001 mm`
+/// floor, `floor` toward zero for `AtMost`, `ceil` upward for `AtLeast`, verified by
+/// `is_satisfied_by` before returning).
+pub fn GeometryFit.round_within_bound(f: GeometryFit, raw: f64) -> Option<f64> {
+    if !f.names_a_size() || !raw.is_finite() || raw <= 0.0 {
+        return .None
+    }
+    let scale: Option<f64> = if f.size >= 0.05 {
+        .Some(1000.0)
+    } else if f.size >= 1e-6 {
+        let exp_raw = (-f.size.log10().floor()).to_i64() + 2i64
+        let exp_clamped = if exp_raw < 3i64 { 3i64 } else if exp_raw > 12i64 { 12i64 } else { exp_raw }
+        .Some(std.f64.pow(10.0, exp_clamped.to_f64()))
+    } else {
+        .None
+    }
+
+    let rounded = match scale {
+        .Some(s) => match f.bound {
+            .AtMost => (raw * s).floor() / s,
+            .AtLeast => (raw * s).ceil() / s,
+        },
+        .None => raw,
+    }
+
+    let cand = if f.is_satisfied_by(rounded) {
+        rounded
+    } else if f.is_satisfied_by(raw) {
+        raw
+    } else {
+        match f.bound {
+            .AtMost => if f.inclusive { f.size } else { cad_core.certified_math.next_down(f.size) },
+            .AtLeast => if f.inclusive { f.size } else { cad_core.certified_math.next_up(f.size) },
+        }
+    }
+
+    if f.is_satisfied_by(cand) { .Some(cand) } else { .None }
+}
+
+/// Conservative passing value for one-click UI/agent repair (`98%` of closed `AtMost`,
+/// `95%` of open `AtMost`, exact `size` for closed `AtLeast`, `105%` for open `AtLeast`),
+/// rounded directionally without any hardcoded minimum floor and verified by `is_satisfied_by`.
+pub fn GeometryFit.suggested_repair_value(f: GeometryFit) -> Option<f64> {
+    if !f.names_a_size() {
+        return .None
+    }
+    let raw = match f.bound {
+        .AtMost => if f.inclusive { f.size * 0.98 } else { f.size * 0.95 },
+        .AtLeast => if f.inclusive { f.size } else { f.size * 1.05 },
+    }
+    f.round_within_bound(raw)
+}
+
+/// Cryptographic & topological binding anchoring a `GeometryFailureReport` to the exact
+/// document revision, feature parameter, and TNP references active when the error occurred.
+@derive(std.Eq, std.Json)
+pub struct RepairProvenance {
+    pub doc_hash: cad_core.sha256.ContentHash,
+    pub feature_id: u64,
+    pub parameter_name: str,
+    pub original_value: f64,
+    pub tnp_ref_keys: Vec<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub enum GeometryRemedy {
+    Resize { fit: Option<GeometryFit> },
+    ChangeInput { suggestion_de: str },
+    MoreBudget,
+    Unsupported,
+    ReportDefect,
+}
+
+@derive(std.Eq, std.Json)
+pub struct FailureCode {
+    pub call: str,
+    pub kind_code: u16,
+    pub operation: str,
+    pub class: ErrorClass,
+}
+
+pub fn FailureCode.signature(c: FailureCode) -> str {
+    let k = c.kind_code.to_u64()
+    "${c.call} · ${k} · ${c.operation}"
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum KernelErrorCode {
+    InvalidInput,
+    ZeroVolume,
+    NoSolid,
+    OperationFailed,
+    InvalidShape,
+    NullShape,
+    Io,
+}
+
+pub fn KernelErrorCode.label(c: KernelErrorCode) -> str {
+    match c {
+        .InvalidInput => "InvalidInput",
+        .ZeroVolume => "ZeroVolume",
+        .NoSolid => "NoSolid",
+        .OperationFailed => "OperationFailed",
+        .InvalidShape => "InvalidShape",
+        .NullShape => "NullShape",
+        .Io => "Io",
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct KernelError {
+    pub code: KernelErrorCode,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct GeometryFailureReport {
+    pub code: FailureCode,
+    pub fit: Option<GeometryFit>,
+    pub remedy: GeometryRemedy,
+    pub summary_de: str,
+    pub provenance: Option<RepairProvenance>,
+}
+
+pub fn GeometryFailureReport.size_refusal(
+    call: str,
+    kind_code: u16,
+    operation: str,
+    measure: FitMeasure,
+    requested: f64,
+    max_passing: Option<f64>,
+    entity_id: Option<u32>,
+) -> GeometryFailureReport {
+    let fit: Option<GeometryFit> = match max_passing {
+        .Some(v) if v.is_finite() && v > 0.0 => .Some(GeometryFit.closed(v, measure, .AtMost, entity_id)),
+        _ => .None,
+    }
+    let unit = measure.unit()
+    let lbl = measure.label_de()
+    let req_s = GeometryFit.format_size_value(requested)
+    let summary_de = match fit {
+        .Some(f) => {
+            let b = f.format_bound_de()
+            "${call}: ${lbl} ${req_s} ${unit} abgelehnt — nachgewiesene Grenze: ${b}"
+        }
+        .None => "${call}: ${lbl} ${req_s} ${unit} geometrisch nicht baubar (kein gueltiger positiver Wert im Suchbereich)",
+    }
+    GeometryFailureReport {
+        code: FailureCode {
+            call: call.clone(),
+            kind_code,
+            operation: operation.clone(),
+            class: .Refusal,
+        },
+        fit,
+        remedy: GeometryRemedy.Resize { fit },
+        summary_de,
+        provenance: .None,
+    }
+}
+
+/// Maps a kernel error into a structured `GeometryFailureReport`.
+/// Unproven `OperationFailed` without a valid `GeometryFit` is honestly classified as `Unclassed`.
+pub fn GeometryFailureReport.from_kernel_error(
+    call: str,
+    operation: str,
+    err: KernelError,
+    fit: Option<GeometryFit>,
+) -> GeometryFailureReport {
+    let valid_fit: Option<GeometryFit> = match fit {
+        .Some(f) if f.names_a_size() => .Some(f),
+        _ => .None,
+    }
+    let (kind_code, class, default_remedy) = match err.code {
+        .InvalidInput => (
+            10u16,
+            ErrorClass.Refusal,
+            GeometryRemedy.ChangeInput { suggestion_de: "Parameter oder Geometriereferenz pruefen und anpassen" },
+        ),
+        .ZeroVolume | .NoSolid => (
+            301u16,
+            ErrorClass.Refusal,
+            GeometryRemedy.ChangeInput { suggestion_de: "Geschlossenes Profil / gueltigen Volumenkoerper sicherstellen" },
+        ),
+        .OperationFailed => {
+            let code_num: u16 = if call == "fillet" {
+                101u16
+            } else if call == "chamfer" {
+                102u16
+            } else if call == "shell" {
+                201u16
+            } else if call == "boolean" {
+                302u16
+            } else {
+                50u16
+            }
+            match valid_fit {
+                .Some(f) => (code_num, ErrorClass.Refusal, GeometryRemedy.Resize { fit: .Some(f) }),
+                .None => {
+                    let suggestion_de = if call == "boolean" {
+                        "Unklassifizierter Boolescher Kernel-Fehler — Ueberschneidung/Koplanar-Kontakt und moegliche Kernel-Grenzen pruefen"
+                    } else {
+                        "Unklassifizierter Kernel-Fehler (kein beweisbarer Grenzwert ermittelt) — Geometrie, Kanten-/Flaechenauswahl und moegliche Kernel-Grenzen pruefen"
+                    }
+                    (code_num, ErrorClass.Unclassed, GeometryRemedy.ChangeInput { suggestion_de })
+                }
+            }
+        }
+        .InvalidShape | .NullShape => (20u16, ErrorClass.Defect, GeometryRemedy.ReportDefect),
+        .Io => (
+            40u16,
+            ErrorClass.Refusal,
+            GeometryRemedy.ChangeInput { suggestion_de: "Dateipfad, Leserechte und CAD-Dateiformat pruefen" },
+        ),
+    }
+
+    let remedy = match valid_fit {
+        .Some(f) => GeometryRemedy.Resize { fit: .Some(f) },
+        .None => default_remedy,
+    }
+    let code_lbl = err.code.label()
+    let summary_de = match valid_fit {
+        .Some(f) => {
+            let b = f.format_bound_de()
+            "${call} fehlgeschlagen (${code_lbl}): ${err.message} — nachgewiesene Grenze: ${b}"
+        }
+        .None => "${call} fehlgeschlagen (${code_lbl}): ${err.message}",
+    }
+    GeometryFailureReport {
+        code: FailureCode {
+            call: call.clone(),
+            kind_code,
+            operation: operation.clone(),
+            class,
+        },
+        fit: valid_fit,
+        remedy,
+        summary_de,
+        provenance: .None,
+    }
+}

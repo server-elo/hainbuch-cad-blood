@@ -1,0 +1,751 @@
+namespace cad_core.params
+
+// Parametric Equation and Global Parameter Engine for Hainbuch CAD.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/params.rs`):
+// - Named parameters (`Flansch_D = 110`), arithmetic expressions (`+`, `-`, `*`, `/`, `^`),
+//   parentheses, unary signs, mathematical constant (`pi`), and 13 built-in functions
+//   (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sqrt`, `abs`, `min`, `max`, `floor`, `ceil`, `round`)
+//   with degree-based trig (CAD convention), `MAX_EXPR_DEPTH = 64` recursion guard,
+//   topological dependency resolution, duplicate parameter rejection, and full cycle propagation.
+
+/// Maximum allowed nesting depth for parametric expressions to prevent stack overflow.
+pub const MAX_EXPR_DEPTH: u64 = 64u64
+
+/// Named parametric global equation (`name = expr`).
+@derive(std.Eq, std.Json)
+pub struct GlobalParameter {
+    pub name: str,
+    pub expr: str,
+    pub unit: str,
+    pub comment: str,
+}
+
+pub fn GlobalParameter.new(name: str, expr: str) -> GlobalParameter {
+    GlobalParameter {
+        name: name.clone(),
+        expr: expr.clone(),
+        unit: "mm",
+        comment: "",
+    }
+}
+
+pub fn GlobalParameter.with_unit_and_comment(p: GlobalParameter, unit: str, comment: str) -> GlobalParameter {
+    GlobalParameter {
+        name: p.name.clone(),
+        expr: p.expr.clone(),
+        unit: unit.clone(),
+        comment: comment.clone(),
+    }
+}
+
+/// Binds a numeric parameter field on a feature node to an equation expression.
+@derive(std.Eq, std.Json)
+pub struct ParameterBinding {
+    pub feature_id: u64,
+    pub field: str,
+    pub expr: str,
+}
+
+/// Structured error returned by the parametric expression engine.
+@derive(std.Eq, std.Json)
+pub enum ParamError {
+    EmptyExpression(str),
+    Syntax { expr: str, msg: str },
+    UnknownIdentifier(str),
+    Cycle(str),
+    DivisionByZero(str),
+    NonFinite(str),
+}
+
+pub fn ParamError.message_de(e: ParamError) -> str {
+    match e {
+        ParamError.EmptyExpression(p) => "Leerer Ausdruck für Parameter '${p}'",
+        ParamError.Syntax { expr, msg } => "Syntaxfehler im Ausdruck '${expr}': ${msg}",
+        ParamError.UnknownIdentifier(id) => "Unbekannter Parameter '${id}'",
+        ParamError.Cycle(c) => "Zyklische Parameterabhängigkeit erkannt: ${c}",
+        ParamError.DivisionByZero(expr) => "Division durch Null im Ausdruck '${expr}'",
+        ParamError.NonFinite(expr) => "Ungültiger mathematischer Wert (NaN/Inf) in '${expr}'",
+    }
+}
+
+enum Token {
+    Number(f64),
+    Ident(str),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i = 0u64
+    while i < ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn try_parse_num(s: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(s)?
+        if v.is_finite() { Option<f64>.Some(v) } else { Option<f64>.None }
+    } catch {
+        std.Malformed { .. } => Option<f64>.None,
+    }
+}
+
+fn tokenize(expr: str) -> Vec<Token> fails { ParamError } {
+    let tokens: Vec<Token> = Vec.new()
+    let bytes = std.bytes.of_str(expr)
+    let len = bytes.len()
+    let i = 0u64
+    while i < len {
+        let b = bytes[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if is_ascii_digit(b) || b == 46u8 {
+            let start = i
+            let has_dot = b == 46u8
+            let has_exp = false
+            i += 1u64
+            while i < len {
+                let ch = bytes[i]
+                if is_ascii_digit(ch) {
+                    i += 1u64
+                } else if ch == 46u8 && !has_dot && !has_exp {
+                    has_dot = true
+                    i += 1u64
+                } else if (ch == 101u8 || ch == 69u8) && !has_exp && i > start {
+                    has_exp = true
+                    i += 1u64
+                    if i < len && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+                        i += 1u64
+                    }
+                } else {
+                    break
+                }
+            }
+            let slice_s = expr[start..i].clone()
+            match try_parse_num(slice_s) {
+                .Some(num) => tokens.push(Token.Number(num)),
+                .None => fail ParamError.Syntax {
+                    expr: expr.clone(),
+                    msg: "Ungültige Zahl '${slice_s}'",
+                },
+            }
+            continue
+        }
+        if is_ascii_alpha(b) || b == 95u8 {
+            let start = i
+            i += 1u64
+            while i < len {
+                let ch = bytes[i]
+                if is_ascii_alnum(ch) || ch == 95u8 {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            tokens.push(Token.Ident(expr[start..i].clone()))
+            continue
+        }
+        if b == 43u8 {
+            tokens.push(Token.Plus)
+        } else if b == 45u8 {
+            tokens.push(Token.Minus)
+        } else if b == 42u8 {
+            tokens.push(Token.Star)
+        } else if b == 47u8 {
+            tokens.push(Token.Slash)
+        } else if b == 94u8 {
+            tokens.push(Token.Caret)
+        } else if b == 40u8 {
+            tokens.push(Token.LParen)
+        } else if b == 41u8 {
+            tokens.push(Token.RParen)
+        } else if b == 44u8 {
+            tokens.push(Token.Comma)
+        } else {
+            let ch_s = expr[i..(i + 1u64)].clone()
+            fail ParamError.Syntax {
+                expr: expr.clone(),
+                msg: "Unerwartetes Zeichen '${ch_s}'",
+            }
+        }
+        i += 1u64
+    }
+    tokens
+}
+
+/// Extracts referenced parameter identifiers (excluding built-in constants and function names).
+pub fn extract_identifiers(expr: str) -> Vec<str> fails { ParamError } {
+    let tokens = tokenize(expr)?
+    let ids: Vec<str> = Vec.new()
+    let idx = 0u64
+    while idx < tokens.len() {
+        match tokens[idx] {
+            Token.Ident(name) => {
+                let is_call = if idx + 1u64 < tokens.len() {
+                    match tokens[idx + 1u64] {
+                        Token.LParen => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+                if !is_call && !eq_ignore_ascii_case(name, "pi") {
+                    ids.push(name.clone())
+                }
+            }
+            _ => {}
+        }
+        idx += 1u64
+    }
+    ids
+}
+
+struct Parser {
+    expr: str,
+    tokens: Vec<Token>,
+    pos: u64,
+    depth: u64,
+    env: Map<str, f64>,
+}
+
+fn Parser.enter_depth(mut p: Parser) fails { ParamError } {
+    if p.depth >= MAX_EXPR_DEPTH {
+        fail ParamError.Syntax {
+            expr: p.expr.clone(),
+            msg: "Maximale Ausdruckstiefe (${MAX_EXPR_DEPTH}) ueberschritten",
+        }
+    }
+    p.depth += 1u64
+}
+
+fn Parser.exit_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+fn Parser.is_plus(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Plus => true, _ => false }
+}
+
+fn Parser.is_minus(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Minus => true, _ => false }
+}
+
+fn Parser.is_star(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Star => true, _ => false }
+}
+
+fn Parser.is_slash(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Slash => true, _ => false }
+}
+
+fn Parser.is_caret(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Caret => true, _ => false }
+}
+
+fn Parser.is_lparen(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.LParen => true, _ => false }
+}
+
+fn Parser.is_rparen(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.RParen => true, _ => false }
+}
+
+fn Parser.is_comma(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() { return false }
+    match p.tokens[p.pos] { Token.Comma => true, _ => false }
+}
+
+fn eval_builtin(name: str, args: [f64], expr: str) -> f64 fails { ParamError } {
+    let ai = 0u64
+    while ai < args.len() {
+        if !args[ai].is_finite() {
+            fail ParamError.NonFinite(expr.clone())
+        }
+        ai += 1u64
+    }
+    let key = ascii_lower(name)
+    let pi = std.f64.PI
+    let val = if key == "sin" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.sin(args[0u64] * pi / 180.0)
+    } else if key == "cos" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.cos(args[0u64] * pi / 180.0)
+    } else if key == "tan" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.tan(args[0u64] * pi / 180.0)
+    } else if key == "asin" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.asin(args[0u64]) * 180.0 / pi
+    } else if key == "acos" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.acos(args[0u64]) * 180.0 / pi
+    } else if key == "atan" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        std.f64.atan(args[0u64]) * 180.0 / pi
+    } else if key == "sqrt" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].sqrt()
+    } else if key == "abs" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].abs()
+    } else if key == "floor" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].floor()
+    } else if key == "ceil" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].ceil()
+    } else if key == "round" {
+        if args.len() != 1u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 1 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].round()
+    } else if key == "min" {
+        if args.len() != 2u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 2 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].min(args[1u64])
+    } else if key == "max" {
+        if args.len() != 2u64 {
+            let n_got = args.len()
+            fail ParamError.Syntax { expr: expr.clone(), msg: "Funktion '${name}' erwartet 2 Argument(e), erhalten: ${n_got}" }
+        }
+        args[0u64].max(args[1u64])
+    } else {
+        fail ParamError.Syntax {
+            expr: expr.clone(),
+            msg: "Unbekannte Funktion '${name}'",
+        }
+    }
+    if !val.is_finite() {
+        fail ParamError.NonFinite(expr.clone())
+    }
+    val
+}
+
+fn Parser.parse_add_sub(mut p: Parser) -> f64 fails { ParamError } {
+    let lhs = Parser.parse_mul_div(mut p)?
+    while true {
+        if Parser.is_plus(p) {
+            p.pos += 1u64
+            lhs += Parser.parse_mul_div(mut p)?
+        } else if Parser.is_minus(p) {
+            p.pos += 1u64
+            lhs -= Parser.parse_mul_div(mut p)?
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+fn Parser.parse_mul_div(mut p: Parser) -> f64 fails { ParamError } {
+    let lhs = Parser.parse_unary(mut p)?
+    while true {
+        if Parser.is_star(p) {
+            p.pos += 1u64
+            lhs *= Parser.parse_unary(mut p)?
+        } else if Parser.is_slash(p) {
+            p.pos += 1u64
+            let rhs = Parser.parse_unary(mut p)?
+            if rhs.abs() < 1e-15 {
+                fail ParamError.DivisionByZero(p.expr.clone())
+            }
+            lhs /= rhs
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+fn Parser.parse_unary(mut p: Parser) -> f64 fails { ParamError } {
+    if Parser.is_plus(p) {
+        p.pos += 1u64
+        Parser.enter_depth(mut p)?
+        defer { Parser.exit_depth(mut p) }
+        return Parser.parse_unary(mut p)?
+    }
+    if Parser.is_minus(p) {
+        p.pos += 1u64
+        Parser.enter_depth(mut p)?
+        defer { Parser.exit_depth(mut p) }
+        let v = Parser.parse_unary(mut p)?
+        return -v
+    }
+    Parser.parse_power(mut p)?
+}
+
+fn Parser.parse_power(mut p: Parser) -> f64 fails { ParamError } {
+    let base = Parser.parse_primary(mut p)?
+    if Parser.is_caret(p) {
+        p.pos += 1u64
+        Parser.enter_depth(mut p)?
+        defer { Parser.exit_depth(mut p) }
+        let exp = Parser.parse_unary(mut p)?
+        let res = std.f64.pow(base, exp)
+        if !res.is_finite() {
+            fail ParamError.NonFinite(p.expr.clone())
+        }
+        res
+    } else {
+        base
+    }
+}
+
+fn Parser.parse_primary(mut p: Parser) -> f64 fails { ParamError } {
+    if p.pos >= p.tokens.len() {
+        fail ParamError.Syntax {
+            expr: p.expr.clone(),
+            msg: "Unerwartetes Ausdrucksende",
+        }
+    }
+    match p.tokens[p.pos].clone() {
+        Token.Number(n) => {
+            p.pos += 1u64
+            n
+        }
+        Token.LParen => {
+            p.pos += 1u64
+            Parser.enter_depth(mut p)?
+            defer { Parser.exit_depth(mut p) }
+            let v = Parser.parse_add_sub(mut p)?
+            if !Parser.is_rparen(p) {
+                fail ParamError.Syntax {
+                    expr: p.expr.clone(),
+                    msg: "Schließende Klammer ')' fehlt",
+                }
+            }
+            p.pos += 1u64
+            v
+        }
+        Token.Ident(name) => {
+            p.pos += 1u64
+            if Parser.is_lparen(p) {
+                p.pos += 1u64
+                Parser.enter_depth(mut p)?
+                defer { Parser.exit_depth(mut p) }
+                let args: Vec<f64> = Vec.new()
+                if !Parser.is_rparen(p) {
+                    while true {
+                        let arg = Parser.parse_add_sub(mut p)?
+                        args.push(arg)
+                        if Parser.is_comma(p) {
+                            p.pos += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if !Parser.is_rparen(p) {
+                    fail ParamError.Syntax {
+                        expr: p.expr.clone(),
+                        msg: "Schließende Klammer ')' nach Funktion '${name}' fehlt",
+                    }
+                }
+                p.pos += 1u64
+                eval_builtin(name, args.view_of(), p.expr)?
+            } else if eq_ignore_ascii_case(name, "pi") {
+                std.f64.PI
+            } else {
+                match p.env.lookup_str(name) {
+                    .Some(v) => v,
+                    .None => fail ParamError.UnknownIdentifier(name),
+                }
+            }
+        }
+        _ => fail ParamError.Syntax {
+            expr: p.expr.clone(),
+            msg: "Unerwartetes Ausdrucksende",
+        },
+    }
+}
+
+/// Evaluates a single parametric expression against an already-resolved parameter map.
+pub fn eval_expression(expr: str, env: Map<str, f64>) -> f64 fails { ParamError } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail ParamError.EmptyExpression("")
+    }
+    let tokens = tokenize(trimmed)?
+    let parser = Parser {
+        expr: trimmed.clone(),
+        tokens: tokens,
+        pos: 0u64,
+        depth: 0u64,
+        env: env.clone(),
+    }
+    let val = Parser.parse_add_sub(mut parser)?
+    if parser.pos != parser.tokens.len() {
+        fail ParamError.Syntax {
+            expr: trimmed.clone(),
+            msg: "Unerwartete Zeichen am Ausdrucksende",
+        }
+    }
+    if !val.is_finite() {
+        fail ParamError.NonFinite(trimmed.clone())
+    }
+    val
+}
+
+/// Resolved parameter error entry pairing parameter name with its `ParamError`.
+@derive(std.Eq, std.Json)
+pub struct ParamErrorEntry {
+    pub name: str,
+    pub error: ParamError,
+}
+
+/// Result of resolving a full table of `GlobalParameter` equations.
+@derive(std.Json)
+pub struct ParamResolution {
+    pub values: Map<str, f64>,
+    pub errors: Vec<ParamErrorEntry>,
+}
+
+struct ResolveState {
+    param_map: Map<str, GlobalParameter>,
+    duplicates: Set<str>,
+    resolved: Map<str, f64>,
+    errors: Vec<ParamErrorEntry>,
+    visiting: Set<str>,
+    visited: Set<str>,
+    stack: Vec<str>,
+}
+
+fn has_error_for(errors: Vec<ParamErrorEntry>, name: str) -> bool {
+    for e in errors {
+        if e.name == name {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+fn join_cycle(stack: Vec<str>, start_idx: u64, closing: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = start_idx
+    while i < stack.len() {
+        out.push_str(stack[i])
+        out.push_str(" -> ")
+        i += 1u64
+    }
+    out.push_str(closing)
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn ResolveState.visit(mut st: ResolveState, name: str) {
+    if st.visited.contains_str(name) || st.duplicates.contains_str(name) {
+        return
+    }
+    if st.visiting.contains_str(name) {
+        let start_idx = {
+            let i = 0u64
+            let found = 0u64
+            while i < st.stack.len() {
+                if st.stack[i] == name {
+                    found = i
+                    break
+                }
+                i += 1u64
+            }
+            found
+        }
+        let cycle_desc = join_cycle(st.stack, start_idx, name)
+        let k = start_idx
+        while k < st.stack.len() {
+            let member = st.stack[k].clone()
+            if !has_error_for(st.errors, member) {
+                st.errors.push(ParamErrorEntry {
+                    name: member,
+                    error: ParamError.Cycle(cycle_desc.clone()),
+                })
+            }
+            k += 1u64
+        }
+        return
+    }
+    let .Some(param) = st.param_map.lookup_str(name) else { return }
+    let _ = st.visiting.insert(name.clone())
+    st.stack.push(name.clone())
+
+    let deps_res: Result<Vec<str>, ParamError> = try {
+        Result.Ok(extract_identifiers(param.expr)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match deps_res {
+        Result.Ok(deps) => {
+            let di = 0u64
+            while di < deps.len() {
+                let dep = deps[di].clone()
+                if st.param_map.contains_str(dep) {
+                    ResolveState.visit(mut st, dep)
+                }
+                di += 1u64
+            }
+            if !has_error_for(st.errors, name) {
+                let ev: Result<f64, ParamError> = try {
+                    Result.Ok(eval_expression(param.expr, st.resolved)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                match ev {
+                    Result.Ok(v) => st.resolved.insert(name.clone(), v),
+                    Result.Err(e) => st.errors.push(ParamErrorEntry {
+                        name: name.clone(),
+                        error: e,
+                    }),
+                }
+            }
+        }
+        Result.Err(e) => st.errors.push(ParamErrorEntry {
+            name: name.clone(),
+            error: e,
+        }),
+    }
+
+    let _ = st.stack.try_pop()
+    let _ = st.visiting.remove(name)
+    let _ = st.visited.insert(name.clone())
+}
+
+/// Resolves all global parameters in topological dependency order with duplicate & cycle detection.
+pub fn resolve_parameters(params: [GlobalParameter]) -> ParamResolution {
+    let param_map: Map<str, GlobalParameter> = Map.with_capacity(params.len())
+    let errors: Vec<ParamErrorEntry> = Vec.new()
+    let duplicates: Set<str> = Set.new()
+
+    let i = 0u64
+    while i < params.len() {
+        let p = params[i].clone()
+        if param_map.contains_str(p.name) {
+            let _ = duplicates.insert(p.name.clone())
+            errors.push(ParamErrorEntry {
+                name: p.name.clone(),
+                error: ParamError.Syntax {
+                    expr: p.expr.clone(),
+                    msg: "Doppelter Parametername '${p.name}'",
+                },
+            })
+        } else {
+            param_map.insert(p.name.clone(), p)
+        }
+        i += 1u64
+    }
+
+    let state = ResolveState {
+        param_map: param_map,
+        duplicates: duplicates,
+        resolved: Map.new(),
+        errors: errors,
+        visiting: Set.new(),
+        visited: Set.new(),
+        stack: Vec.new(),
+    }
+
+    let j = 0u64
+    while j < params.len() {
+        ResolveState.visit(mut state, params[j].name.clone())
+        j += 1u64
+    }
+
+    ParamResolution {
+        values: state.resolved,
+        errors: state.errors,
+    }
+}
