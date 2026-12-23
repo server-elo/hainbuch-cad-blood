@@ -1,0 +1,1738 @@
+namespace cad_core.assembly
+
+// 3D Mechanical Assembly Kinematics Solver, Sparse Givens QR DOF Analysis,
+// Exact O(nnz(R)) Movability Propagation (`Unverified` guard when rem > 64),
+// Hierarchical 3D AABB BVH Broadphase, and BOM CSV Export.
+// 1:1 port of crates/hainbuch-core/src/assembly.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const FRAC_PI_2: f64 = 1.57079632679489661923132169163975144
+const TAU: f64 = 6.28318530717958647692528676655900577
+const INF: f64 = 1.0e308
+const NO_NODE: u64 = 18446744073709551615u64
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MateAxis {
+    X,
+    Y,
+    Z,
+}
+
+pub fn MateAxis.unit_vec(a: MateAxis) -> [f64; 3] {
+    match a {
+        MateAxis.X => [1.0, 0.0, 0.0],
+        MateAxis.Y => [0.0, 1.0, 0.0],
+        MateAxis.Z => [0.0, 0.0, 1.0],
+    }
+}
+
+@derive(std.Copy)
+pub struct MateAnchor {
+    pub origin_mm: [f64; 3],
+    pub axis: [f64; 3],
+}
+
+pub fn MateAnchor.new(origin_mm: [f64; 3], axis: [f64; 3]) -> MateAnchor {
+    MateAnchor { origin_mm: origin_mm, axis: v3_norm(axis) }
+}
+
+@derive(std.Copy)
+pub enum MateKind {
+    Rigid { offset_mm: [f64; 3] },
+    Coincident { axis: MateAxis, offset_mm: f64 },
+    Concentric { axis: MateAxis },
+    Distance { axis: MateAxis, distance_mm: f64 },
+    Revolute { axis: MateAxis, axial_offset_mm: f64 },
+    Slider { axis: MateAxis, angle_deg: f64 },
+    Parallel { axis: MateAxis },
+    Perpendicular { axis: MateAxis },
+    Angle { axis: MateAxis, angle_deg: f64 },
+    LimitDistance { axis: MateAxis, min_mm: f64, max_mm: f64 },
+    GearRatio { axis: MateAxis, ratio: f64 },
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ComponentDofStatus {
+    Fixed,
+    FullyConstrained,
+    UnderConstrained(u8),
+    Unverified,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum AssemblySolveStatus {
+    FullyConstrained,
+    UnderConstrained,
+    OverConstrained,
+    Inconsistent,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MateStatus {
+    Satisfied,
+    Redundant,
+    Conflicting,
+}
+
+@derive(std.Json)
+pub struct MateDiagnostic {
+    pub mate_id: u32,
+    pub mate_index: u64,
+    pub name: str,
+    pub status: MateStatus,
+    pub severity: str,
+    pub cause_de: str,
+    pub suggestion_de: str,
+    pub residual_mm: f64,
+    pub angular_residual_deg: f64,
+}
+
+@derive(std.Copy)
+pub struct Quat {
+    pub w: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@derive(std.Copy)
+pub struct Pose3D {
+    pub t: [f64; 3],
+    pub q: Quat,
+}
+
+pub struct AssemblyComponent {
+    pub id: u32,
+    pub name: str,
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub fixed: bool,
+    pub suppressed: bool,
+}
+
+pub struct AssemblyMate {
+    pub id: u32,
+    pub name: str,
+    pub comp_a: u32,
+    pub comp_b: u32,
+    pub kind: MateKind,
+    pub anchor_a: Option<MateAnchor>,
+    pub anchor_b: Option<MateAnchor>,
+    pub suppressed: bool,
+}
+
+@derive(std.Copy)
+pub struct SolvedComponentPose {
+    pub component_id: u32,
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub dof_status: ComponentDofStatus,
+}
+
+pub struct AssemblySolveReport {
+    pub status: AssemblySolveStatus,
+    pub poses: Vec<SolvedComponentPose>,
+    pub mate_diagnostics: Vec<MateDiagnostic>,
+    pub diagnostics: Vec<str>,
+    pub remaining_dof: u64,
+    pub mate_residual_mm: f64,
+    pub mate_angular_residual_deg: f64,
+    pub cluster_count: u64,
+    pub used_sparse_ldlt: bool,
+    pub used_sparse_qr: bool,
+}
+
+@derive(std.Json)
+pub struct BomItem {
+    pub item_no: u64,
+    pub part_number: str,
+    pub name: str,
+    pub material: str,
+    pub quantity: u64,
+    pub unit_mass_grams: f64,
+    pub total_mass_grams: f64,
+    pub volume_cm3: f64,
+}
+
+@derive(std.Copy)
+pub struct Aabb3D {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+@derive(std.Copy)
+pub struct BroadphasePair {
+    pub i: u64,
+    pub j: u64,
+    pub dist_mm: f64,
+}
+
+@derive(std.Copy)
+pub struct AabbClosestResult {
+    pub dist_mm: f64,
+    pub point_a: [f64; 3],
+    pub point_b: [f64; 3],
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let n = v3_dot(a, a).sqrt()
+    if !n.is_finite() || n < 1e-12 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [a[0] / n, a[1] / n, a[2] / n]
+    }
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Quat.normalized(q: Quat) -> Quat {
+    let n = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    if !n.is_finite() || n < 1e-15 {
+        Quat.identity()
+    } else {
+        Quat { w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n }
+    }
+}
+
+pub fn Quat.conjugate(q: Quat) -> Quat {
+    Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+pub fn Quat.from_euler_xyz_deg(deg: [f64; 3]) -> Quat {
+    let hx = deg[0] * PI / 360.0
+    let hy = deg[1] * PI / 360.0
+    let hz = deg[2] * PI / 360.0
+    let qx = Quat { w: hx.cos(), x: hx.sin(), y: 0.0, z: 0.0 }
+    let qy = Quat { w: hy.cos(), x: 0.0, y: hy.sin(), z: 0.0 }
+    let qz = Quat { w: hz.cos(), x: 0.0, y: 0.0, z: hz.sin() }
+    Quat.normalized(Quat.mul(Quat.mul(qz, qy), qx))
+}
+
+pub fn Quat.to_euler_xyz_deg(q_in: Quat) -> [f64; 3] {
+    let q = Quat.normalized(q_in)
+    let sinp = clamp_f64(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0)
+    if sinp.abs() >= 1.0 - 1e-7 {
+        let sgn = if sinp >= 0.0 { 1.0 } else { -1.0 }
+        let ry = sgn * FRAC_PI_2
+        let r01 = 2.0 * (q.x * q.y - q.w * q.z)
+        let r11 = 1.0 - 2.0 * (q.x * q.x + q.z * q.z)
+        let rx = std.f64.atan2(sgn * r01, r11)
+        return [rx * 180.0 / PI, ry * 180.0 / PI, 0.0]
+    }
+    let rx = std.f64.atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+    let ry = std.f64.asin(sinp)
+    let rz = std.f64.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+    [rx * 180.0 / PI, ry * 180.0 / PI, rz * 180.0 / PI]
+}
+
+pub fn Quat.from_rotvec(w: [f64; 3]) -> Quat {
+    let theta = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt()
+    if theta < 1e-12 {
+        Quat.normalized(Quat { w: 1.0, x: 0.5 * w[0], y: 0.5 * w[1], z: 0.5 * w[2] })
+    } else {
+        let s = (0.5 * theta).sin() / theta
+        Quat.normalized(Quat { w: (0.5 * theta).cos(), x: w[0] * s, y: w[1] * s, z: w[2] * s })
+    }
+}
+
+pub fn Quat.to_rotvec(q_in: Quat) -> [f64; 3] {
+    let q = Quat.normalized(q_in)
+    if q.w < 0.0 {
+        q = Quat { w: -q.w, x: -q.x, y: -q.y, z: -q.z }
+    }
+    let vnorm = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    if vnorm < 1e-12 {
+        [2.0 * q.x, 2.0 * q.y, 2.0 * q.z]
+    } else {
+        let theta = 2.0 * std.f64.atan2(vnorm, q.w)
+        let k = theta / vnorm
+        [q.x * k, q.y * k, q.z * k]
+    }
+}
+
+pub fn Quat.rot_vec(q: Quat, v: [f64; 3]) -> [f64; 3] {
+    let u = [q.x, q.y, q.z]
+    let uv = v3_cross(u, v)
+    let uuv = v3_cross(u, uv)
+    [
+        v[0] + 2.0 * (q.w * uv[0] + uuv[0]),
+        v[1] + 2.0 * (q.w * uv[1] + uuv[1]),
+        v[2] + 2.0 * (q.w * uv[2] + uuv[2]),
+    ]
+}
+
+@derive(std.Copy)
+struct Basis2 {
+    u: [f64; 3],
+    v: [f64; 3],
+}
+
+fn ortho_basis(n: [f64; 3]) -> Basis2 {
+    let helper: [f64; 3] = if n[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let u = v3_norm(v3_cross(n, helper))
+    let v = v3_cross(n, u)
+    Basis2 { u: u, v: v }
+}
+
+fn wrap_rad(a: f64) -> f64 {
+    if !a.is_finite() { return 0.0 }
+    let shifted = a + PI
+    let turns = (shifted / TAU).floor()
+    let w = shifted - turns * TAU - PI
+    if w <= -PI { PI } else { w }
+}
+
+fn axis_align_err(wa_n: [f64; 3], wb_n: [f64; 3], ua: [f64; 3], va: [f64; 3]) -> [f64; 2] {
+    let c = v3_cross(wa_n, wb_n)
+    let sin_t = v3_dot(c, c).sqrt()
+    let cos_t = clamp_f64(v3_dot(wa_n, wb_n), -1.0, 1.0)
+    if sin_t > 1e-8 {
+        let theta = std.f64.atan2(sin_t, cos_t)
+        let scale = theta / sin_t
+        let rv = [c[0] * scale, c[1] * scale, c[2] * scale]
+        [v3_dot(rv, ua), v3_dot(rv, va)]
+    } else if cos_t >= 0.0 {
+        [0.0, 0.0]
+    } else {
+        [PI, 0.0]
+    }
+}
+
+fn twist_between_frames(qa: Quat, local_ax_a: [f64; 3], qb: Quat, local_ax_b: [f64; 3]) -> f64 {
+    let ax_a = v3_norm(local_ax_a)
+    let ax_b = v3_norm(local_ax_b)
+    let ba = ortho_basis(ax_a)
+    let bb = ortho_basis(ax_b)
+    let wa_n = v3_norm(Quat.rot_vec(qa, ax_a))
+    let ta = v3_norm(Quat.rot_vec(qa, ba.u))
+    let tb_raw = Quat.rot_vec(qb, bb.u)
+    let dot_n = v3_dot(tb_raw, wa_n)
+    let tb_proj = [
+        tb_raw[0] - dot_n * wa_n[0],
+        tb_raw[1] - dot_n * wa_n[1],
+        tb_raw[2] - dot_n * wa_n[2],
+    ]
+    let tb_norm = v3_dot(tb_proj, tb_proj).sqrt()
+    if tb_norm < 1e-9 { return 0.0 }
+    let tb = [tb_proj[0] / tb_norm, tb_proj[1] / tb_norm, tb_proj[2] / tb_norm]
+    let sin_a = v3_dot(wa_n, v3_cross(ta, tb))
+    let cos_a = v3_dot(ta, tb)
+    std.f64.atan2(sin_a, cos_a)
+}
+
+fn shaft_spin_angle(q: Quat, local_axis: [f64; 3]) -> f64 {
+    let qn = Quat.normalized(q)
+    let ax = v3_norm(local_axis)
+    let v = [qn.x, qn.y, qn.z]
+    let proj = v3_dot(v, ax)
+    let r1 = (qn.w * qn.w + proj * proj).sqrt()
+    if r1 >= 1e-4 {
+        wrap_rad(2.0 * std.f64.atan2(proj, qn.w))
+    } else {
+        let b = ortho_basis(ax)
+        let c_inv = -v3_dot(v, b.v)
+        let s_inv = -v3_dot(v, b.u)
+        let u = clamp_f64(r1 / 1e-4, 0.0, 1.0)
+        let w_inv = (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u)
+        let w_pri = 1.0 - w_inv
+        let c = w_pri * qn.w + w_inv * c_inv
+        let s = w_pri * proj + w_inv * s_inv
+        wrap_rad(2.0 * std.f64.atan2(s, c))
+    }
+}
+
+fn mate_default_axis(kind: MateKind) -> [f64; 3] {
+    match kind {
+        MateKind.Rigid { .. } => [0.0, 1.0, 0.0],
+        MateKind.Coincident { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.Concentric { axis } => MateAxis.unit_vec(axis),
+        MateKind.Distance { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.Revolute { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.Slider { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.Parallel { axis } => MateAxis.unit_vec(axis),
+        MateKind.Perpendicular { axis } => MateAxis.unit_vec(axis),
+        MateKind.Angle { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.LimitDistance { axis, .. } => MateAxis.unit_vec(axis),
+        MateKind.GearRatio { axis, .. } => MateAxis.unit_vec(axis),
+    }
+}
+
+struct MateResidualBuf {
+    scaled: Vec<f64>,
+    raw: Vec<f64>,
+    is_ang: Vec<bool>,
+}
+
+fn new_res_buf() -> MateResidualBuf {
+    MateResidualBuf { scaled: Vec.new(), raw: Vec.new(), is_ang: Vec.new() }
+}
+
+fn buf_push_lin(mut buf: MateResidualBuf, v_mm: f64) {
+    buf.scaled.push(v_mm)
+    buf.raw.push(v_mm)
+    buf.is_ang.push(false)
+}
+
+fn buf_push_ang(mut buf: MateResidualBuf, v_rad: f64, l_char_mm: f64) {
+    buf.scaled.push(v_rad * l_char_mm)
+    buf.raw.push(v_rad)
+    buf.is_ang.push(true)
+}
+
+fn eval_single_mate_residuals(
+    mate: AssemblyMate,
+    pa_pose: Pose3D,
+    pb_pose: Pose3D,
+    l_char_mm: f64,
+    frozen_u: Option<[f64; 3]>,
+    mut buf: MateResidualBuf,
+) {
+    let def_ax = mate_default_axis(mate.kind)
+    let anc_a = match mate.anchor_a { Option.Some(a) => a, Option.None => MateAnchor.new([0.0, 0.0, 0.0], def_ax) }
+    let anc_b = match mate.anchor_b { Option.Some(b) => b, Option.None => MateAnchor.new([0.0, 0.0, 0.0], def_ax) }
+
+    let wa_p = v3_add(pa_pose.t, Quat.rot_vec(pa_pose.q, anc_a.origin_mm))
+    let wb_p = v3_add(pb_pose.t, Quat.rot_vec(pb_pose.q, anc_b.origin_mm))
+    let wa_n = v3_norm(Quat.rot_vec(pa_pose.q, anc_a.axis))
+    let wb_n = v3_norm(Quat.rot_vec(pb_pose.q, anc_b.axis))
+
+    let b = match frozen_u {
+        Option.Some(u0) => {
+            let d = v3_dot(u0, wa_n)
+            let u_proj = [u0[0] - d * wa_n[0], u0[1] - d * wa_n[1], u0[2] - d * wa_n[2]]
+            let u_len = v3_dot(u_proj, u_proj).sqrt()
+            if u_len > 1e-8 {
+                let u = [u_proj[0] / u_len, u_proj[1] / u_len, u_proj[2] / u_len]
+                Basis2 { u: u, v: v3_cross(wa_n, u) }
+            } else {
+                ortho_basis(wa_n)
+            }
+        }
+        Option.None => ortho_basis(wa_n),
+    }
+    let ua = b.u
+    let va = b.v
+    let dp = v3_sub(wb_p, wa_p)
+
+    match mate.kind {
+        MateKind.Rigid { offset_mm } => {
+            let target = v3_add(wa_p, Quat.rot_vec(pa_pose.q, offset_mm))
+            let err_p = v3_sub(wb_p, target)
+            buf_push_lin(mut buf, err_p[0])
+            buf_push_lin(mut buf, err_p[1])
+            buf_push_lin(mut buf, err_p[2])
+            let q_rel = Quat.mul(Quat.conjugate(pa_pose.q), pb_pose.q)
+            let rv = Quat.to_rotvec(q_rel)
+            buf_push_ang(mut buf, rv[0], l_char_mm)
+            buf_push_ang(mut buf, rv[1], l_char_mm)
+            buf_push_ang(mut buf, rv[2], l_char_mm)
+        }
+        MateKind.Coincident { offset_mm, .. } => {
+            buf_push_lin(mut buf, v3_dot(dp, wa_n) - offset_mm)
+            let ae = axis_align_err(wa_n, wb_n, ua, va)
+            buf_push_ang(mut buf, ae[0], l_char_mm)
+            buf_push_ang(mut buf, ae[1], l_char_mm)
+        }
+        MateKind.Concentric { .. } => {
+            buf_push_lin(mut buf, v3_dot(dp, ua))
+            buf_push_lin(mut buf, v3_dot(dp, va))
+            let ae = axis_align_err(wa_n, wb_n, ua, va)
+            buf_push_ang(mut buf, ae[0], l_char_mm)
+            buf_push_ang(mut buf, ae[1], l_char_mm)
+        }
+        MateKind.Distance { distance_mm, .. } => {
+            buf_push_lin(mut buf, v3_dot(dp, wa_n) - distance_mm)
+        }
+        MateKind.Revolute { axial_offset_mm, .. } => {
+            buf_push_lin(mut buf, v3_dot(dp, ua))
+            buf_push_lin(mut buf, v3_dot(dp, va))
+            buf_push_lin(mut buf, v3_dot(dp, wa_n) - axial_offset_mm)
+            let ae = axis_align_err(wa_n, wb_n, ua, va)
+            buf_push_ang(mut buf, ae[0], l_char_mm)
+            buf_push_ang(mut buf, ae[1], l_char_mm)
+        }
+        MateKind.Slider { angle_deg, .. } => {
+            buf_push_lin(mut buf, v3_dot(dp, ua))
+            buf_push_lin(mut buf, v3_dot(dp, va))
+            let ae = axis_align_err(wa_n, wb_n, ua, va)
+            buf_push_ang(mut buf, ae[0], l_char_mm)
+            buf_push_ang(mut buf, ae[1], l_char_mm)
+            let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis)
+            buf_push_ang(mut buf, wrap_rad(rel_rad - angle_deg * PI / 180.0), l_char_mm)
+        }
+        MateKind.Parallel { .. } => {
+            let ae = axis_align_err(wa_n, wb_n, ua, va)
+            buf_push_ang(mut buf, ae[0], l_char_mm)
+            buf_push_ang(mut buf, ae[1], l_char_mm)
+        }
+        MateKind.Perpendicular { .. } => {
+            buf_push_ang(mut buf, std.f64.asin(clamp_f64(v3_dot(wa_n, wb_n), -1.0, 1.0)), l_char_mm)
+        }
+        MateKind.Angle { angle_deg, .. } => {
+            let rel_rad = twist_between_frames(pa_pose.q, anc_a.axis, pb_pose.q, anc_b.axis)
+            buf_push_ang(mut buf, wrap_rad(rel_rad - angle_deg * PI / 180.0), l_char_mm)
+        }
+        MateKind.LimitDistance { min_mm, max_mm, .. } => {
+            let lo = if min_mm <= max_mm { min_mm } else { max_mm }
+            let hi = if min_mm <= max_mm { max_mm } else { min_mm }
+            let rel = v3_dot(dp, wa_n)
+            if rel < lo { buf_push_lin(mut buf, rel - lo) }
+            else if rel > hi { buf_push_lin(mut buf, rel - hi) }
+            else { buf_push_lin(mut buf, 0.0) }
+        }
+        MateKind.GearRatio { ratio, .. } => {
+            let ta = shaft_spin_angle(pa_pose.q, anc_a.axis)
+            let tb = shaft_spin_angle(pb_pose.q, anc_b.axis)
+            buf_push_ang(mut buf, wrap_rad(tb + ta * ratio), l_char_mm)
+        }
+    }
+}
+
+fn perturb_pose_tangent(base: Pose3D, local_d: u64, eps: f64, l_char_mm: f64) -> Pose3D {
+    let t = base.t
+    let q = base.q
+    if local_d < 3u64 {
+        t[local_d] += eps
+    } else {
+        let w: [f64; 3] = [0.0, 0.0, 0.0]
+        w[local_d - 3u64] = eps / l_char_mm
+        q = Quat.normalized(Quat.mul(Quat.from_rotvec(w), q))
+    }
+    Pose3D { t: t, q: q }
+}
+
+fn solve_dense_linear(mut a: Vec<f64>, mut b: Vec<f64>, n: u64) -> Option<Vec<f64>> {
+    let col = 0u64
+    while col < n {
+        let pivot_row = col
+        let max_val = a[col * n + col].abs()
+        let r = col + 1u64
+        while r < n {
+            let v = a[r * n + col].abs()
+            if v > max_val {
+                max_val = v
+                pivot_row = r
+            }
+            r += 1u64
+        }
+        if max_val < 1e-14 {
+            return Option<Vec<f64>>.None
+        }
+        if pivot_row != col {
+            let k = col
+            while k < n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[pivot_row * n + k]
+                a[pivot_row * n + k] = tmp
+                k += 1u64
+            }
+            let tb = b[col]
+            b[col] = b[pivot_row]
+            b[pivot_row] = tb
+        }
+        let piv = a[col * n + col]
+        let r2 = col + 1u64
+        while r2 < n {
+            let factor = a[r2 * n + col] / piv
+            if factor.abs() >= 1e-18 {
+                let k2 = col
+                while k2 < n {
+                    a[r2 * n + k2] -= factor * a[col * n + k2]
+                    k2 += 1u64
+                }
+                b[r2] -= factor * b[col]
+            }
+            r2 += 1u64
+        }
+        col += 1u64
+    }
+    let x: Vec<f64> = Vec.with_capacity(n)
+    let zi = 0u64
+    while zi < n { x.push(0.0); zi += 1u64 }
+    let bi = n
+    while bi > 0u64 {
+        bi -= 1u64
+        let sum = b[bi]
+        let k = bi + 1u64
+        while k < n {
+            sum -= a[bi * n + k] * x[k]
+            k += 1u64
+        }
+        x[bi] = sum / a[bi * n + bi]
+    }
+    Option.Some(x)
+}
+
+fn dense_rank(mut mat: Vec<f64>, rows: u64, cols: u64, tol: f64) -> u64 {
+    if rows == 0u64 || cols == 0u64 { return 0u64 }
+    let rank = 0u64
+    let limit = if rows < cols { rows } else { cols }
+    let step = 0u64
+    while step < limit {
+        let best_r = step
+        let best_c = step
+        let best_v = 0.0
+        let r = step
+        while r < rows {
+            let c = step
+            while c < cols {
+                let v = mat[r * cols + c].abs()
+                if v > best_v { best_v = v; best_r = r; best_c = c }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        if best_v <= tol { break }
+        if best_r != step {
+            let c = step
+            while c < cols {
+                let tmp = mat[step * cols + c]
+                mat[step * cols + c] = mat[best_r * cols + c]
+                mat[best_r * cols + c] = tmp
+                c += 1u64
+            }
+        }
+        if best_c != step {
+            let r2 = 0u64
+            while r2 < rows {
+                let tmp = mat[r2 * cols + step]
+                mat[r2 * cols + step] = mat[r2 * cols + best_c]
+                mat[r2 * cols + best_c] = tmp
+                r2 += 1u64
+            }
+        }
+        let piv = mat[step * cols + step]
+        let r3 = step + 1u64
+        while r3 < rows {
+            let f = mat[r3 * cols + step] / piv
+            if f.abs() >= 1e-18 {
+                let c2 = step
+                while c2 < cols {
+                    mat[r3 * cols + c2] -= f * mat[step * cols + c2]
+                    c2 += 1u64
+                }
+            }
+            r3 += 1u64
+        }
+        rank += 1u64
+        step += 1u64
+    }
+    rank
+}
+
+@derive(std.Copy)
+pub struct SparseEntry {
+    pub col: u64,
+    pub val: f64,
+}
+
+/// Incremental row-sparse Givens QR factorization for large kinematic clusters (`> 120` DOFs).
+pub struct SparseGivensQr {
+    pub n_cols: u64,
+    pub rows: Vec<Vec<SparseEntry>>,
+    pub rank: u64,
+}
+
+pub fn SparseGivensQr.new(n_cols: u64) -> SparseGivensQr {
+    let rows: Vec<Vec<SparseEntry>> = Vec.with_capacity(n_cols)
+    let i = 0u64
+    while i < n_cols {
+        rows.push(Vec.new())
+        i += 1u64
+    }
+    SparseGivensQr { n_cols: n_cols, rows: rows, rank: 0u64 }
+}
+
+fn sort_sparse_entries(mut row: Vec<SparseEntry>) {
+    let i = 1u64
+    while i < row.len() {
+        let key = row[i]
+        let j = i
+        while j > 0u64 && row[j - 1u64].col > key.col {
+            row[j] = row[j - 1u64]
+            j -= 1u64
+        }
+        row[j] = key
+        i += 1u64
+    }
+}
+
+pub fn SparseGivensQr.insert_row(mut qr: SparseGivensQr, raw_row: [SparseEntry], tol: f64) -> bool {
+    let row: Vec<SparseEntry> = Vec.new()
+    let ri = 0u64
+    while ri < raw_row.len() {
+        let e = raw_row[ri]
+        if e.col < qr.n_cols && e.val.is_finite() && e.val.abs() > 1e-15 {
+            row.push(e)
+        }
+        ri += 1u64
+    }
+    sort_sparse_entries(mut row)
+
+    let start = 0u64
+    while start < row.len() {
+        let piv_col = row[start].col
+        let x_piv = row[start].val
+        if x_piv.abs() <= tol {
+            start += 1u64
+            continue
+        }
+        if qr.rows[piv_col].len() == 0u64 {
+            let trimmed: Vec<SparseEntry> = Vec.with_capacity(row.len() - start)
+            let k = start
+            while k < row.len() { trimmed.push(row[k]); k += 1u64 }
+            qr.rows[piv_col] = trimmed
+            qr.rank += 1u64
+            return true
+        }
+        let r_old = qr.rows[piv_col].clone()
+        let r_piv = r_old[0u64].val
+        let hyp = (r_piv * r_piv + x_piv * x_piv).sqrt()
+        if hyp <= 1e-18 {
+            start += 1u64
+            continue
+        }
+        let c = r_piv / hyp
+        let s = x_piv / hyp
+        let new_r: Vec<SparseEntry> = Vec.new()
+        let new_x: Vec<SparseEntry> = Vec.new()
+        let ir = 0u64
+        let ix = start
+        while ir < r_old.len() || ix < row.len() {
+            let col = 0u64
+            let rv = 0.0
+            let xv = 0.0
+            if ir < r_old.len() && ix < row.len() {
+                if r_old[ir].col == row[ix].col {
+                    col = r_old[ir].col
+                    rv = r_old[ir].val
+                    xv = row[ix].val
+                    ir += 1u64
+                    ix += 1u64
+                } else if r_old[ir].col < row[ix].col {
+                    col = r_old[ir].col
+                    rv = r_old[ir].val
+                    ir += 1u64
+                } else {
+                    col = row[ix].col
+                    xv = row[ix].val
+                    ix += 1u64
+                }
+            } else if ir < r_old.len() {
+                col = r_old[ir].col
+                rv = r_old[ir].val
+                ir += 1u64
+            } else {
+                col = row[ix].col
+                xv = row[ix].val
+                ix += 1u64
+            }
+            if col == piv_col {
+                new_r.push(SparseEntry { col: col, val: hyp })
+            } else {
+                let nr = c * rv + s * xv
+                let nx = -s * rv + c * xv
+                if nr.abs() > 1e-13 { new_r.push(SparseEntry { col: col, val: nr }) }
+                if nx.abs() > 1e-13 { new_x.push(SparseEntry { col: col, val: nx }) }
+            }
+        }
+        qr.rows[piv_col] = new_r
+        row = new_x
+        start = 0u64
+    }
+    false
+}
+
+/// Exact `O(nnz(R))` reverse dependency propagation through upper-triangular `R`.
+/// Guarantees a coordinate is marked `false` ONLY if it is mathematically proven zero
+/// across the entire nullspace `ker(R)`.
+pub fn SparseGivensQr.movable_coordinates(qr: SparseGivensQr) -> Vec<bool> {
+    let movable: Vec<bool> = Vec.with_capacity(qr.n_cols)
+    let zi = 0u64
+    while zi < qr.n_cols { movable.push(false); zi += 1u64 }
+    let col = qr.n_cols
+    while col > 0u64 {
+        col -= 1u64
+        let r_len = qr.rows[col].len()
+        if r_len == 0u64 {
+            movable[col] = true
+        } else {
+            let k = 1u64
+            while k < r_len {
+                let e = qr.rows[col][k]
+                if e.val.abs() > 1e-12 && movable[e.col] {
+                    movable[col] = true
+                    break
+                }
+                k += 1u64
+            }
+        }
+    }
+    movable
+}
+
+pub fn SparseGivensQr.nullspace_basis_if_small(qr: SparseGivensQr, max_dim: u64) -> Option<Vec<Vec<f64>>> {
+    if qr.rank >= qr.n_cols { return Option<Vec<Vec<f64>>>.None }
+    let null_dim = qr.n_cols - qr.rank
+    if null_dim == 0u64 || null_dim > max_dim { return Option<Vec<Vec<f64>>>.None }
+    let free_cols: Vec<u64> = Vec.new()
+    let c = 0u64
+    while c < qr.n_cols {
+        if qr.rows[c].len() == 0u64 { free_cols.push(c) }
+        c += 1u64
+    }
+    if free_cols.len() != null_dim { return Option<Vec<Vec<f64>>>.None }
+    let basis: Vec<Vec<f64>> = Vec.with_capacity(null_dim)
+    let fi = 0u64
+    while fi < free_cols.len() {
+        let fc = free_cols[fi]
+        let v: Vec<f64> = Vec.with_capacity(qr.n_cols)
+        let zi = 0u64
+        while zi < qr.n_cols { v.push(0.0); zi += 1u64 }
+        v[fc] = 1.0
+        let p = qr.n_cols
+        while p > 0u64 {
+            p -= 1u64
+            if qr.rows[p].len() == 0u64 { continue }
+            let diag = qr.rows[p][0u64].val
+            if diag.abs() <= 1e-15 { continue }
+            let sum = 0.0
+            let k = 1u64
+            while k < qr.rows[p].len() {
+                let e = qr.rows[p][k]
+                sum += e.val * v[e.col]
+                k += 1u64
+            }
+            v[p] = -sum / diag
+        }
+        basis.push(v)
+        fi += 1u64
+    }
+    Option.Some(basis)
+}
+
+fn find_comp_idx(comps: [AssemblyComponent], cid: u32) -> Option<u64> {
+    let i = 0u64
+    while i < comps.len() {
+        if comps[i].id == cid { return Option.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+fn find_in_u64(arr: [u64], target: u64) -> Option<u64> {
+    let i = 0u64
+    while i < arr.len() {
+        if arr[i] == target { return Option.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+@derive(std.Copy)
+struct MateSpan {
+    start: u64,
+    cnt: u64,
+}
+
+fn eval_cluster_residuals(
+    mates: [AssemblyMate],
+    cl_mate_indices: [u64],
+    comp_ids: [u32],
+    base_poses: [Pose3D],
+    free_comp_indices: [u64],
+    free_poses: [Pose3D],
+    l_char_mm: f64,
+    mut spans_out: Vec<MateSpan>,
+    mut frozen_u_out: Vec<[f64; 3]>,
+) -> MateResidualBuf {
+    let buf = new_res_buf()
+    let mi = 0u64
+    while mi < cl_mate_indices.len() {
+        let mate = mates[cl_mate_indices[mi]]
+        let ia = 0u64
+        let ib = 0u64
+        let ci = 0u64
+        while ci < comp_ids.len() {
+            if comp_ids[ci] == mate.comp_a { ia = ci }
+            if comp_ids[ci] == mate.comp_b { ib = ci }
+            ci += 1u64
+        }
+        let pa = match find_in_u64(free_comp_indices, ia) { Option.Some(k) => free_poses[k], Option.None => base_poses[ia] }
+        let pb = match find_in_u64(free_comp_indices, ib) { Option.Some(k) => free_poses[k], Option.None => base_poses[ib] }
+        let def_ax = mate_default_axis(mate.kind)
+        let anc_a = match mate.anchor_a { Option.Some(a) => a, Option.None => MateAnchor.new([0.0, 0.0, 0.0], def_ax) }
+        let wa_n = v3_norm(Quat.rot_vec(pa.q, anc_a.axis))
+        let fu = ortho_basis(wa_n).u
+        let start = buf.scaled.len()
+        eval_single_mate_residuals(mate, pa, pb, l_char_mm, Option.Some(fu), mut buf)
+        spans_out.push(MateSpan { start: start, cnt: buf.scaled.len() - start })
+        frozen_u_out.push(fu)
+        mi += 1u64
+    }
+    buf
+}
+
+fn compute_sparse_jacobian(
+    mates: [AssemblyMate],
+    cl_mate_indices: [u64],
+    comp_ids: [u32],
+    base_poses: [Pose3D],
+    free_comp_indices: [u64],
+    free_poses: [Pose3D],
+    spans: [MateSpan],
+    frozen_us: [[f64; 3]],
+    m_rows: u64,
+    l_char_mm: f64,
+) -> Vec<Vec<SparseEntry>> {
+    let jac: Vec<Vec<SparseEntry>> = Vec.with_capacity(m_rows)
+    let r0 = 0u64
+    while r0 < m_rows { jac.push(Vec.new()); r0 += 1u64 }
+    let eps = 1e-6
+    let inv_2eps = 0.5 / eps
+
+    let mi = 0u64
+    while mi < cl_mate_indices.len() {
+        let mate = mates[cl_mate_indices[mi]]
+        let sp = spans[mi]
+        let fu = frozen_us[mi]
+        let ia = 0u64
+        let ib = 0u64
+        let ci = 0u64
+        while ci < comp_ids.len() {
+            if comp_ids[ci] == mate.comp_a { ia = ci }
+            if comp_ids[ci] == mate.comp_b { ib = ci }
+            ci += 1u64
+        }
+        let ka_opt = find_in_u64(free_comp_indices, ia)
+        let kb_opt = find_in_u64(free_comp_indices, ib)
+        let pa_base = match ka_opt { Option.Some(k) => free_poses[k], Option.None => base_poses[ia] }
+        let pb_base = match kb_opt { Option.Some(k) => free_poses[k], Option.None => base_poses[ib] }
+
+        let side = 0u64
+        while side < 2u64 {
+            let k_opt = if side == 0u64 { ka_opt } else { kb_opt }
+            match k_opt {
+                Option.Some(k) => {
+                    let col_base = 6u64 * k
+                    let ld = 0u64
+                    while ld < 6u64 {
+                        let pa_p = if side == 0u64 { perturb_pose_tangent(pa_base, ld, eps, l_char_mm) } else { pa_base }
+                        let pb_p = if side == 1u64 { perturb_pose_tangent(pb_base, ld, eps, l_char_mm) } else { pb_base }
+                        let pa_m = if side == 0u64 { perturb_pose_tangent(pa_base, ld, -eps, l_char_mm) } else { pa_base }
+                        let pb_m = if side == 1u64 { perturb_pose_tangent(pb_base, ld, -eps, l_char_mm) } else { pb_base }
+                        let bp = new_res_buf()
+                        let bm = new_res_buf()
+                        eval_single_mate_residuals(mate, pa_p, pb_p, l_char_mm, Option.Some(fu), mut bp)
+                        eval_single_mate_residuals(mate, pa_m, pb_m, l_char_mm, Option.Some(fu), mut bm)
+                        let r = 0u64
+                        while r < sp.cnt && r < bp.scaled.len() && r < bm.scaled.len() {
+                            let dv = if bp.is_ang[r] {
+                                wrap_rad(bp.raw[r] - bm.raw[r]) * l_char_mm * inv_2eps
+                            } else {
+                                (bp.scaled[r] - bm.scaled[r]) * inv_2eps
+                            }
+                            if dv.abs() > 1e-14 && dv.is_finite() {
+                                jac[sp.start + r].push(SparseEntry { col: col_base + ld, val: dv })
+                            }
+                            r += 1u64
+                        }
+                        ld += 1u64
+                    }
+                }
+                Option.None => {}
+            }
+            side += 1u64
+        }
+        let r2 = 0u64
+        while r2 < sp.cnt {
+            let row_copy = jac[sp.start + r2].clone()
+            sort_sparse_entries(mut row_copy)
+            jac[sp.start + r2] = row_copy
+            r2 += 1u64
+        }
+        mi += 1u64
+    }
+    jac
+}
+
+fn solve_lm_step_sparse_ldlt(jac: [Vec<SparseEntry>], r_cur: [f64], n_vars: u64, lambda: f64) -> Option<Vec<f64>> {
+    let g_vec: Vec<f64> = Vec.with_capacity(n_vars)
+    let zi = 0u64
+    while zi < n_vars { g_vec.push(0.0); zi += 1u64 }
+    let triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.new()
+    let row = 0u64
+    while row < jac.len() {
+        let rv = r_cur[row]
+        let a = 0u64
+        while a < jac[row].len() {
+            let ea = jac[row][a]
+            g_vec[ea.col] -= ea.val * rv
+            triplets.push(cad_core.fem_direct.SparseTriplet { row: ea.col, col: ea.col, val: ea.val * ea.val })
+            let b = a + 1u64
+            while b < jac[row].len() {
+                let eb = jac[row][b]
+                triplets.push(cad_core.fem_direct.SparseTriplet { row: ea.col, col: eb.col, val: ea.val * eb.val })
+                b += 1u64
+            }
+            a += 1u64
+        }
+        row += 1u64
+    }
+    let di = 0u64
+    while di < n_vars {
+        triplets.push(cad_core.fem_direct.SparseTriplet { row: di, col: di, val: lambda })
+        di += 1u64
+    }
+    let h_csc = cad_core.fem_direct.SparseSymCsc.from_triplets(n_vars, triplets)
+    try {
+        let solved = cad_core.fem_direct.solve_sparse_ldlt(h_csc, g_vec)?
+        let all_fin = true
+        let si = 0u64
+        while si < solved.u.len() {
+            if !solved.u[si].is_finite() { all_fin = false; break }
+            si += 1u64
+        }
+        if all_fin { Option.Some(solved.u) } else { Option<Vec<f64>>.None }
+    } catch {
+        cad_core.fem_direct.FemDirectError { .. } => Option<Vec<f64>>.None,
+    }
+}
+
+/// Solves 3D rigid-body assembly kinematics with connected-cluster decomposition,
+/// hybrid dense (`<= 24` DOFs) / Sparse LDL^T (`> 24` DOFs) Levenberg-Marquardt,
+/// and exact Sparse Givens QR rank + `O(nnz(R))` movability analysis (`Unverified` guard for `rem > 64`).
+pub fn solve_assembly_kinematics(
+    components: [AssemblyComponent],
+    mates: [AssemblyMate],
+    l_char_mm: f64,
+) -> AssemblySolveReport {
+    let l_char = if l_char_mm.is_finite() && l_char_mm > 1.0 { l_char_mm } else { 50.0 }
+    let n_comp = components.len()
+    let comp_ids: Vec<u32> = Vec.with_capacity(n_comp)
+    let poses: Vec<Pose3D> = Vec.with_capacity(n_comp)
+    let dof_status: Vec<ComponentDofStatus> = Vec.with_capacity(n_comp)
+    let i = 0u64
+    while i < n_comp {
+        let c = components[i]
+        comp_ids.push(c.id)
+        poses.push(Pose3D { t: c.translation_mm, q: Quat.from_euler_xyz_deg(c.rotation_deg) })
+        if c.fixed || c.suppressed {
+            dof_status.push(ComponentDofStatus.Fixed)
+        } else {
+            dof_status.push(ComponentDofStatus.UnderConstrained(6u8))
+        }
+        i += 1u64
+    }
+
+    // Collect active mates whose both endpoints exist and are unsuppressed
+    let active_mate_idx: Vec<u64> = Vec.new()
+    let mi0 = 0u64
+    while mi0 < mates.len() {
+        let m = mates[mi0]
+        if !m.suppressed {
+            match find_comp_idx(components, m.comp_a) {
+                Option.Some(ia) => match find_comp_idx(components, m.comp_b) {
+                    Option.Some(ib) => {
+                        if !components[ia].suppressed && !components[ib].suppressed {
+                            active_mate_idx.push(mi0)
+                        }
+                    }
+                    Option.None => {}
+                },
+                Option.None => {}
+            }
+        }
+        mi0 += 1u64
+    }
+
+    // Connected component clustering over free components coupled by active mates
+    let visited_comp: Vec<bool> = Vec.with_capacity(n_comp)
+    let vc = 0u64
+    while vc < n_comp { visited_comp.push(false); vc += 1u64 }
+    let mate_assigned: Vec<bool> = Vec.with_capacity(active_mate_idx.len())
+    let ma0 = 0u64
+    while ma0 < active_mate_idx.len() { mate_assigned.push(false); ma0 += 1u64 }
+
+    let mate_diagnostics: Vec<MateDiagnostic> = Vec.new()
+    let diagnostics: Vec<str> = Vec.new()
+    let cluster_count = 0u64
+    let total_rem_dof = 0u64
+    let max_lin_mm = 0.0
+    let max_ang_deg = 0.0
+    let any_conflicting = false
+    let any_redundant = false
+    let used_sparse_ldlt = false
+    let used_sparse_qr = false
+
+    let seed = 0u64
+    while seed < n_comp {
+        let sc = components[seed]
+        if sc.fixed || sc.suppressed || visited_comp[seed] {
+            seed += 1u64
+            continue
+        }
+        // Check if this free component touches any active mate
+        let touches_any = false
+        let am = 0u64
+        while am < active_mate_idx.len() {
+            let m = mates[active_mate_idx[am]]
+            if m.comp_a == sc.id || m.comp_b == sc.id { touches_any = true; break }
+            am += 1u64
+        }
+        if !touches_any {
+            visited_comp[seed] = true
+            total_rem_dof += 6u64
+            seed += 1u64
+            continue
+        }
+
+        // BFS cluster of coupled free components + their incident mates
+        let cl_free: Vec<u64> = Vec.new()
+        let cl_mates: Vec<u64> = Vec.new()
+        visited_comp[seed] = true
+        cl_free.push(seed)
+        let qh = 0u64
+        while qh < cl_free.len() {
+            let u = cl_free[qh]
+            qh += 1u64
+            let uid = components[u].id
+            let k = 0u64
+            while k < active_mate_idx.len() {
+                if !mate_assigned[k] {
+                    let m = mates[active_mate_idx[k]]
+                    if m.comp_a == uid || m.comp_b == uid {
+                        mate_assigned[k] = true
+                        cl_mates.push(active_mate_idx[k])
+                        let other_id = if m.comp_a == uid { m.comp_b } else { m.comp_a }
+                        match find_comp_idx(components, other_id) {
+                            Option.Some(v) => {
+                                if !components[v].fixed && !components[v].suppressed && !visited_comp[v] {
+                                    visited_comp[v] = true
+                                    cl_free.push(v)
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                k += 1u64
+            }
+        }
+        cluster_count += 1u64
+
+        let n_free_cl = cl_free.len()
+        let n_vars = 6u64 * n_free_cl
+        let free_poses: Vec<Pose3D> = Vec.with_capacity(n_free_cl)
+        let fp_i = 0u64
+        while fp_i < n_free_cl { free_poses.push(poses[cl_free[fp_i]]); fp_i += 1u64 }
+
+        // Levenberg-Marquardt tangent-space optimization
+        let lambda = 1e-4
+        let iter = 0u64
+        while iter < 60u64 && n_vars > 0u64 && cl_mates.len() > 0u64 {
+            let spans: Vec<MateSpan> = Vec.new()
+            let frozen_us: Vec<[f64; 3]> = Vec.new()
+            let rbuf = eval_cluster_residuals(
+                mates, cl_mates, comp_ids, poses, cl_free, free_poses, l_char, mut spans, mut frozen_us,
+            )
+            let m_rows = rbuf.scaled.len()
+            if m_rows == 0u64 { break }
+            let max_r = 0.0
+            let cost_cur = 0.0
+            let finite_ok = true
+            let ri = 0u64
+            while ri < m_rows {
+                let rv = rbuf.scaled[ri]
+                if !rv.is_finite() { finite_ok = false; break }
+                if rv.abs() > max_r { max_r = rv.abs() }
+                cost_cur += rv * rv
+                ri += 1u64
+            }
+            if !finite_ok || max_r < 1e-8 { break }
+
+            let jac = compute_sparse_jacobian(
+                mates, cl_mates, comp_ids, poses, cl_free, free_poses, spans, frozen_us, m_rows, l_char,
+            )
+            let dq_opt = if n_vars <= 24u64 {
+                let h_mat: Vec<f64> = Vec.with_capacity(n_vars * n_vars)
+                let hi = 0u64
+                while hi < n_vars * n_vars { h_mat.push(0.0); hi += 1u64 }
+                let g_vec: Vec<f64> = Vec.with_capacity(n_vars)
+                let gi = 0u64
+                while gi < n_vars { g_vec.push(0.0); gi += 1u64 }
+                let row = 0u64
+                while row < m_rows {
+                    let rv = rbuf.scaled[row]
+                    let a = 0u64
+                    while a < jac[row].len() {
+                        let ea = jac[row][a]
+                        g_vec[ea.col] -= ea.val * rv
+                        h_mat[ea.col * n_vars + ea.col] += ea.val * ea.val
+                        let b = a + 1u64
+                        while b < jac[row].len() {
+                            let eb = jac[row][b]
+                            let p = ea.val * eb.val
+                            h_mat[ea.col * n_vars + eb.col] += p
+                            h_mat[eb.col * n_vars + ea.col] += p
+                            b += 1u64
+                        }
+                        a += 1u64
+                    }
+                    row += 1u64
+                }
+                let di = 0u64
+                while di < n_vars { h_mat[di * n_vars + di] += lambda; di += 1u64 }
+                solve_dense_linear(mut h_mat, mut g_vec, n_vars)
+            } else {
+                used_sparse_ldlt = true
+                solve_lm_step_sparse_ldlt(jac, rbuf.scaled, n_vars, lambda)
+            }
+
+            let dq = match dq_opt {
+                Option.Some(v) => v,
+                Option.None => { lambda = min_f64(lambda * 10.0, 1e8); iter += 1u64; continue }
+            }
+            let max_dq = 0.0
+            let qi = 0u64
+            while qi < dq.len() {
+                if dq[qi].abs() > max_dq { max_dq = dq[qi].abs() }
+                qi += 1u64
+            }
+            if max_dq < 1e-10 { break }
+
+            let poses_try: Vec<Pose3D> = Vec.with_capacity(n_free_cl)
+            let k = 0u64
+            while k < n_free_cl {
+                let d0 = dq[6u64 * k]
+                let d1 = dq[6u64 * k + 1u64]
+                let d2 = dq[6u64 * k + 2u64]
+                let r0 = dq[6u64 * k + 3u64]
+                let r1 = dq[6u64 * k + 4u64]
+                let r2 = dq[6u64 * k + 5u64]
+                let w_norm = (r0 * r0 + r1 * r1 + r2 * r2).sqrt() / l_char
+                let s = if w_norm > 0.7 { 0.7 / w_norm } else { 1.0 }
+                let w = [r0 * s / l_char, r1 * s / l_char, r2 * s / l_char]
+                let base_p = free_poses[k]
+                poses_try.push(Pose3D {
+                    t: [base_p.t[0] + d0, base_p.t[1] + d1, base_p.t[2] + d2],
+                    q: Quat.normalized(Quat.mul(Quat.from_rotvec(w), base_p.q)),
+                })
+                k += 1u64
+            }
+            let sp_try: Vec<MateSpan> = Vec.new()
+            let fu_try: Vec<[f64; 3]> = Vec.new()
+            let r_try = eval_cluster_residuals(
+                mates, cl_mates, comp_ids, poses, cl_free, poses_try, l_char, mut sp_try, mut fu_try,
+            )
+            let cost_try = 0.0
+            let ti = 0u64
+            while ti < r_try.scaled.len() { cost_try += r_try.scaled[ti] * r_try.scaled[ti]; ti += 1u64 }
+            if cost_try.is_finite() && cost_try < cost_cur {
+                free_poses = poses_try
+                lambda = max_f64(lambda * 0.3, 1e-10)
+            } else {
+                lambda = min_f64(lambda * 5.0, 1e8)
+            }
+            iter += 1u64
+        }
+
+        // Final evaluation & Sparse Givens QR rank / DOF / redundancy / conflict analysis
+        let fin_spans: Vec<MateSpan> = Vec.new()
+        let fin_fus: Vec<[f64; 3]> = Vec.new()
+        let r_fin = eval_cluster_residuals(
+            mates, cl_mates, comp_ids, poses, cl_free, free_poses, l_char, mut fin_spans, mut fin_fus,
+        )
+        let m_tot = r_fin.raw.len()
+        let jac_fin = compute_sparse_jacobian(
+            mates, cl_mates, comp_ids, poses, cl_free, free_poses, fin_spans, fin_fus, m_tot, l_char,
+        )
+        if n_vars > 120u64 { used_sparse_qr = true }
+
+        let qr = SparseGivensQr.new(n_vars)
+        let mi = 0u64
+        while mi < cl_mates.len() {
+            let orig_idx = cl_mates[mi]
+            let mate = mates[orig_idx]
+            let sp = fin_spans[mi]
+            let m_lin = 0.0
+            let m_ang = 0.0
+            let non_fin = false
+            let r = sp.start
+            while r < sp.start + sp.cnt {
+                let rv = r_fin.raw[r]
+                if !rv.is_finite() {
+                    non_fin = true
+                } else if r_fin.is_ang[r] {
+                    m_ang = max_f64(m_ang, rv.abs() * 180.0 / PI)
+                } else {
+                    m_lin = max_f64(m_lin, rv.abs())
+                }
+                r += 1u64
+            }
+            max_lin_mm = max_f64(max_lin_mm, m_lin)
+            max_ang_deg = max_f64(max_ang_deg, m_ang)
+
+            let any_active = false
+            let inc_rank = false
+            let r2 = sp.start
+            while r2 < sp.start + sp.cnt {
+                let rn2 = 0.0
+                let ci = 0u64
+                while ci < jac_fin[r2].len() { rn2 += jac_fin[r2][ci].val * jac_fin[r2][ci].val; ci += 1u64 }
+                if rn2 > 1e-12 {
+                    any_active = true
+                    if SparseGivensQr.insert_row(mut qr, jac_fin[r2], 1e-6) { inc_rank = true }
+                }
+                r2 += 1u64
+            }
+
+            let status = MateStatus.Satisfied
+            let severity = "ok"
+            let cause_de = ""
+            let suggestion_de = ""
+            if non_fin || m_lin > 1e-2 || m_ang > 0.1 {
+                any_conflicting = true
+                status = MateStatus.Conflicting
+                severity = "error"
+                let ml = cad_core.sha256.fmt_f64_fixed(m_lin, 3u64)
+                let ma = cad_core.sha256.fmt_f64_fixed(m_ang, 2u64)
+                cause_de = "Konflikt in Verknuepfung '${mate.name}': Restfehler ${ml} mm / ${ma} deg."
+                suggestion_de = "Zielwert pruefen oder konkurrierende Verknuepfung unterdruecken."
+                diagnostics.push(cause_de.clone())
+            } else if any_active && !inc_rank {
+                any_redundant = true
+                status = MateStatus.Redundant
+                severity = "warning"
+                cause_de = "Verknuepfung '${mate.name}' ist redundant / ueberbestimmt."
+                suggestion_de = "Verknuepfung unterdruecken oder entfernen."
+                diagnostics.push(cause_de.clone())
+            }
+            mate_diagnostics.push(MateDiagnostic {
+                mate_id: mate.id,
+                mate_index: orig_idx,
+                name: mate.name.clone(),
+                status: status,
+                severity: severity,
+                cause_de: cause_de,
+                suggestion_de: suggestion_de,
+                residual_mm: m_lin,
+                angular_residual_deg: m_ang,
+            })
+            mi += 1u64
+        }
+
+        let rem = if n_vars > qr.rank { n_vars - qr.rank } else { 0u64 }
+        total_rem_dof += rem
+
+        // Update solved poses
+        let k_up = 0u64
+        while k_up < n_free_cl {
+            poses[cl_free[k_up]] = free_poses[k_up]
+            k_up += 1u64
+        }
+
+        // Exact local DOF classification with honest `Unverified` guard when rem > 64!
+        if rem == 0u64 {
+            let k = 0u64
+            while k < n_free_cl { dof_status[cl_free[k]] = ComponentDofStatus.FullyConstrained; k += 1u64 }
+        } else {
+            match SparseGivensQr.nullspace_basis_if_small(qr, 64u64) {
+                Option.Some(nb) => {
+                    let d_null = nb.len()
+                    let k = 0u64
+                    while k < n_free_cl {
+                        let sub: Vec<f64> = Vec.with_capacity(6u64 * d_null)
+                        let r = 0u64
+                        while r < 6u64 {
+                            let j = 0u64
+                            while j < d_null {
+                                sub.push(nb[j][6u64 * k + r])
+                                j += 1u64
+                            }
+                            r += 1u64
+                        }
+                        let cd = dense_rank(mut sub, 6u64, d_null, 1e-6)
+                        if cd == 0u64 {
+                            dof_status[cl_free[k]] = ComponentDofStatus.FullyConstrained
+                        } else {
+                            let capped = if cd > 6u64 { 6u8 } else { cd.to_u8() }
+                            dof_status[cl_free[k]] = ComponentDofStatus.UnderConstrained(capped)
+                        }
+                        k += 1u64
+                    }
+                }
+                Option.None => {
+                    let movable = SparseGivensQr.movable_coordinates(qr)
+                    let k = 0u64
+                    while k < n_free_cl {
+                        let any_mov = false
+                        let r = 0u64
+                        while r < 6u64 {
+                            if movable[6u64 * k + r] { any_mov = true; break }
+                            r += 1u64
+                        }
+                        if !any_mov {
+                            dof_status[cl_free[k]] = ComponentDofStatus.FullyConstrained
+                        } else {
+                            dof_status[cl_free[k]] = ComponentDofStatus.Unverified
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        seed += 1u64
+    }
+
+    // Also evaluate any mates strictly between two fixed components
+    let am_fix = 0u64
+    while am_fix < active_mate_idx.len() {
+        if !mate_assigned[am_fix] {
+            let orig_idx = active_mate_idx[am_fix]
+            let mate = mates[orig_idx]
+            let ia = match find_comp_idx(components, mate.comp_a) { Option.Some(v) => v, Option.None => 0u64 }
+            let ib = match find_comp_idx(components, mate.comp_b) { Option.Some(v) => v, Option.None => 0u64 }
+            let buf = new_res_buf()
+            eval_single_mate_residuals(mate, poses[ia], poses[ib], l_char, Option<[f64; 3]>.None, mut buf)
+            let m_lin = 0.0
+            let m_ang = 0.0
+            let r = 0u64
+            while r < buf.raw.len() {
+                if buf.is_ang[r] { m_ang = max_f64(m_ang, buf.raw[r].abs() * 180.0 / PI) }
+                else { m_lin = max_f64(m_lin, buf.raw[r].abs()) }
+                r += 1u64
+            }
+            max_lin_mm = max_f64(max_lin_mm, m_lin)
+            max_ang_deg = max_f64(max_ang_deg, m_ang)
+            let status = if m_lin > 1e-2 || m_ang > 0.1 {
+                any_conflicting = true
+                MateStatus.Conflicting
+            } else {
+                any_redundant = true
+                MateStatus.Redundant
+            }
+            let sev = match status { MateStatus.Conflicting => "error", _ => "warning" }
+            mate_diagnostics.push(MateDiagnostic {
+                mate_id: mate.id,
+                mate_index: orig_idx,
+                name: mate.name.clone(),
+                status: status,
+                severity: sev,
+                cause_de: "Beide Komponenten der Verknuepfung '${mate.name}' sind fixiert.",
+                suggestion_de: "Fixierung einer Komponente aufheben.",
+                residual_mm: m_lin,
+                angular_residual_deg: m_ang,
+            })
+        }
+        am_fix += 1u64
+    }
+
+    let final_status = if any_conflicting {
+        AssemblySolveStatus.Inconsistent
+    } else if any_redundant {
+        AssemblySolveStatus.OverConstrained
+    } else if total_rem_dof == 0u64 {
+        AssemblySolveStatus.FullyConstrained
+    } else {
+        AssemblySolveStatus.UnderConstrained
+    }
+
+    let solved_poses: Vec<SolvedComponentPose> = Vec.with_capacity(n_comp)
+    let pi = 0u64
+    while pi < n_comp {
+        solved_poses.push(SolvedComponentPose {
+            component_id: components[pi].id,
+            translation_mm: poses[pi].t,
+            rotation_deg: Quat.to_euler_xyz_deg(poses[pi].q),
+            dof_status: dof_status[pi],
+        })
+        pi += 1u64
+    }
+
+    AssemblySolveReport {
+        status: final_status,
+        poses: solved_poses,
+        mate_diagnostics: mate_diagnostics,
+        diagnostics: diagnostics,
+        remaining_dof: total_rem_dof,
+        mate_residual_mm: max_lin_mm,
+        mate_angular_residual_deg: max_ang_deg,
+        cluster_count: cluster_count,
+        used_sparse_ldlt: used_sparse_ldlt,
+        used_sparse_qr: used_sparse_qr,
+    }
+}
+
+/// Computes exact minimum Euclidean distance and closest boundary points between two AABBs.
+pub fn aabb_closest_points(a: Aabb3D, b: Aabb3D) -> AabbClosestResult {
+    let pa: [f64; 3] = [0.0, 0.0, 0.0]
+    let pb: [f64; 3] = [0.0, 0.0, 0.0]
+    let d2 = 0.0
+    let k = 0u64
+    while k < 3u64 {
+        if a.max[k] < b.min[k] {
+            pa[k] = a.max[k]
+            pb[k] = b.min[k]
+            let g = b.min[k] - a.max[k]
+            d2 += g * g
+        } else if b.max[k] < a.min[k] {
+            pa[k] = a.min[k]
+            pb[k] = b.max[k]
+            let g = a.min[k] - b.max[k]
+            d2 += g * g
+        } else {
+            let mid = 0.5 * (max_f64(a.min[k], b.min[k]) + min_f64(a.max[k], b.max[k]))
+            pa[k] = mid
+            pb[k] = mid
+        }
+        k += 1u64
+    }
+    AabbClosestResult { dist_mm: d2.sqrt(), point_a: pa, point_b: pb }
+}
+
+fn aabb_min_dist_sq(a: Aabb3D, b: Aabb3D) -> f64 {
+    let d2 = 0.0
+    let k = 0u64
+    while k < 3u64 {
+        let gap = if a.max[k] < b.min[k] {
+            b.min[k] - a.max[k]
+        } else if b.max[k] < a.min[k] {
+            a.min[k] - b.max[k]
+        } else {
+            0.0
+        }
+        d2 += gap * gap
+        k += 1u64
+    }
+    d2
+}
+
+struct AssemblyBvhNode {
+    box3: Aabb3D,
+    left: u64,
+    right: u64,
+    start: u64,
+    count: u64,
+}
+
+fn sort_indices_by_axis(aabbs: [Aabb3D], mut indices: Vec<u64>, start: u64, end: u64, axis: u64) {
+    let i = start + 1u64
+    while i < end {
+        let key = indices[i]
+        let ckey = 0.5 * (aabbs[key].min[axis] + aabbs[key].max[axis])
+        let j = i
+        while j > start {
+            let prev = indices[j - 1u64]
+            let cprev = 0.5 * (aabbs[prev].min[axis] + aabbs[prev].max[axis])
+            if cprev < ckey || (cprev == ckey && prev < key) { break }
+            indices[j] = prev
+            j -= 1u64
+        }
+        indices[j] = key
+        i += 1u64
+    }
+}
+
+fn build_bvh_node(
+    aabbs: [Aabb3D],
+    mut indices: Vec<u64>,
+    mut nodes: Vec<AssemblyBvhNode>,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let bmin = [INF, INF, INF]
+    let bmax = [-INF, -INF, -INF]
+    let cmin = [INF, INF, INF]
+    let cmax = [-INF, -INF, -INF]
+    let p = start
+    while p < end {
+        let ab = aabbs[indices[p]]
+        let k = 0u64
+        while k < 3u64 {
+            bmin[k] = min_f64(bmin[k], ab.min[k])
+            bmax[k] = max_f64(bmax[k], ab.max[k])
+            let c = 0.5 * (ab.min[k] + ab.max[k])
+            cmin[k] = min_f64(cmin[k], c)
+            cmax[k] = max_f64(cmax[k], c)
+            k += 1u64
+        }
+        p += 1u64
+    }
+    let count = end - start
+    let my_idx = nodes.len()
+    nodes.push(AssemblyBvhNode {
+        box3: Aabb3D { min: bmin, max: bmax },
+        left: NO_NODE,
+        right: NO_NODE,
+        start: start,
+        count: count,
+    })
+    if count <= 4u64 {
+        return my_idx
+    }
+    let ex = cmax[0] - cmin[0]
+    let ey = cmax[1] - cmin[1]
+    let ez = cmax[2] - cmin[2]
+    let axis = if ex >= ey && ex >= ez { 0u64 } else if ey >= ez { 1u64 } else { 2u64 }
+    sort_indices_by_axis(aabbs, mut indices, start, end, axis)
+    let mid = start + count / 2u64
+    let left = build_bvh_node(aabbs, mut indices, mut nodes, start, mid)
+    let right = build_bvh_node(aabbs, mut indices, mut nodes, mid, end)
+    nodes[my_idx].left = left
+    nodes[my_idx].right = right
+    my_idx
+}
+
+fn query_bvh_pair(
+    nodes: [AssemblyBvhNode],
+    indices: [u64],
+    aabbs: [Aabb3D],
+    na: u64,
+    nb: u64,
+    max_d2: f64,
+    mut out: Vec<BroadphasePair>,
+) {
+    let a = nodes[na]
+    let b = nodes[nb]
+    if aabb_min_dist_sq(a.box3, b.box3) > max_d2 { return }
+    let a_leaf = a.left == NO_NODE
+    let b_leaf = b.left == NO_NODE
+    if a_leaf && b_leaf {
+        if na == nb {
+            let p = a.start
+            while p < a.start + a.count {
+                let i = indices[p]
+                let q = p + 1u64
+                while q < a.start + a.count {
+                    let j = indices[q]
+                    let d2 = aabb_min_dist_sq(aabbs[i], aabbs[j])
+                    if d2 <= max_d2 {
+                        let lo = if i < j { i } else { j }
+                        let hi = if i < j { j } else { i }
+                        out.push(BroadphasePair { i: lo, j: hi, dist_mm: d2.sqrt() })
+                    }
+                    q += 1u64
+                }
+                p += 1u64
+            }
+        } else {
+            let p = a.start
+            while p < a.start + a.count {
+                let i = indices[p]
+                let q = b.start
+                while q < b.start + b.count {
+                    let j = indices[q]
+                    let d2 = aabb_min_dist_sq(aabbs[i], aabbs[j])
+                    if d2 <= max_d2 {
+                        let lo = if i < j { i } else { j }
+                        let hi = if i < j { j } else { i }
+                        out.push(BroadphasePair { i: lo, j: hi, dist_mm: d2.sqrt() })
+                    }
+                    q += 1u64
+                }
+                p += 1u64
+            }
+        }
+        return
+    }
+    if na == nb {
+        query_bvh_pair(nodes, indices, aabbs, a.left, a.left, max_d2, mut out)
+        query_bvh_pair(nodes, indices, aabbs, a.right, a.right, max_d2, mut out)
+        query_bvh_pair(nodes, indices, aabbs, a.left, a.right, max_d2, mut out)
+    } else if a_leaf || (!b_leaf && b.count > a.count) {
+        query_bvh_pair(nodes, indices, aabbs, na, b.left, max_d2, mut out)
+        query_bvh_pair(nodes, indices, aabbs, na, b.right, max_d2, mut out)
+    } else {
+        query_bvh_pair(nodes, indices, aabbs, a.left, nb, max_d2, mut out)
+        query_bvh_pair(nodes, indices, aabbs, a.right, nb, max_d2, mut out)
+    }
+}
+
+/// Hierarchical 3D AABB BVH broad-phase query returning all component index pairs `(i, j, dist_mm)`
+/// (`i < j`) whose AABB minimum separation is `<= max_dist_mm`.
+pub fn query_assembly_broadphase_pairs(aabbs: [Aabb3D], max_dist_mm: f64) -> Vec<BroadphasePair> {
+    let n = aabbs.len()
+    let pairs: Vec<BroadphasePair> = Vec.new()
+    if n < 2u64 || !max_dist_mm.is_finite() || max_dist_mm < 0.0 {
+        return pairs
+    }
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { indices.push(i); i += 1u64 }
+    let nodes: Vec<AssemblyBvhNode> = Vec.with_capacity(2u64 * n)
+    let root = build_bvh_node(aabbs, mut indices, mut nodes, 0u64, n)
+    let max_d2 = max_dist_mm * max_dist_mm + 1e-12
+    query_bvh_pair(nodes, indices, aabbs, root, root, max_d2, mut pairs)
+
+    let si = 1u64
+    while si < pairs.len() {
+        let key = pairs[si]
+        let j = si
+        while j > 0u64 && (pairs[j - 1u64].i > key.i || (pairs[j - 1u64].i == key.i && pairs[j - 1u64].j > key.j)) {
+            pairs[j] = pairs[j - 1u64]
+            j -= 1u64
+        }
+        pairs[j] = key
+        si += 1u64
+    }
+    pairs
+}
+
+pub fn bom_to_csv(bom: [BomItem]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + bom.len() * 80u64)
+    out.push_str("Pos;Artikelnummer;Benennung;Werkstoff;Menge;Einzelmasse_g;Gesamtmasse_g;Volumen_cm3\n")
+    let i = 0u64
+    while i < bom.len() {
+        let row = bom[i]
+        let um = cad_core.sha256.fmt_f64_fixed(row.unit_mass_grams, 1u64)
+        let tm = cad_core.sha256.fmt_f64_fixed(row.total_mass_grams, 1u64)
+        let vc = cad_core.sha256.fmt_f64_fixed(row.volume_cm3, 2u64)
+        out.push_str("${row.item_no};${row.part_number};${row.name};${row.material};${row.quantity};${um};${tm};${vc}\n")
+        i += 1u64
+    }
+    out.into_str_lossy()
+}

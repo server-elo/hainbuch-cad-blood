@@ -1,0 +1,580 @@
+namespace cad_core.cam
+
+// CNC CAM Tool Library, Material Machinability Speeds/Feeds, Kay-Kajiya Swept-Cylinder
+// Fixture Collision Detector, ISO Fanuc / Siemens 840D / Heidenhain TNC 640 Postprocessors,
+// and Cross-Dialect Postprocessor Validator (wired to cad_core.cam_advanced).
+// 1:1 port of crates/hainbuch-core/src/cam.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+pub const CAM_DRAFT_DISCLAIMER: str =
+    "ENTWURF / NICHT MASCHINENGEPRUEFT - Kontinuierliche 2.5D-Swept-Capsule Rohteil-, Werkzeug-, Halter- & Spannmittel-Vorpruefung aktiv. Vor Maschinenlauf extern pruefen!"
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ToolType {
+    FaceMill,
+    EndMill,
+    BallMill,
+    Drill,
+}
+
+@derive(std.Json)
+pub struct CamTool {
+    pub number: u32,
+    pub name: str,
+    pub tool_type: ToolType,
+    pub diameter_mm: f64,
+    pub flutes: u32,
+    pub cutting_speed_m_min: f64,
+    pub feed_per_tooth_mm: f64,
+    pub rpm: u32,
+    pub feed_mm_min: f64,
+    pub flute_length_mm: f64,
+    pub holder_diameter_mm: f64,
+    pub stickout_mm: f64,
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn CamTool.with_material(
+    number: u32,
+    name: str,
+    tool_type: ToolType,
+    diameter_mm: f64,
+    flutes: u32,
+    base_vc: f64,
+    fz: f64,
+    mat: cad_core.materials.MaterialKind,
+) -> CamTool {
+    let factor = match mat {
+        cad_core.materials.MaterialKind.Aluminum6061 => 2.2,
+        cad_core.materials.MaterialKind.BrassCuZn39Pb3 => 1.8,
+        cad_core.materials.MaterialKind.PomDelrin => 2.6,
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4 => 1.0,
+        cad_core.materials.MaterialKind.Stainless304 => 0.72,
+        cad_core.materials.MaterialKind.TitaniumTi6Al4V => 0.45,
+        cad_core.materials.MaterialKind.CarbonFiberCFRP => 1.4,
+        cad_core.materials.MaterialKind.Inconel718 => 0.28,
+        cad_core.materials.MaterialKind.MagnesiumAZ91D => 2.8,
+        cad_core.materials.MaterialKind.CarbonCeramicCCMR => 0.20,
+        cad_core.materials.MaterialKind.RubberMotorsport => 1.6,
+    }
+    let vc = base_vc * factor
+    let rpm_f = (1000.0 * vc) / (PI * max_f64(diameter_mm, 0.5))
+    let rpm = clamp_f64(rpm_f.round(), 400.0, 18000.0).to_u32()
+    let feed = clamp_f64(rpm.to_f64() * flutes.to_f64() * fz, 60.0, 6000.0)
+    let flute_len = match tool_type {
+        ToolType.FaceMill => 18.0,
+        ToolType.EndMill => 32.0,
+        ToolType.BallMill => 24.0,
+        ToolType.Drill => 62.0,
+    }
+    let holder_dia = match tool_type {
+        ToolType.FaceMill => 63.0,
+        ToolType.EndMill => 46.0,
+        ToolType.BallMill => 42.0,
+        ToolType.Drill => 46.0,
+    }
+    let stickout = match tool_type {
+        ToolType.FaceMill => 58.0,
+        ToolType.EndMill => 68.0,
+        ToolType.BallMill => 62.0,
+        ToolType.Drill => 82.0,
+    }
+    CamTool {
+        number: number,
+        name: name.clone(),
+        tool_type: tool_type,
+        diameter_mm: diameter_mm,
+        flutes: flutes,
+        cutting_speed_m_min: vc,
+        feed_per_tooth_mm: fz,
+        rpm: rpm,
+        feed_mm_min: feed,
+        flute_length_mm: flute_len,
+        holder_diameter_mm: holder_dia,
+        stickout_mm: stickout,
+    }
+}
+
+pub fn default_tool_library(mat: cad_core.materials.MaterialKind) -> Vec<CamTool> {
+    let tools: Vec<CamTool> = Vec.new()
+    tools.push(CamTool.with_material(1u32, "Planfraeser D50 Z5", ToolType.FaceMill, 50.0, 5u32, 180.0, 0.12, mat))
+    tools.push(CamTool.with_material(2u32, "Schaftfraeser D10 Z4", ToolType.EndMill, 10.0, 4u32, 140.0, 0.06, mat))
+    tools.push(CamTool.with_material(3u32, "Kugelfraeser D6 Z2", ToolType.BallMill, 6.0, 2u32, 160.0, 0.05, mat))
+    tools.push(CamTool.with_material(4u32, "VHM-Spiralbohrer D6.6", ToolType.Drill, 6.6, 2u32, 95.0, 0.08, mat))
+    tools.push(CamTool.with_material(5u32, "5-Achs Schaftfraeser D8 Z4", ToolType.EndMill, 8.0, 4u32, 150.0, 0.05, mat))
+    tools
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum PostProcessor {
+    IsoFanuc,
+    Siemens840D,
+    HeidenhainTnc,
+}
+
+pub fn PostProcessor.label(p: PostProcessor) -> str {
+    match p {
+        PostProcessor.IsoFanuc => "ISO / Fanuc (DIN 66025)",
+        PostProcessor.Siemens840D => "Siemens Sinumerik 840D",
+        PostProcessor.HeidenhainTnc => "Heidenhain TNC 640 (Klartext / DMU 50)",
+    }
+}
+
+pub fn PostProcessor.file_ext(p: PostProcessor) -> str {
+    match p {
+        PostProcessor.IsoFanuc => "nc",
+        PostProcessor.Siemens840D => "mpf",
+        PostProcessor.HeidenhainTnc => "h",
+    }
+}
+
+@derive(std.Copy, std.Json)
+pub struct MachineEnvelope {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+}
+
+pub fn MachineEnvelope.default() -> MachineEnvelope {
+    MachineEnvelope {
+        x_min: -250.0,
+        x_max: 250.0,
+        y_min: -225.0,
+        y_max: 225.0,
+        z_min: -150.0,
+        z_max: 250.0,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum CamVerificationStatus {
+    UnverifiedDraft,
+}
+
+pub struct FixtureBox {
+    pub name: str,
+    pub min_cad: [f64; 3],
+    pub max_cad: [f64; 3],
+}
+
+@derive(std.Copy)
+pub struct CamMove3D {
+    pub from_mm: [f64; 3],
+    pub to_mm: [f64; 3],
+    pub rapid: bool,
+    pub tool_number: u32,
+}
+
+pub struct CamSafetyReport {
+    pub travel_violations: Vec<str>,
+    pub rapid_collisions: Vec<str>,
+    pub holder_collisions: Vec<str>,
+    pub fixture_collisions: Vec<str>,
+    pub postprocessor_warnings: Vec<str>,
+    pub nc_syntax_verified_blocks: u64,
+    pub nc_syntax_errors: Vec<str>,
+    pub envelope_checks_passed: bool,
+    pub verification_status: CamVerificationStatus,
+    pub disclaimer: str,
+}
+
+/// Exact continuous parameter interval `[t_lo, t_hi] subset [0, 1]` where linearly moving 2D point
+/// `(ax + t*vx, az + t*vz)` is within horizontal distance `radius` of `(cx, cz)`.
+pub fn swept_disk_interval(
+    ax: f64,
+    az: f64,
+    vx: f64,
+    vz: f64,
+    cx: f64,
+    cz: f64,
+    radius: f64,
+) -> Option<[f64; 2]> {
+    let dx0 = ax - cx
+    let dz0 = az - cz
+    let r2 = radius * radius
+    let a = vx * vx + vz * vz
+    if a < 1e-12 {
+        return if dx0 * dx0 + dz0 * dz0 <= r2 { Option.Some([0.0, 1.0]) } else { Option<[f64; 2]>.None }
+    }
+    let b = 2.0 * (dx0 * vx + dz0 * vz)
+    let c = dx0 * dx0 + dz0 * dz0 - r2
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return Option<[f64; 2]>.None }
+    let sd = disc.sqrt()
+    let t0 = max_f64((-b - sd) / (2.0 * a), 0.0)
+    let t1 = min_f64((-b + sd) / (2.0 * a), 1.0)
+    if t0 <= t1 { Option.Some([t0, t1]) } else { Option<[f64; 2]>.None }
+}
+
+/// Exact continuous Kay-Kajiya slab intersection testing whether vertically-oriented cylinder
+/// `[py + y_lo_off .. py + y_hi_off]` of `radius` swept from `from` to `to` intersects box `[bmin..bmax]`.
+pub fn swept_cylinder_hits_fixture(
+    from: [f64; 3],
+    to: [f64; 3],
+    radius: f64,
+    y_lo_off: f64,
+    y_hi_off: f64,
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+) -> Option<f64> {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    let lo = [bmin[0] - radius, bmin[1] - y_hi_off + 0.1, bmin[2] - radius]
+    let hi = [bmax[0] + radius, bmax[1] - y_lo_off - 0.1, bmax[2] + radius]
+    let tmin = 0.0
+    let tmax = 1.0
+    let k = 0u64
+    while k < 3u64 {
+        if d[k].abs() < 1e-12 {
+            if from[k] < lo[k] || from[k] > hi[k] { return Option<f64>.None }
+        } else {
+            let inv = 1.0 / d[k]
+            let t1 = (lo[k] - from[k]) * inv
+            let t2 = (hi[k] - from[k]) * inv
+            let ta = if t1 < t2 { t1 } else { t2 }
+            let tb = if t1 < t2 { t2 } else { t1 }
+            tmin = max_f64(tmin, ta)
+            tmax = min_f64(tmax, tb)
+            if tmin > tmax { return Option<f64>.None }
+        }
+        k += 1u64
+    }
+    Option.Some(tmin)
+}
+
+fn contains_str(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let lim = hb.len() - nb.len()
+    let i = 0u64
+    while i <= lim {
+        let ok = true
+        let j = 0u64
+        while j < nb.len() {
+            if hb[i + j] != nb[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn starts_with_str(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if pb.len() > sb.len() { return false }
+    let i = 0u64
+    while i < pb.len() {
+        if sb[i] != pb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn trim_line(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let a = 0u64
+    while a < n && (raw[a] == 32u8 || raw[a] == 9u8 || raw[a] == 13u8) { a += 1u64 }
+    let b = n
+    while b > a && (raw[b - 1u64] == 32u8 || raw[b - 1u64] == 9u8 || raw[b - 1u64] == 13u8) { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b { out.push_byte(raw[i]); i += 1u64 }
+    out.into_str_lossy()
+}
+
+fn strip_hh_lineno(line: str) -> str {
+    let t = trim_line(line)
+    let raw = std.bytes.of_str(t)
+    let sp = 0u64
+    while sp < raw.len() && raw[sp] >= 48u8 && raw[sp] <= 57u8 { sp += 1u64 }
+    if sp > 0u64 && sp < raw.len() && raw[sp] == 32u8 {
+        let out = std.bytes.Bytes.with_capacity(raw.len() - sp - 1u64)
+        let i = sp + 1u64
+        while i < raw.len() { out.push_byte(raw[i]); i += 1u64 }
+        return trim_line(out.into_str_lossy())
+    }
+    t
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let raw = std.bytes.of_str(s)
+    let lines: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == 10u8 {
+            let out = std.bytes.Bytes.with_capacity(i - start)
+            let k = start
+            while k < i { out.push_byte(raw[k]); k += 1u64 }
+            lines.push(out.into_str_lossy())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+/// Validates controller-specific NC syntax to prevent cross-dialect token leakage.
+pub fn validate_postprocessor_output(gcode: str, post: PostProcessor) -> Vec<str> {
+    let warnings: Vec<str> = Vec.new()
+    if !contains_str(gcode, "NICHT MASCHINENGEPRUEFT") {
+        warnings.push("Fehlender Sicherheits-Entwurfshinweis im NC-Kopf")
+    }
+    let lines = split_lines(gcode)
+    match post {
+        PostProcessor.IsoFanuc => {
+            if !contains_str(gcode, "G90") || !contains_str(gcode, "M30") {
+                warnings.push("ISO/Fanuc: G90 oder M30 fehlt")
+            }
+        }
+        PostProcessor.Siemens840D => {
+            if !contains_str(gcode, "G54") || !contains_str(gcode, "M30") {
+                warnings.push("Siemens 840D: G54 oder M30 fehlt")
+            }
+            let has_iso_cyc = false
+            let has_g531 = false
+            let li = 0u64
+            while li < lines.len() {
+                let t = trim_line(lines[li])
+                if !starts_with_str(t, ";") {
+                    if starts_with_str(t, "G83 ") || starts_with_str(t, "G84 ") || starts_with_str(t, "G74 ") {
+                        has_iso_cyc = true
+                    }
+                    if contains_str(t, "G53.1") { has_g531 = true }
+                }
+                li += 1u64
+            }
+            if has_iso_cyc {
+                warnings.push("Siemens 840D: Unkonvertiertes ISO G83/G84/G74 gefunden (erwartet CYCLE83/CYCLE84)")
+            }
+            if has_g531 {
+                warnings.push("Siemens 840D: Unkonvertiertes ISO/Fanuc G53.1 gefunden (erwartet CYCLE800)")
+            }
+        }
+        PostProcessor.HeidenhainTnc => {
+            if !contains_str(gcode, "BEGIN PGM ") || !contains_str(gcode, "END PGM ") || !contains_str(gcode, "BLK FORM 0.1") {
+                warnings.push("Heidenhain TNC: BEGIN PGM, BLK FORM oder END PGM fehlt")
+            }
+            let has_iso = false
+            let has_g531 = false
+            let li = 0u64
+            while li < lines.len() {
+                let rest = strip_hh_lineno(lines[li])
+                if !starts_with_str(rest, ";") {
+                    if starts_with_str(rest, "G00 ")
+                        || starts_with_str(rest, "G01 ")
+                        || starts_with_str(rest, "G43 ")
+                        || starts_with_str(rest, "G83 ")
+                        || starts_with_str(rest, "G84 ")
+                        || starts_with_str(rest, "G74 ")
+                    {
+                        has_iso = true
+                    }
+                    if contains_str(rest, "G53.1") { has_g531 = true }
+                }
+                li += 1u64
+            }
+            if has_iso {
+                warnings.push("Heidenhain TNC: ISO G-Code-Zeile im Klartext-Programm gefunden")
+            }
+            if has_g531 {
+                warnings.push("Heidenhain TNC: ISO/Fanuc G53.1 im Klartext-Programm gefunden (erwartet PLANE SPATIAL)")
+            }
+        }
+    }
+    warnings
+}
+
+/// Formats a clean CNC NC program in the requested controller dialect (ISO/Fanuc, Siemens 840D,
+/// or Heidenhain TNC 640 Klartext) with full safety headers and toolpath moves.
+pub fn postprocess_moves_to_nc(
+    program_name: str,
+    post: PostProcessor,
+    tool: CamTool,
+    moves: [CamMove3D],
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64 + moves.len() * 48u64)
+    let feed_s = cad_core.sha256.fmt_f64_fixed(tool.feed_mm_min, 0u64)
+    match post {
+        PostProcessor.IsoFanuc => {
+            out.push_str("%\nO1001 (${program_name} - NICHT MASCHINENGEPRUEFT)\n")
+            out.push_str("G90 G17 G40 G49 G80 G21\nG54\n")
+            out.push_str("T${tool.number} M06\nS${tool.rpm} M03\nM08\n")
+            let i = 0u64
+            while i < moves.len() {
+                let m = moves[i]
+                let x = cad_core.sha256.fmt_f64_fixed(m.to_mm[0], 3u64)
+                let y = cad_core.sha256.fmt_f64_fixed(m.to_mm[1], 3u64)
+                let z = cad_core.sha256.fmt_f64_fixed(m.to_mm[2], 3u64)
+                if m.rapid {
+                    out.push_str("G00 X${x} Y${y} Z${z}\n")
+                } else {
+                    out.push_str("G01 X${x} Y${y} Z${z} F${feed_s}\n")
+                }
+                i += 1u64
+            }
+            out.push_str("M09\nM05\nM30\n%\n")
+        }
+        PostProcessor.Siemens840D => {
+            out.push_str("; ${program_name} - NICHT MASCHINENGEPRUEFT (SIEMENS 840D)\n")
+            out.push_str("G90 G17 G40 G710\nG54\n")
+            out.push_str("T=\"T${tool.number}\" D1\nM6\nS${tool.rpm} M3\nM8\n")
+            let i = 0u64
+            while i < moves.len() {
+                let m = moves[i]
+                let x = cad_core.sha256.fmt_f64_fixed(m.to_mm[0], 3u64)
+                let y = cad_core.sha256.fmt_f64_fixed(m.to_mm[1], 3u64)
+                let z = cad_core.sha256.fmt_f64_fixed(m.to_mm[2], 3u64)
+                if m.rapid {
+                    out.push_str("G0 X${x} Y${y} Z${z}\n")
+                } else {
+                    out.push_str("G1 X${x} Y${y} Z${z} F${feed_s}\n")
+                }
+                i += 1u64
+            }
+            out.push_str("M9\nM5\nM30\n")
+        }
+        PostProcessor.HeidenhainTnc => {
+            let x0 = cad_core.sha256.fmt_f64_fixed(stock_min[0], 1u64)
+            let y0 = cad_core.sha256.fmt_f64_fixed(stock_min[1], 1u64)
+            let z0 = cad_core.sha256.fmt_f64_fixed(stock_min[2], 1u64)
+            let x1 = cad_core.sha256.fmt_f64_fixed(stock_max[0], 1u64)
+            let y1 = cad_core.sha256.fmt_f64_fixed(stock_max[1], 1u64)
+            let z1 = cad_core.sha256.fmt_f64_fixed(stock_max[2], 1u64)
+            out.push_str("0 BEGIN PGM ${program_name} MM\n")
+            out.push_str("1 ; NICHT MASCHINENGEPRUEFT - ENTWURF\n")
+            out.push_str("2 BLK FORM 0.1 Z X${x0} Y${y0} Z${z0}\n")
+            out.push_str("3 BLK FORM 0.2 X${x1} Y${y1} Z${z1}\n")
+            out.push_str("4 TOOL CALL ${tool.number} Z S${tool.rpm}\n")
+            let ln = 5u64
+            let i = 0u64
+            while i < moves.len() {
+                let m = moves[i]
+                let x = cad_core.sha256.fmt_f64_fixed(m.to_mm[0], 3u64)
+                let y = cad_core.sha256.fmt_f64_fixed(m.to_mm[1], 3u64)
+                let z = cad_core.sha256.fmt_f64_fixed(m.to_mm[2], 3u64)
+                if m.rapid {
+                    out.push_str("${ln} L X${x} Y${y} Z${z} FMAX\n")
+                } else {
+                    out.push_str("${ln} L X${x} Y${y} Z${z} F${feed_s}\n")
+                }
+                ln += 1u64
+                i += 1u64
+            }
+            out.push_str("${ln} M30\n")
+            let end_ln = ln + 1u64
+            out.push_str("${end_ln} END PGM ${program_name} MM\n")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Validates travel envelope, swept-cylinder fixture/holder clearance, postprocessor dialect
+/// cleanliness, and full NC block syntax via `cad_core.cam_advanced.verify_nc_program_syntax`.
+pub fn validate_cam_program_safety(
+    gcode: str,
+    post: PostProcessor,
+    moves: [CamMove3D],
+    tools: [CamTool],
+    envelope: MachineEnvelope,
+    fixtures: [FixtureBox],
+) -> CamSafetyReport {
+    let travel_v: Vec<str> = Vec.new()
+    let rapid_c: Vec<str> = Vec.new()
+    let holder_c: Vec<str> = Vec.new()
+    let fixture_c: Vec<str> = Vec.new()
+
+    let mi = 0u64
+    while mi < moves.len() {
+        let m = moves[mi]
+        let p = m.to_mm
+        if p[0] < envelope.x_min || p[0] > envelope.x_max
+            || p[1] < envelope.y_min || p[1] > envelope.y_max
+            || p[2] < envelope.z_min || p[2] > envelope.z_max
+        {
+            travel_v.push("Verfahrbereich ueberschritten bei Satz #${mi}")
+        }
+        let r_tool = 5.0
+        let r_holder = 23.0
+        let stickout = 65.0
+        let ti = 0u64
+        while ti < tools.len() {
+            if tools[ti].number == m.tool_number {
+                r_tool = 0.5 * tools[ti].diameter_mm
+                r_holder = 0.5 * tools[ti].holder_diameter_mm
+                stickout = tools[ti].stickout_mm
+                break
+            }
+            ti += 1u64
+        }
+        let fi = 0u64
+        while fi < fixtures.len() {
+            let fx = fixtures[fi]
+            match swept_cylinder_hits_fixture(m.from_mm, m.to_mm, r_tool, 0.0, stickout, fx.min_cad, fx.max_cad) {
+                Option.Some(_) => {
+                    fixture_c.push("Werkzeugkollision mit Spannmittel '${fx.name}' bei Satz #${mi}")
+                    if m.rapid {
+                        rapid_c.push("Eilgang-Kollision mit '${fx.name}' bei Satz #${mi}")
+                    }
+                }
+                Option.None => {}
+            }
+            match swept_cylinder_hits_fixture(m.from_mm, m.to_mm, r_holder, stickout, stickout + 60.0, fx.min_cad, fx.max_cad) {
+                Option.Some(_) => {
+                    holder_c.push("Werkzeughalter-Kollision mit '${fx.name}' bei Satz #${mi}")
+                }
+                Option.None => {}
+            }
+            fi += 1u64
+        }
+        mi += 1u64
+    }
+
+    let post_w = validate_postprocessor_output(gcode, post)
+    let rtcp = match post {
+        PostProcessor.IsoFanuc => cad_core.cam_advanced.RtcpController.FanucG434,
+        PostProcessor.Siemens840D => cad_core.cam_advanced.RtcpController.SiemensTraori,
+        PostProcessor.HeidenhainTnc => cad_core.cam_advanced.RtcpController.HeidenhainM128,
+    }
+    let syn = cad_core.cam_advanced.verify_nc_program_syntax(gcode, rtcp)
+    let passed = travel_v.len() == 0u64
+        && rapid_c.len() == 0u64
+        && holder_c.len() == 0u64
+        && fixture_c.len() == 0u64
+        && post_w.len() == 0u64
+        && syn.errors.len() == 0u64
+
+    CamSafetyReport {
+        travel_violations: travel_v,
+        rapid_collisions: rapid_c,
+        holder_collisions: holder_c,
+        fixture_collisions: fixture_c,
+        postprocessor_warnings: post_w,
+        nc_syntax_verified_blocks: syn.motion_blocks,
+        nc_syntax_errors: syn.errors,
+        envelope_checks_passed: passed,
+        verification_status: CamVerificationStatus.UnverifiedDraft,
+        disclaimer: CAM_DRAFT_DISCLAIMER,
+    }
+}

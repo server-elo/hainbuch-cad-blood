@@ -1,0 +1,673 @@
+namespace cad_core.fem_gci
+
+// FEM Adaptive Mesh Convergence, Exact Non-Uniform 3-Grid & Independent 4-Grid
+// Richardson Extrapolation / Roache Grid Convergence Index (ASME V&V 20-2009).
+// 1:1 port of the discretization verification engine in crates/hainbuch-core/src/fem.rs.
+
+const INF: f64 = 1.0e308
+const MAX_P: f64 = 25.0
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn cbrt_pos(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else { std.f64.pow(x, 1.0 / 3.0) }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum FemMesherKind {
+    VoxelHex8,
+    AutoConformalTet4,
+    ConformalTet4Gmsh,
+    ConformalTet10Gmsh,
+}
+
+/// Configuration for automatic adaptive FEM mesh convergence refinement with singularity detection.
+pub struct AdaptiveConvergenceConfig {
+    pub start_resolution: u64,
+    pub max_resolution: u64,
+    pub resolution_step: u64,
+    pub max_dofs: u64,
+    pub max_memory_bytes: u64,
+    pub target_disp_rel_pct: f64,
+    pub target_energy_rel_pct: f64,
+    pub target_stress_rel_pct: f64,
+    pub require_3grid_richardson: bool,
+    pub require_4grid_verification: bool,
+    pub max_gci_disp_pct: Option<f64>,
+    pub max_gci_energy_pct: Option<f64>,
+    pub probe_points_mm: Vec<[f64; 3]>,
+}
+
+pub fn AdaptiveConvergenceConfig.default() -> AdaptiveConvergenceConfig {
+    AdaptiveConvergenceConfig {
+        start_resolution: 6u64,
+        max_resolution: 16u64,
+        resolution_step: 3u64,
+        max_dofs: 60_000u64,
+        max_memory_bytes: 512u64 * 1024u64 * 1024u64,
+        target_disp_rel_pct: 2.0,
+        target_energy_rel_pct: 3.0,
+        target_stress_rel_pct: 5.0,
+        require_3grid_richardson: true,
+        require_4grid_verification: false,
+        max_gci_disp_pct: Option<f64>.None,
+        max_gci_energy_pct: Option<f64>.None,
+        probe_points_mm: Vec.new(),
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum FemVerificationLevel {
+    Unverified,
+    NumericalConvergence,
+    ThreeGridVerified,
+    FourGridVerified,
+    IndependentlyValidated,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ConvergenceVerdict {
+    Converged,
+    StressSingularityDetected,
+    BudgetExhausted,
+    NotVerified,
+    Cancelled,
+    Failed,
+}
+
+/// Classification of 3-grid Richardson convergence behavior (ASME V&V 20-2009 / Roache GCI).
+@derive(std.Copy, std.Eq, std.Json)
+pub enum GciConvergenceStatus {
+    AsymptoticMonotonic,
+    NonAsymptoticMonotonic,
+    StationaryUnverified,
+    OrderUnresolved,
+    Oscillatory,
+    Divergent,
+    InsufficientRefinement,
+}
+
+@derive(std.Json)
+pub struct DiscretizationEstimate {
+    pub observed_order_disp: f64,
+    pub observed_order_energy: f64,
+    pub extrapolated_displacement_mm: f64,
+    pub gci_disp_fine_pct: f64,
+    pub extrapolated_strain_energy_mj: f64,
+    pub gci_energy_fine_pct: f64,
+    pub monotonic_convergence: bool,
+    pub asymptotic_ratio_disp: Option<f64>,
+    pub asymptotic_ratio_energy: Option<f64>,
+    pub disp_status: GciConvergenceStatus,
+    pub energy_status: GciConvergenceStatus,
+    pub asymptotic_range_verified: bool,
+    pub r12: f64,
+    pub r23: f64,
+    pub refinement_ratio_source: str,
+    pub richardson_residual_disp: Option<f64>,
+    pub richardson_residual_energy: Option<f64>,
+    pub fourth_grid_verified: Option<bool>,
+    pub fourth_grid_relative_error_pct: Option<f64>,
+    pub fourth_grid_energy_relative_error_pct: Option<f64>,
+    pub gci_probe_stress_fine_pct: Option<f64>,
+    pub fourth_grid_stress_relative_error_pct: Option<f64>,
+    pub fourth_grid_probe_stress_verified: Option<bool>,
+}
+
+@derive(std.Json)
+pub struct AdaptiveConvergenceStep {
+    pub grid_resolution: u64,
+    pub num_elements: u64,
+    pub num_dofs: u64,
+    pub characteristic_h_mm: Option<f64>,
+    pub max_displacement_mm: f64,
+    pub strain_energy_mj: f64,
+    pub max_von_mises_mpa: f64,
+    pub probe_von_mises_mpa: Vec<Option<f64>>,
+    pub disp_delta_pct: Option<f64>,
+    pub energy_delta_pct: Option<f64>,
+    pub stress_delta_pct: Option<f64>,
+    pub equilibrium_error_rel: f64,
+    pub elapsed_ms: f64,
+}
+
+/// Symmetric, sign- and zero-safe relative percentage change between `previous` and `current`.
+pub fn relative_change_pct(previous: f64, current: f64, floor: f64) -> Option<f64> {
+    if !previous.is_finite() || !current.is_finite() || !floor.is_finite() || floor <= 0.0 {
+        return Option<f64>.None
+    }
+    let scale = max_f64(max_f64(previous.abs(), current.abs()), floor)
+    Option<f64>.Some(((current - previous).abs() / scale) * 100.0)
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub struct FemBudgetEstimate {
+    pub estimated_dofs: u64,
+    pub estimated_memory_bytes: u64,
+}
+
+/// Conservative pre-solve estimate of `(estimated_dofs, estimated_memory_bytes)`.
+pub fn estimate_fem_dofs_and_memory_bytes(
+    grid_resolution: u64,
+    mesher: FemMesherKind,
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+) -> FemBudgetEstimate {
+    let dx = max_f64((bbox_max[0] - bbox_min[0]).abs(), 1e-3)
+    let dy = max_f64((bbox_max[1] - bbox_min[1]).abs(), 1e-3)
+    let dz = max_f64((bbox_max[2] - bbox_min[2]).abs(), 1e-3)
+    let max_d = max_f64(max_f64(dx, dy), dz)
+    let r = clamp_u64(grid_resolution, 2u64, 64u64).to_f64()
+    let nx = max_f64(((dx / max_d) * r).ceil(), 2.0).to_u64()
+    let ny = max_f64(((dy / max_d) * r).ceil(), 2.0).to_u64()
+    let nz = max_f64(((dz / max_d) * r).ceil(), 2.0).to_u64()
+    let base_nodes = (nx + 1u64) * (ny + 1u64) * (nz + 1u64)
+    let node_mult = match mesher {
+        FemMesherKind.VoxelHex8 => 1.0,
+        FemMesherKind.AutoConformalTet4 => 1.35,
+        FemMesherKind.ConformalTet4Gmsh => 1.35,
+        FemMesherKind.ConformalTet10Gmsh => 6.0,
+    }
+    let bytes_per_dof = match mesher {
+        FemMesherKind.VoxelHex8 => 1_600u64,
+        FemMesherKind.AutoConformalTet4 => 1_800u64,
+        FemMesherKind.ConformalTet4Gmsh => 1_800u64,
+        FemMesherKind.ConformalTet10Gmsh => 3_200u64,
+    }
+    let est_nodes = (base_nodes.to_f64() * node_mult).ceil().to_u64()
+    let est_dofs = est_nodes * 3u64
+    FemBudgetEstimate {
+        estimated_dofs: est_dofs,
+        estimated_memory_bytes: est_dofs * bytes_per_dof,
+    }
+}
+
+/// Stage-2 post-mesh solver memory estimate directly from actual mesh topology.
+pub fn estimate_actual_fem_solver_bytes(ndof: u64, num_elements: u64, nodes_per_elem: u64) -> u64 {
+    let local_dofs = nodes_per_elem * 3u64
+    let mesh_and_vec_bytes = ndof * 64u64 + num_elements * nodes_per_elem * 16u64
+    let elem_upper_entries = local_dofs * (local_dofs + 1u64) / 2u64
+    let coo_bytes = num_elements * elem_upper_entries * 24u64
+    let csr_and_factor_bytes = if nodes_per_elem == 10u64 {
+        ndof * 3_200u64
+    } else if nodes_per_elem == 8u64 {
+        ndof * 1_600u64
+    } else {
+        ndof * 1_800u64
+    }
+    mesh_and_vec_bytes + coo_bytes + csr_and_factor_bytes
+}
+
+@derive(std.Copy, std.Eq)
+pub struct RichardsonRoot {
+    pub order: f64,
+    pub rel_residual: f64,
+}
+
+fn eval_richardson_lhs(p: f64, r12: f64, r23: f64, lim_zero: f64) -> f64 {
+    let a = std.f64.pow(r23, p)
+    let b = std.f64.pow(r12, p) - 1.0
+    let denom = a - 1.0
+    if denom.abs() < 1e-15 { lim_zero } else { (a * b) / denom }
+}
+
+/// Exact root-finder for the general non-uniform Richardson convergence equation (Celik / ASME V&V 20):
+/// `(r23^p * (r12^p - 1)) / (r23^p - 1) = |e12| / |e23|`.
+/// Strictly returns `None` when unbracketed on `[1e-4, 25.0]` or residual `> 1e-6`.
+pub fn solve_richardson_order_nonuniform(r12: f64, r23: f64, abs_ratio: f64) -> Option<RichardsonRoot> {
+    if !r12.is_finite() || !r23.is_finite() || !abs_ratio.is_finite()
+        || r12 <= 1.0 || r23 <= 1.0 || abs_ratio <= 0.0
+    {
+        return Option<RichardsonRoot>.None
+    }
+    let lim_zero = r12.ln() / r23.ln()
+    if abs_ratio <= lim_zero + 1e-12 {
+        return Option<RichardsonRoot>.None
+    }
+    let lo = 1e-4
+    let f_lo = eval_richardson_lhs(lo, r12, r23, lim_zero)
+    if !f_lo.is_finite() || f_lo > abs_ratio {
+        return Option<RichardsonRoot>.None
+    }
+    let hi = 1.0
+    while hi < MAX_P {
+        let f_hi = eval_richardson_lhs(hi, r12, r23, lim_zero)
+        if !f_hi.is_finite() { return Option<RichardsonRoot>.None }
+        if f_hi >= abs_ratio { break }
+        hi = min_f64(hi * 2.0, MAX_P)
+    }
+    let f_hi = eval_richardson_lhs(hi, r12, r23, lim_zero)
+    if !f_hi.is_finite() || f_hi < abs_ratio {
+        return Option<RichardsonRoot>.None
+    }
+    let it = 0u64
+    while it < 96u64 {
+        let mid = 0.5 * (lo + hi)
+        let fm = eval_richardson_lhs(mid, r12, r23, lim_zero)
+        if !fm.is_finite() { return Option<RichardsonRoot>.None }
+        if fm < abs_ratio { lo = mid } else { hi = mid }
+        it += 1u64
+    }
+    let p = 0.5 * (lo + hi)
+    let f_p = eval_richardson_lhs(p, r12, r23, lim_zero)
+    if !p.is_finite() || !f_p.is_finite() {
+        return Option<RichardsonRoot>.None
+    }
+    let rel_residual = (f_p - abs_ratio).abs() / max_f64(abs_ratio, 1.0)
+    if rel_residual > 1e-6 {
+        return Option<RichardsonRoot>.None
+    }
+    Option<RichardsonRoot>.Some(RichardsonRoot { order: p, rel_residual: rel_residual })
+}
+
+@derive(std.Copy)
+pub struct QuantityGci {
+    pub order: f64,
+    pub extrapolated: f64,
+    pub gci_fine_pct: f64,
+    pub asymptotic_ratio: Option<f64>,
+    pub richardson_residual: Option<f64>,
+    pub status: GciConvergenceStatus,
+}
+
+fn is_monotonic_status(s: GciConvergenceStatus) -> bool {
+    s == GciConvergenceStatus.AsymptoticMonotonic || s == GciConvergenceStatus.NonAsymptoticMonotonic
+}
+
+/// Evaluates 3-grid Richardson GCI for a single scalar output quantity with stagnation separation
+/// (`StationaryUnverified`), formal-order asymptotic ratio verification, and uncapped GCI.
+pub fn evaluate_quantity_gci(
+    f1: f64,
+    f2: f64,
+    f3: f64,
+    r12: f64,
+    r23: f64,
+    formal_p: f64,
+) -> QuantityGci {
+    let e12 = f2 - f1
+    let e23 = f3 - f2
+    let scale = max_f64(max_f64(max_f64(f3.abs(), f2.abs()), f1.abs()), 1e-9)
+    if e23.abs() <= 1e-12 * scale && e12.abs() <= 1e-12 * scale {
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 0.0,
+            asymptotic_ratio: Option<f64>.None,
+            richardson_residual: Option<f64>.None,
+            status: GciConvergenceStatus.StationaryUnverified,
+        }
+    }
+
+    let rel23_pct = relative_change_pct(f2, f3, 1e-9) ?? INF
+    let rel12_pct = relative_change_pct(f1, f2, 1e-9) ?? INF
+
+    if e12.abs() <= 1e-15 * scale {
+        let denom = max_f64(std.f64.pow(r23, formal_p) - 1.0, 1e-6)
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: Option<f64>.None,
+            richardson_residual: Option<f64>.None,
+            status: GciConvergenceStatus.Divergent,
+        }
+    }
+    if e23.abs() <= 1e-12 * scale {
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 0.0,
+            asymptotic_ratio: Option<f64>.None,
+            richardson_residual: Option<f64>.None,
+            status: GciConvergenceStatus.OrderUnresolved,
+        }
+    }
+
+    let ratio_signed = e23 / e12
+    let lim_zero = r12.ln() / r23.ln()
+    if ratio_signed < 0.0 {
+        let denom = max_f64(std.f64.pow(r23, formal_p) - 1.0, 1e-6)
+        let st = if e23.abs() * r12.ln() >= e12.abs() * r23.ln() {
+            GciConvergenceStatus.Divergent
+        } else {
+            GciConvergenceStatus.Oscillatory
+        }
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: Option<f64>.None,
+            richardson_residual: Option<f64>.None,
+            status: st,
+        }
+    }
+
+    let abs_ratio = e12.abs() / max_f64(e23.abs(), 1e-30)
+    if !abs_ratio.is_finite() || abs_ratio <= lim_zero + 1e-12 {
+        let denom = max_f64(std.f64.pow(r23, formal_p) - 1.0, 1e-6)
+        return QuantityGci {
+            order: formal_p,
+            extrapolated: f3,
+            gci_fine_pct: 3.0 * rel23_pct / denom,
+            asymptotic_ratio: Option<f64>.None,
+            richardson_residual: Option<f64>.None,
+            status: GciConvergenceStatus.Divergent,
+        }
+    }
+
+    let p_obs = min_f64(formal_p, 0.5)
+    let rich_res: Option<f64> = Option<f64>.None
+    let has_valid_order = false
+    match solve_richardson_order_nonuniform(r12, r23, abs_ratio) {
+        .Some(rt) => {
+            if rt.order.is_finite() && rt.order >= 0.05 {
+                p_obs = rt.order
+                rich_res = Option<f64>.Some(rt.rel_residual)
+                has_valid_order = true
+            }
+        }
+        .None => {}
+    }
+
+    let denom23 = max_f64(std.f64.pow(r23, p_obs) - 1.0, 1e-6)
+    let raw_gci_fine = rel23_pct / denom23
+
+    let formal_denom23 = max_f64(std.f64.pow(r23, formal_p) - 1.0, 1e-6)
+    let formal_denom12 = max_f64(std.f64.pow(r12, formal_p) - 1.0, 1e-6)
+    let formal_gci_fine = rel23_pct / formal_denom23
+    let formal_gci_coarse = rel12_pct / formal_denom12
+    let asymp_ratio: Option<f64> = if has_valid_order && formal_gci_fine > 1e-12 && formal_gci_coarse.is_finite() {
+        Option<f64>.Some(formal_gci_coarse / (std.f64.pow(r23, formal_p) * formal_gci_fine))
+    } else {
+        Option<f64>.None
+    }
+    let order_consistent_with_formal = has_valid_order && p_obs >= 0.5 * formal_p && p_obs <= 1.5 * formal_p
+    let ar_ok = match asymp_ratio {
+        .Some(ar) => ar.is_finite() && ar >= 0.75 && ar <= 1.25,
+        .None => false,
+    }
+    let in_asymptotic_range = order_consistent_with_formal && ar_ok
+    let fs = if in_asymptotic_range { 1.25 } else { 3.0 }
+    let status = if !has_valid_order {
+        GciConvergenceStatus.OrderUnresolved
+    } else if in_asymptotic_range {
+        GciConvergenceStatus.AsymptoticMonotonic
+    } else {
+        GciConvergenceStatus.NonAsymptoticMonotonic
+    }
+    let ext = f3 + e23 / denom23
+    QuantityGci {
+        order: p_obs,
+        extrapolated: ext,
+        gci_fine_pct: fs * raw_gci_fine,
+        asymptotic_ratio: asymp_ratio,
+        richardson_residual: rich_res,
+        status: status,
+    }
+}
+
+fn get_probe_opt(step: AdaptiveConvergenceStep, idx: u64) -> Option<f64> {
+    if idx < step.probe_von_mises_mpa.len() {
+        step.probe_von_mises_mpa[idx]
+    } else {
+        Option<f64>.None
+    }
+}
+
+/// Computes full 3-grid & non-circular independent 4-grid Richardson GCI discretization estimate
+/// over a sequence of refined `AdaptiveConvergenceStep` runs.
+pub fn compute_richardson_gci(
+    steps: Vec<AdaptiveConvergenceStep>,
+    mesher: FemMesherKind,
+) -> Option<DiscretizationEstimate> {
+    let n = steps.len()
+    if n < 3u64 { return Option<DiscretizationEstimate>.None }
+    let s1 = steps[n - 3u64]
+    let s2 = steps[n - 2u64]
+    let s3 = steps[n - 1u64]
+    if !s1.max_displacement_mm.is_finite() || !s2.max_displacement_mm.is_finite() || !s3.max_displacement_mm.is_finite()
+        || !s1.strain_energy_mj.is_finite() || !s2.strain_energy_mj.is_finite() || !s3.strain_energy_mj.is_finite()
+    {
+        return Option<DiscretizationEstimate>.None
+    }
+
+    let r12 = 0.0f64
+    let r23 = 0.0f64
+    let ref_src = "ElementCountCubeRoot"
+    let used_h = match (s1.characteristic_h_mm, s2.characteristic_h_mm, s3.characteristic_h_mm) {
+        (.Some(h1), .Some(h2), .Some(h3)) => {
+            if h1.is_finite() && h2.is_finite() && h3.is_finite() && h3 > 0.0 && h1 > h2 && h2 > h3 {
+                r12 = h1 / h2
+                r23 = h2 / h3
+                ref_src = "CharacteristicMeshSize"
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+    if !used_h {
+        if s1.num_elements == 0u64 || s2.num_elements <= s1.num_elements || s3.num_elements <= s2.num_elements {
+            return Option<DiscretizationEstimate>.None
+        }
+        r12 = cbrt_pos(s2.num_elements.to_f64() / s1.num_elements.to_f64())
+        r23 = cbrt_pos(s3.num_elements.to_f64() / s2.num_elements.to_f64())
+    }
+    if !r12.is_finite() || !r23.is_finite() || r12 <= 1.02 || r23 <= 1.02 {
+        return Option<DiscretizationEstimate>.None
+    }
+    let formal_p = match mesher {
+        FemMesherKind.ConformalTet10Gmsh => 2.0,
+        _ => 1.0,
+    }
+
+    let q_u = evaluate_quantity_gci(s1.max_displacement_mm, s2.max_displacement_mm, s3.max_displacement_mm, r12, r23, formal_p)
+    let q_e = evaluate_quantity_gci(s1.strain_energy_mj, s2.strain_energy_mj, s3.strain_energy_mj, r12, r23, formal_p)
+    let monotonic = is_monotonic_status(q_u.status) && is_monotonic_status(q_e.status)
+    let asymptotic_range_verified = q_u.status == GciConvergenceStatus.AsymptoticMonotonic
+        && q_e.status == GciConvergenceStatus.AsymptoticMonotonic
+
+    // 3-grid local 3D stress probe GCI
+    let n_probes = s3.probe_von_mises_mpa.len()
+    let gci_probe_stress_fine_pct: Option<f64> = if n_probes > 0u64 {
+        let worst_gci = 0.0f64
+        let all_valid = true
+        let k = 0u64
+        while k < n_probes {
+            match (get_probe_opt(s1, k), get_probe_opt(s2, k), get_probe_opt(s3, k)) {
+                (.Some(p1), .Some(p2), .Some(p3)) => {
+                    if p1.is_finite() && p2.is_finite() && p3.is_finite() {
+                        let qp = evaluate_quantity_gci(p1, p2, p3, r12, r23, formal_p)
+                        if qp.gci_fine_pct.is_finite() {
+                            worst_gci = max_f64(worst_gci, qp.gci_fine_pct)
+                        } else {
+                            all_valid = false
+                        }
+                    } else {
+                        all_valid = false
+                    }
+                }
+                _ => { all_valid = false }
+            }
+            k += 1u64
+        }
+        if all_valid { Option<f64>.Some(worst_gci) } else { Option<f64>.None }
+    } else {
+        Option<f64>.None
+    }
+
+    // Independent non-circular 4-grid check when n >= 4
+    let fourth_grid_verified: Option<bool> = Option<bool>.None
+    let fourth_grid_rel_u: Option<f64> = Option<f64>.None
+    let fourth_grid_rel_e: Option<f64> = Option<f64>.None
+    let fourth_grid_rel_s: Option<f64> = Option<f64>.None
+    let fourth_grid_probe_ok: Option<bool> = Option<bool>.None
+
+    if n >= 4u64 {
+        let prefix: Vec<AdaptiveConvergenceStep> = Vec.with_capacity(n - 1u64)
+        let pi = 0u64
+        while pi + 1u64 < n {
+            prefix.push(steps[pi].clone())
+            pi += 1u64
+        }
+        match compute_richardson_gci(prefix, mesher) {
+            .Some(pred3) => {
+                let s0 = steps[n - 4u64]
+                let u4 = s3.max_displacement_mm
+                let u3 = s2.max_displacement_mm
+                let u_ext = pred3.extrapolated_displacement_mm
+                let e4 = s3.strain_energy_mj
+                let e3 = s2.strain_energy_mj
+                let e_ext = pred3.extrapolated_strain_energy_mj
+                if u4.is_finite() && u3.is_finite() && u_ext.is_finite()
+                    && e4.is_finite() && e3.is_finite() && e_ext.is_finite()
+                    && pred3.gci_disp_fine_pct.is_finite() && pred3.gci_energy_fine_pct.is_finite()
+                {
+                    let scale_u = max_f64(max_f64(u4.abs(), u_ext.abs()), 1e-12)
+                    let err4_u_pct = ((u4 - u_ext).abs() / scale_u) * 100.0
+                    let closer_u = (u4 - u_ext).abs() < (u3 - u_ext).abs()
+                    let within_band_u = err4_u_pct <= max_f64(pred3.gci_disp_fine_pct, 1e-6)
+
+                    let scale_e = max_f64(max_f64(e4.abs(), e_ext.abs()), 1e-12)
+                    let err4_e_pct = ((e4 - e_ext).abs() / scale_e) * 100.0
+                    let closer_e = (e4 - e_ext).abs() < (e3 - e_ext).abs()
+                    let within_band_e = err4_e_pct <= max_f64(pred3.gci_energy_fine_pct, 1e-6)
+
+                    let probes_pass = true
+                    if n_probes > 0u64 {
+                        let all_p_ok = true
+                        let worst_p_err = 0.0f64
+                        let any_p_err = false
+                        let k = 0u64
+                        while k < n_probes {
+                            match (get_probe_opt(s0, k), get_probe_opt(s1, k), get_probe_opt(s2, k), get_probe_opt(s3, k)) {
+                                (.Some(p1), .Some(p2), .Some(p3), .Some(p4)) => {
+                                    if p1.is_finite() && p2.is_finite() && p3.is_finite() && p4.is_finite() {
+                                        let qp_c = evaluate_quantity_gci(p1, p2, p3, pred3.r12, pred3.r23, formal_p)
+                                        let qp_f = evaluate_quantity_gci(p2, p3, p4, r12, r23, formal_p)
+                                        let p_ext = qp_c.extrapolated
+                                        let sc_p = max_f64(max_f64(p4.abs(), p_ext.abs()), 1e-6)
+                                        let ep = ((p4 - p_ext).abs() / sc_p) * 100.0
+                                        if ep.is_finite() {
+                                            worst_p_err = max_f64(worst_p_err, ep)
+                                            any_p_err = true
+                                        }
+                                        let closer_p = (p4 - p_ext).abs() < (p3 - p_ext).abs()
+                                        let within_p = qp_c.gci_fine_pct.is_finite() && ep <= max_f64(qp_c.gci_fine_pct, 1e-6)
+                                        if !(is_monotonic_status(qp_c.status) && is_monotonic_status(qp_f.status) && closer_p && within_p) {
+                                            all_p_ok = false
+                                        }
+                                    } else {
+                                        all_p_ok = false
+                                    }
+                                }
+                                _ => { all_p_ok = false }
+                            }
+                            k += 1u64
+                        }
+                        probes_pass = all_p_ok
+                        fourth_grid_probe_ok = Option<bool>.Some(all_p_ok)
+                        if any_p_err { fourth_grid_rel_s = Option<f64>.Some(worst_p_err) }
+                    } else {
+                        let qs = evaluate_quantity_gci(s0.max_von_mises_mpa, s1.max_von_mises_mpa, s2.max_von_mises_mpa, pred3.r12, pred3.r23, formal_p)
+                        if is_monotonic_status(qs.status) && qs.extrapolated.is_finite() && s3.max_von_mises_mpa.is_finite() {
+                            let sc_s = max_f64(max_f64(s3.max_von_mises_mpa.abs(), qs.extrapolated.abs()), 1e-6)
+                            fourth_grid_rel_s = Option<f64>.Some(((s3.max_von_mises_mpa - qs.extrapolated).abs() / sc_s) * 100.0)
+                        }
+                    }
+
+                    let ok = pred3.monotonic_convergence && monotonic
+                        && err4_u_pct.is_finite() && err4_e_pct.is_finite()
+                        && within_band_u && closer_u
+                        && within_band_e && closer_e
+                        && probes_pass
+                    fourth_grid_verified = Option<bool>.Some(ok)
+                    fourth_grid_rel_u = Option<f64>.Some(err4_u_pct)
+                    fourth_grid_rel_e = Option<f64>.Some(err4_e_pct)
+                } else {
+                    fourth_grid_verified = Option<bool>.Some(false)
+                    if n_probes > 0u64 { fourth_grid_probe_ok = Option<bool>.Some(false) }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    Option<DiscretizationEstimate>.Some(DiscretizationEstimate {
+        observed_order_disp: q_u.order,
+        observed_order_energy: q_e.order,
+        extrapolated_displacement_mm: q_u.extrapolated,
+        gci_disp_fine_pct: q_u.gci_fine_pct,
+        extrapolated_strain_energy_mj: q_e.extrapolated,
+        gci_energy_fine_pct: q_e.gci_fine_pct,
+        monotonic_convergence: monotonic,
+        asymptotic_ratio_disp: q_u.asymptotic_ratio,
+        asymptotic_ratio_energy: q_e.asymptotic_ratio,
+        disp_status: q_u.status,
+        energy_status: q_e.status,
+        asymptotic_range_verified: asymptotic_range_verified,
+        r12: r12,
+        r23: r23,
+        refinement_ratio_source: ref_src,
+        richardson_residual_disp: q_u.richardson_residual,
+        richardson_residual_energy: q_e.richardson_residual,
+        fourth_grid_verified: fourth_grid_verified,
+        fourth_grid_relative_error_pct: fourth_grid_rel_u,
+        fourth_grid_energy_relative_error_pct: fourth_grid_rel_e,
+        gci_probe_stress_fine_pct: gci_probe_stress_fine_pct,
+        fourth_grid_stress_relative_error_pct: fourth_grid_rel_s,
+        fourth_grid_probe_stress_verified: fourth_grid_probe_ok,
+    })
+}
+
+/// Evaluates whether a `DiscretizationEstimate` satisfies strict engineering release gates
+/// (blocks StationaryUnverified, OrderUnresolved, Oscillatory, Divergent, failed 4-grid check).
+pub fn classify_verification_level(
+    est: Option<DiscretizationEstimate>,
+    cfg: AdaptiveConvergenceConfig,
+    step_deltas_converged: bool,
+) -> FemVerificationLevel {
+    if !step_deltas_converged { return FemVerificationLevel.Unverified }
+    let max_u = cfg.max_gci_disp_pct ?? max_f64(2.0 * cfg.target_disp_rel_pct, 0.5)
+    let max_e = cfg.max_gci_energy_pct ?? max_f64(2.0 * cfg.target_energy_rel_pct, 0.5)
+    match est {
+        .None => {
+            if cfg.require_3grid_richardson || cfg.require_4grid_verification {
+                FemVerificationLevel.Unverified
+            } else {
+                FemVerificationLevel.NumericalConvergence
+            }
+        }
+        .Some(d) => {
+            if !d.monotonic_convergence { return FemVerificationLevel.Unverified }
+            if !d.gci_disp_fine_pct.is_finite() || !d.gci_energy_fine_pct.is_finite() {
+                return FemVerificationLevel.Unverified
+            }
+            if d.gci_disp_fine_pct > max_u || d.gci_energy_fine_pct > max_e {
+                return FemVerificationLevel.Unverified
+            }
+            match d.fourth_grid_verified {
+                .Some(false) => FemVerificationLevel.Unverified,
+                .Some(true) => FemVerificationLevel.FourGridVerified,
+                .None => {
+                    if cfg.require_4grid_verification {
+                        FemVerificationLevel.Unverified
+                    } else {
+                        FemVerificationLevel.ThreeGridVerified
+                    }
+                }
+            }
+        }
+    }
+}

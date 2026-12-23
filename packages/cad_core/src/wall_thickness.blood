@@ -1,0 +1,728 @@
+namespace cad_core.wall_thickness
+
+// 3D Local Wall-Thickness & Minimum-Ligament Map Analyzer:
+// - 3D Uniform Voxel Grid with Amanatides-Woo DDA traversal
+// - Exact Möller-Trumbore inward-normal ray casting
+// - Geometric chordal sag discretization uncertainty
+// - Explicit 3-state verdict (Pass / Fail / NotVerified)
+// - Unmeasured vertices are NEVER silently replaced with mean_thickness_mm!
+// 1:1 port of crates/hainbuch-core/src/wall_thickness.rs.
+
+const INF: f64 = 1.0e308
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Explicit 3-state verification verdict for wall-thickness analysis.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum WallThicknessStatus {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+/// Explicit per-vertex measurement state: unmeasured vertices are NEVER silently replaced with a mean.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ThicknessSample {
+    Measured { value_mm: f64, uncertainty_mm: f64 },
+    Unmeasured,
+    InvalidGeometry,
+}
+
+/// Optional curved B-Rep face metadata attached to a surface mesh for chordal-sag uncertainty.
+@derive(std.Copy)
+pub struct SurfaceFaceMeta {
+    pub id: u32,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+    pub axis_origin: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// Pure-Blood indexed triangle surface mesh for 3D wall-thickness, mesh-fit, diff & 3MF export.
+pub struct SurfaceMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub vert_face_ids: Vec<u32>,
+    pub faces: Vec<SurfaceFaceMeta>,
+}
+
+/// A spatially clustered thin-wall / minimum-ligament critical location.
+@derive(std.Copy)
+pub struct ThinWallHotspot {
+    pub position_mm: [f64; 3],
+    pub opposing_point_mm: [f64; 3],
+    pub thickness_mm: f64,
+    pub face_id: u32,
+    pub opposing_face_id: u32,
+}
+
+/// Complete 3D local wall-thickness audit report.
+pub struct WallThicknessReport {
+    pub status: WallThicknessStatus,
+    pub passed: bool,
+    pub min_allowed_mm: f64,
+    pub min_thickness_mm: f64,
+    pub p05_thickness_mm: f64,
+    pub mean_thickness_mm: f64,
+    pub max_thickness_mm: f64,
+    pub uncertainty_mm: f64,
+    pub brep_verified: bool,
+    pub thin_area_mm2: f64,
+    pub total_measured_area_mm2: f64,
+    pub thin_area_pct: f64,
+    pub total_triangles: u64,
+    pub sampled_triangles: u64,
+    pub measured_triangles: u64,
+    pub sampling_coverage_pct: f64,
+    pub measurement_coverage_pct: f64,
+    pub area_coverage_pct: f64,
+    pub unmeasured_vertex_count: u64,
+    pub thin_region_count: u64,
+    pub hotspots: Vec<ThinWallHotspot>,
+    pub vertex_samples: Vec<ThicknessSample>,
+    pub vertex_thickness_mm: Vec<Option<f64>>,
+    pub warnings: Vec<str>,
+    pub summary_de: str,
+}
+
+struct TriGeom {
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    centroid: [f64; 3],
+    normal: [f64; 3],
+    area: f64,
+    face_id: u32,
+    idx: [u64; 3],
+}
+
+fn ray_tri_hit(orig: [f64; 3], dir: [f64; 3], tri: TriGeom, t_min: f64, t_max: f64) -> Option<f64> {
+    let e1 = sub3(tri.v1, tri.v0)
+    let e2 = sub3(tri.v2, tri.v0)
+    let h = cross3(dir, e2)
+    let det = dot3(e1, h)
+    if det.abs() < 1e-12 { return Option<f64>.None }
+    let inv_det = 1.0 / det
+    let s = sub3(orig, tri.v0)
+    let u = inv_det * dot3(s, h)
+    if u < -1e-6 || u > 1.0 + 1e-6 { return Option<f64>.None }
+    let q = cross3(s, e1)
+    let v = inv_det * dot3(dir, q)
+    if v < -1e-6 || u + v > 1.0 + 1e-6 { return Option<f64>.None }
+    let t = inv_det * dot3(e2, q)
+    if t > t_min && t < t_max { Option<f64>.Some(t) } else { Option<f64>.None }
+}
+
+struct UniformTriGrid {
+    bmin: [f64; 3],
+    cell_size: [f64; 3],
+    dims: [u64; 3],
+    cells: Vec<Vec<u64>>,
+}
+
+@derive(std.Copy)
+struct RayHit {
+    t_mm: f64,
+    tri_idx: u64,
+}
+
+fn build_uniform_grid(tris: Vec<TriGeom>, bmin: [f64; 3], bmax: [f64; 3]) -> UniformTriGrid {
+    let span: [f64; 3] = [
+        max_f64(bmax[0] - bmin[0], 1e-3),
+        max_f64(bmax[1] - bmin[1], 1e-3),
+        max_f64(bmax[2] - bmin[2], 1e-3),
+    ]
+    let max_span = max_f64(max_f64(span[0], span[1]), span[2])
+    let cbrt_n = std.f64.pow(max_f64(tris.len().to_f64(), 1.0), 1.0 / 3.0)
+    let target_cells = clamp_f64(cbrt_n * 1.4, 6.0, 24.0)
+    let d0 = clamp_f64(((span[0] / max_span) * target_cells).ceil(), 2.0, 24.0).to_u64()
+    let d1 = clamp_f64(((span[1] / max_span) * target_cells).ceil(), 2.0, 24.0).to_u64()
+    let d2 = clamp_f64(((span[2] / max_span) * target_cells).ceil(), 2.0, 24.0).to_u64()
+    let dims: [u64; 3] = [d0, d1, d2]
+    let pad = max_span * 1e-4
+    let padded_min: [f64; 3] = [bmin[0] - pad, bmin[1] - pad, bmin[2] - pad]
+    let cell_size: [f64; 3] = [
+        (span[0] + 2.0 * pad) / d0.to_f64(),
+        (span[1] + 2.0 * pad) / d1.to_f64(),
+        (span[2] + 2.0 * pad) / d2.to_f64(),
+    ]
+    let total_cells = d0 * d1 * d2
+    let cells: Vec<Vec<u64>> = Vec.with_capacity(total_cells)
+    let ci = 0u64
+    while ci < total_cells {
+        cells.push(Vec.new())
+        ci += 1u64
+    }
+
+    let ti = 0u64
+    while ti < tris.len() {
+        let tri = tris[ti]
+        let tmin0 = min_f64(min_f64(tri.v0[0], tri.v1[0]), tri.v2[0])
+        let tmin1 = min_f64(min_f64(tri.v0[1], tri.v1[1]), tri.v2[1])
+        let tmin2 = min_f64(min_f64(tri.v0[2], tri.v1[2]), tri.v2[2])
+        let tmax0 = max_f64(max_f64(tri.v0[0], tri.v1[0]), tri.v2[0])
+        let tmax1 = max_f64(max_f64(tri.v0[1], tri.v1[1]), tri.v2[1])
+        let tmax2 = max_f64(max_f64(tri.v0[2], tri.v1[2]), tri.v2[2])
+
+        let ix0 = clamp_i64(((tmin0 - padded_min[0]) / cell_size[0]).floor().to_i64(), 0i64, (d0 - 1u64).to_i64()).to_u64()
+        let iy0 = clamp_i64(((tmin1 - padded_min[1]) / cell_size[1]).floor().to_i64(), 0i64, (d1 - 1u64).to_i64()).to_u64()
+        let iz0 = clamp_i64(((tmin2 - padded_min[2]) / cell_size[2]).floor().to_i64(), 0i64, (d2 - 1u64).to_i64()).to_u64()
+        let ix1 = clamp_i64(((tmax0 - padded_min[0]) / cell_size[0]).floor().to_i64(), 0i64, (d0 - 1u64).to_i64()).to_u64()
+        let iy1 = clamp_i64(((tmax1 - padded_min[1]) / cell_size[1]).floor().to_i64(), 0i64, (d1 - 1u64).to_i64()).to_u64()
+        let iz1 = clamp_i64(((tmax2 - padded_min[2]) / cell_size[2]).floor().to_i64(), 0i64, (d2 - 1u64).to_i64()).to_u64()
+
+        let iz = iz0
+        while iz <= iz1 {
+            let iy = iy0
+            while iy <= iy1 {
+                let row = (iz * d1 + iy) * d0
+                let ix = ix0
+                while ix <= ix1 {
+                    cells[row + ix].push(ti)
+                    ix += 1u64
+                }
+                iy += 1u64
+            }
+            iz += 1u64
+        }
+        ti += 1u64
+    }
+    UniformTriGrid { bmin: padded_min, cell_size: cell_size, dims: dims, cells: cells }
+}
+
+fn grid_cast_opposing(
+    grid: UniformTriGrid,
+    tris: Vec<TriGeom>,
+    orig: [f64; 3],
+    dir: [f64; 3],
+    skip_tri: u64,
+    t_min: f64,
+    t_max_limit: f64,
+) -> Option<RayHit> {
+    let cell: [i64; 3] = [0i64, 0i64, 0i64]
+    let step: [i64; 3] = [0i64, 0i64, 0i64]
+    let t_next: [f64; 3] = [INF, INF, INF]
+    let t_delta: [f64; 3] = [INF, INF, INF]
+
+    let axis = 0u64
+    while axis < 3u64 {
+        let rel = (orig[axis] - grid.bmin[axis]) / grid.cell_size[axis]
+        let idx = clamp_i64(rel.floor().to_i64(), 0i64, (grid.dims[axis] - 1u64).to_i64())
+        cell[axis] = idx
+        let d = dir[axis]
+        if d > 1e-12 {
+            step[axis] = 1i64
+            let next_bound = grid.bmin[axis] + (idx + 1i64).to_f64() * grid.cell_size[axis]
+            t_next[axis] = (next_bound - orig[axis]) / d
+            t_delta[axis] = grid.cell_size[axis] / d
+        } else if d < -1e-12 {
+            step[axis] = -1i64
+            let next_bound = grid.bmin[axis] + idx.to_f64() * grid.cell_size[axis]
+            t_next[axis] = (next_bound - orig[axis]) / d
+            t_delta[axis] = -grid.cell_size[axis] / d
+        }
+        axis += 1u64
+    }
+
+    let best_t = t_max_limit
+    let best_tri: Option<u64> = Option<u64>.None
+    let max_steps = (grid.dims[0] + grid.dims[1] + grid.dims[2]) * 3u64 + 8u64
+
+    let st = 0u64
+    while st < max_steps {
+        let ix = cell[0].to_u64()
+        let iy = cell[1].to_u64()
+        let iz = cell[2].to_u64()
+        let flat = (iz * grid.dims[1] + iy) * grid.dims[0] + ix
+        let ci = 0u64
+        while ci < grid.cells[flat].len() {
+            let cand = grid.cells[flat][ci]
+            ci += 1u64
+            if cand == skip_tri { continue }
+            let tri = tris[cand]
+            if dot3(dir, tri.normal) <= 0.50 { continue }
+            match ray_tri_hit(orig, dir, tri, t_min, best_t) {
+                .Some(t) => {
+                    best_t = t
+                    best_tri = Option<u64>.Some(cand)
+                }
+                .None => {}
+            }
+        }
+        let adv_axis = 2u64
+        let t_enter = t_next[2]
+        if t_next[0] <= t_next[1] && t_next[0] <= t_next[2] {
+            adv_axis = 0u64
+            t_enter = t_next[0]
+        } else if t_next[1] <= t_next[2] {
+            adv_axis = 1u64
+            t_enter = t_next[1]
+        }
+        if t_enter > best_t || t_enter >= INF * 0.5 || !t_enter.is_finite() { break }
+        cell[adv_axis] = cell[adv_axis] + step[adv_axis]
+        if cell[adv_axis] < 0i64 || cell[adv_axis] >= grid.dims[adv_axis].to_i64() { break }
+        t_next[adv_axis] = t_next[adv_axis] + t_delta[adv_axis]
+        st += 1u64
+    }
+
+    match best_tri {
+        .Some(idx) => Option<RayHit>.Some(RayHit { t_mm: best_t, tri_idx: idx }),
+        .None => Option<RayHit>.None,
+    }
+}
+
+fn dist_to_axis3(p: [f64; 3], orig: [f64; 3], ax: [f64; 3]) -> f64 {
+    let d = sub3(p, orig)
+    let proj = dot3(d, ax)
+    norm3([d[0] - ax[0] * proj, d[1] - ax[1] * proj, d[2] - ax[2] * proj])
+}
+
+@derive(std.Copy)
+struct ThickSampleRec {
+    t: f64,
+    area: f64,
+    src_idx: u64,
+    hit_idx: u64,
+}
+
+fn sort_samples_asc(mut arr: Vec<ThickSampleRec>) {
+    let n = arr.len()
+    let i = 1u64
+    while i < n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64].t > key.t {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+}
+
+fn empty_not_verified_report(
+    n_verts: u64,
+    min_allowed_mm: f64,
+    total_triangles: u64,
+    sampled_triangles: u64,
+    warning: str,
+    summary_de: str,
+    sample_kind: ThicknessSample,
+) -> WallThicknessReport {
+    let vs: Vec<ThicknessSample> = Vec.with_capacity(n_verts)
+    let vt: Vec<Option<f64>> = Vec.with_capacity(n_verts)
+    let i = 0u64
+    while i < n_verts {
+        vs.push(sample_kind)
+        vt.push(Option<f64>.None)
+        i += 1u64
+    }
+    let warnings: Vec<str> = Vec.with_capacity(1u64)
+    warnings.push(warning.clone())
+    WallThicknessReport {
+        status: WallThicknessStatus.NotVerified,
+        passed: false,
+        min_allowed_mm: if min_allowed_mm.is_finite() { min_allowed_mm } else { 0.0 },
+        min_thickness_mm: 0.0,
+        p05_thickness_mm: 0.0,
+        mean_thickness_mm: 0.0,
+        max_thickness_mm: 0.0,
+        uncertainty_mm: 0.0,
+        brep_verified: false,
+        thin_area_mm2: 0.0,
+        total_measured_area_mm2: 0.0,
+        thin_area_pct: 0.0,
+        total_triangles: total_triangles,
+        sampled_triangles: sampled_triangles,
+        measured_triangles: 0u64,
+        sampling_coverage_pct: 0.0,
+        measurement_coverage_pct: 0.0,
+        area_coverage_pct: 0.0,
+        unmeasured_vertex_count: n_verts,
+        thin_region_count: 0u64,
+        hotspots: Vec.new(),
+        vertex_samples: vs,
+        vertex_thickness_mm: vt,
+        warnings: warnings,
+        summary_de: summary_de.clone(),
+    }
+}
+
+/// Computes a full 3D local wall-thickness and minimum-ligament map over `mesh`.
+/// Unmeasured vertices remain `ThicknessSample.Unmeasured` (`None`), NEVER filled with mean.
+pub fn analyze_wall_thickness(mesh: SurfaceMesh, min_allowed_mm: f64) -> WallThicknessReport {
+    let n_verts = mesh.positions.len()
+    if !min_allowed_mm.is_finite() || min_allowed_mm <= 0.0 || n_verts < 4u64 || mesh.indices.len() < 12u64 {
+        return empty_not_verified_report(
+            n_verts,
+            min_allowed_mm,
+            mesh.indices.len() / 3u64,
+            0u64,
+            "Wandstaerkenanalyse nicht verifizierbar: unzureichendes 3D-Netz oder ungueltiger Grenzwert.",
+            "NOT_VERIFIED: Ungueltige Eingabe oder leeres 3D-Netz.",
+            ThicknessSample.InvalidGeometry,
+        )
+    }
+
+    let n_tris = mesh.indices.len() / 3u64
+    let tris: Vec<TriGeom> = Vec.with_capacity(n_tris)
+    let bmin: [f64; 3] = [INF, INF, INF]
+    let bmax: [f64; 3] = [-INF, -INF, -INF]
+    let total_mesh_area_mm2 = 0.0f64
+
+    let t = 0u64
+    while t < n_tris {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        t += 1u64
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts { continue }
+        let v0 = mesh.positions[i0]
+        let v1 = mesh.positions[i1]
+        let v2 = mesh.positions[i2]
+        let c = cross3(sub3(v1, v0), sub3(v2, v0))
+        let len = norm3(c)
+        if !len.is_finite() || len < 1e-10 { continue }
+        let normal: [f64; 3] = [c[0] / len, c[1] / len, c[2] / len]
+        let centroid: [f64; 3] = [
+            (v0[0] + v1[0] + v2[0]) / 3.0,
+            (v0[1] + v1[1] + v2[1]) / 3.0,
+            (v0[2] + v1[2] + v2[2]) / 3.0,
+        ]
+        let vs: [[f64; 3]; 3] = [v0, v1, v2]
+        let vi = 0u64
+        while vi < 3u64 {
+            let k = 0u64
+            while k < 3u64 {
+                if vs[vi][k] < bmin[k] { bmin[k] = vs[vi][k] }
+                if vs[vi][k] > bmax[k] { bmax[k] = vs[vi][k] }
+                k += 1u64
+            }
+            vi += 1u64
+        }
+        let area = 0.5 * len
+        total_mesh_area_mm2 += area
+        let face_id = if i0 < mesh.vert_face_ids.len() { mesh.vert_face_ids[i0] } else { 0u32 }
+        tris.push(TriGeom {
+            v0: v0,
+            v1: v1,
+            v2: v2,
+            centroid: centroid,
+            normal: normal,
+            area: area,
+            face_id: face_id,
+            idx: [i0, i1, i2],
+        })
+    }
+
+    if tris.len() < 4u64 {
+        return empty_not_verified_report(
+            n_verts,
+            min_allowed_mm,
+            tris.len(),
+            tris.len(),
+            "Weniger als 4 gueltige Dreiecke im Netz.",
+            "NOT_VERIFIED: Degeneriertes 3D-Netz.",
+            ThicknessSample.InvalidGeometry,
+        )
+    }
+
+    let diag = max_f64(norm3(sub3(bmax, bmin)), 1.0)
+    let grid = build_uniform_grid(tris, bmin, bmax)
+    let ray_eps = clamp_f64(diag * 1e-5, 1e-5, 5e-3)
+
+    // Geometric chordal sag uncertainty
+    let est_chord_sag_mm = max_f64(diag * 1e-5, 1e-4)
+    let face_by_id: Map<u64, u64> = Map.new()
+    let fi_i = 0u64
+    while fi_i < mesh.faces.len() {
+        let _ = face_by_id.insert(mesh.faces[fi_i].id.to_u64(), fi_i)
+        fi_i += 1u64
+    }
+    let ti_u = 0u64
+    while ti_u < tris.len() {
+        let tri = tris[ti_u]
+        ti_u += 1u64
+        match face_by_id.lookup(tri.face_id.to_u64()) {
+            .Some(fidx) => {
+                let f = mesh.faces[fidx]
+                if !f.is_planar && f.radius_mm.is_finite() && f.radius_mm > 0.2 {
+                    let r_nom = f.radius_mm
+                    if f.is_cylindrical {
+                        let dn = norm3(f.normal)
+                        if dn > 1e-9 {
+                            let ax: [f64; 3] = [f.normal[0] / dn, f.normal[1] / dn, f.normal[2] / dn]
+                            let mids: [[f64; 3]; 3] = [
+                                [0.5 * (tri.v0[0] + tri.v1[0]), 0.5 * (tri.v0[1] + tri.v1[1]), 0.5 * (tri.v0[2] + tri.v1[2])],
+                                [0.5 * (tri.v1[0] + tri.v2[0]), 0.5 * (tri.v1[1] + tri.v2[1]), 0.5 * (tri.v1[2] + tri.v2[2])],
+                                [0.5 * (tri.v2[0] + tri.v0[0]), 0.5 * (tri.v2[1] + tri.v0[1]), 0.5 * (tri.v2[2] + tri.v0[2])],
+                            ]
+                            let mi = 0u64
+                            while mi < 3u64 {
+                                let rm = dist_to_axis3(mids[mi], f.axis_origin, ax)
+                                let sag = (r_nom - rm).abs()
+                                if sag.is_finite() && sag < r_nom * 0.25 {
+                                    est_chord_sag_mm = max_f64(est_chord_sag_mm, sag)
+                                }
+                                mi += 1u64
+                            }
+                        }
+                    } else {
+                        let e0 = norm3(sub3(tri.v1, tri.v0))
+                        let e1 = norm3(sub3(tri.v2, tri.v1))
+                        let e2 = norm3(sub3(tri.v0, tri.v2))
+                        let chord = min_f64(min_f64(e0, e1), e2)
+                        let half_c = min_f64(0.5 * chord, r_nom * 0.9)
+                        let sag = r_nom - max_f64(r_nom * r_nom - half_c * half_c, 0.0).sqrt()
+                        if sag.is_finite() && sag < r_nom * 0.25 {
+                            est_chord_sag_mm = max_f64(est_chord_sag_mm, sag)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let uncertainty_mm = clamp_f64(est_chord_sag_mm, 1e-4, 1.0)
+
+    let total_triangles = tris.len()
+    let stride = if total_triangles <= 250_000u64 {
+        1u64
+    } else {
+        let s = total_triangles / 250_000u64
+        if s < 2u64 { 2u64 } else { s }
+    }
+
+    let vertex_min_t: Vec<f64> = Vec.with_capacity(n_verts)
+    let vi_init = 0u64
+    while vi_init < n_verts { vertex_min_t.push(INF); vi_init += 1u64 }
+
+    let samples: Vec<ThickSampleRec> = Vec.with_capacity(total_triangles / stride + 1u64)
+    let sampled_triangles = 0u64
+    let ti = 0u64
+    while ti < total_triangles {
+        if stride > 1u64 && ti % stride != 0u64 {
+            ti += 1u64
+            continue
+        }
+        sampled_triangles += 1u64
+        let tri = tris[ti]
+        let dir: [f64; 3] = [-tri.normal[0], -tri.normal[1], -tri.normal[2]]
+        let orig: [f64; 3] = [
+            tri.centroid[0] + dir[0] * ray_eps,
+            tri.centroid[1] + dir[1] * ray_eps,
+            tri.centroid[2] + dir[2] * ray_eps,
+        ]
+        match grid_cast_opposing(grid, tris, orig, dir, ti, ray_eps * 0.5, diag * 1.5) {
+            .Some(hit) => {
+                let thickness = hit.t_mm + ray_eps
+                samples.push(ThickSampleRec { t: thickness, area: tri.area, src_idx: ti, hit_idx: hit.tri_idx })
+                let k = 0u64
+                while k < 3u64 {
+                    let a_i = tri.idx[k]
+                    if thickness < vertex_min_t[a_i] { vertex_min_t[a_i] = thickness }
+                    let b_i = tris[hit.tri_idx].idx[k]
+                    if thickness < vertex_min_t[b_i] { vertex_min_t[b_i] = thickness }
+                    k += 1u64
+                }
+            }
+            .None => {}
+        }
+        ti += 1u64
+    }
+
+    if samples.is_empty() {
+        return empty_not_verified_report(
+            n_verts,
+            min_allowed_mm,
+            total_triangles,
+            sampled_triangles,
+            "Keine gueltigen Gegenwand-Strahltreffer (offene Schale oder invertierte Normalen).",
+            "NOT_VERIFIED: Keine geschlossene Gegenwand gefunden.",
+            ThicknessSample.Unmeasured,
+        )
+    }
+
+    sort_samples_asc(mut samples)
+
+    let total_measured_area_mm2 = 0.0f64
+    let weighted_sum = 0.0f64
+    let thin_area_mm2 = 0.0f64
+    for s in samples {
+        total_measured_area_mm2 += s.area
+        weighted_sum += s.t * s.area
+        if s.t < min_allowed_mm { thin_area_mm2 += s.area }
+    }
+    let sampling_coverage_pct = (sampled_triangles.to_f64() / total_triangles.to_f64()) * 100.0
+    let denom_s = if sampled_triangles > 0u64 { sampled_triangles } else { 1u64 }
+    let measurement_coverage_pct = (samples.len().to_f64() / denom_s.to_f64()) * 100.0
+    let area_coverage_pct = if total_mesh_area_mm2 > 1e-12 {
+        clamp_f64((total_measured_area_mm2 / total_mesh_area_mm2) * 100.0, 0.0, 100.0)
+    } else {
+        0.0
+    }
+
+    let min_thickness_mm = samples[0].t
+    let max_thickness_mm = samples[samples.len() - 1u64].t
+    let mean_thickness_mm = if total_measured_area_mm2 > 1e-12 {
+        weighted_sum / total_measured_area_mm2
+    } else {
+        min_thickness_mm
+    }
+
+    let target_p05 = total_measured_area_mm2 * 0.05
+    let cum_area = 0.0f64
+    let p05_thickness_mm = min_thickness_mm
+    for s in samples {
+        cum_area += s.area
+        if cum_area >= target_p05 {
+            p05_thickness_mm = s.t
+            break
+        }
+    }
+    let thin_area_pct = if total_measured_area_mm2 > 1e-12 {
+        clamp_f64((thin_area_mm2 / total_measured_area_mm2) * 100.0, 0.0, 100.0)
+    } else {
+        0.0
+    }
+
+    let cluster_radius = clamp_f64(diag * 0.06, 2.5, 20.0)
+    let hotspots: Vec<ThinWallHotspot> = Vec.new()
+    for s in samples {
+        if hotspots.len() >= 8u64 { break }
+        if !hotspots.is_empty() && s.t >= min_allowed_mm { break }
+        let pos = tris[s.src_idx].centroid
+        let too_close = for h in hotspots {
+            if norm3(sub3(h.position_mm, pos)) < cluster_radius { break true }
+        } else {
+            false
+        }
+        if too_close { continue }
+        let dir: [f64; 3] = [-tris[s.src_idx].normal[0], -tris[s.src_idx].normal[1], -tris[s.src_idx].normal[2]]
+        hotspots.push(ThinWallHotspot {
+            position_mm: pos,
+            opposing_point_mm: [pos[0] + dir[0] * s.t, pos[1] + dir[1] * s.t, pos[2] + dir[2] * s.t],
+            thickness_mm: s.t,
+            face_id: tris[s.src_idx].face_id,
+            opposing_face_id: tris[s.hit_idx].face_id,
+        })
+    }
+
+    let thin_region_count = 0u64
+    for h in hotspots {
+        if h.thickness_mm < min_allowed_mm { thin_region_count += 1u64 }
+    }
+
+    let unmeasured_vertex_count = 0u64
+    let vertex_samples: Vec<ThicknessSample> = Vec.with_capacity(n_verts)
+    let vertex_thickness_mm: Vec<Option<f64>> = Vec.with_capacity(n_verts)
+    for v in vertex_min_t {
+        if v < INF * 0.5 && v.is_finite() {
+            vertex_samples.push(ThicknessSample.Measured { value_mm: v, uncertainty_mm: uncertainty_mm })
+            vertex_thickness_mm.push(Option<f64>.Some(v))
+        } else {
+            unmeasured_vertex_count += 1u64
+            vertex_samples.push(ThicknessSample.Unmeasured)
+            vertex_thickness_mm.push(Option<f64>.None)
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    let coverage_complete = sampling_coverage_pct >= 99.0 && area_coverage_pct >= 80.0
+    if !coverage_complete {
+        let sc = cad_core.sha256.fmt_f64_fixed(sampling_coverage_pct, 1u64)
+        let ac = cad_core.sha256.fmt_f64_fixed(area_coverage_pct, 1u64)
+        warnings.push("Unvollstaendige Messabdeckung (Stichprobe ${sc}%, Flaechenabdeckung ${ac}%, ${unmeasured_vertex_count} ungemessene Knoten): kein globales PASS moeglich.")
+    } else if unmeasured_vertex_count > 0u64 {
+        warnings.push("${unmeasured_vertex_count} von ${n_verts} Knoten ohne direkten Gegenwand-Treffer sind explizit als Unmeasured markiert.")
+    }
+
+    let tmin_s = cad_core.sha256.fmt_f64_fixed(min_thickness_mm, 2u64)
+    let unc_s = cad_core.sha256.fmt_f64_fixed(uncertainty_mm, 3u64)
+    let allow_s = cad_core.sha256.fmt_f64_fixed(min_allowed_mm, 2u64)
+    let p05_s = cad_core.sha256.fmt_f64_fixed(p05_thickness_mm, 2u64)
+    let mean_s = cad_core.sha256.fmt_f64_fixed(mean_thickness_mm, 2u64)
+    let ac_s = cad_core.sha256.fmt_f64_fixed(area_coverage_pct, 1u64)
+    let ta_s = cad_core.sha256.fmt_f64_fixed(thin_area_pct, 1u64)
+
+    let status = if min_thickness_mm + 1e-3 < min_allowed_mm {
+        warnings.push("Lokale Mindestwandstaerke unterschritten: t_min=${tmin_s} mm < Grenzwert ${allow_s} mm (${thin_region_count} kritische Zone(n), ${ta_s}% Oberflaechenanteil).")
+        WallThicknessStatus.Fail
+    } else if !coverage_complete {
+        WallThicknessStatus.NotVerified
+    } else if min_thickness_mm - uncertainty_mm + 1e-3 < min_allowed_mm {
+        warnings.push("Grenznahe Wandstaerke innerhalb der Netz-Unsicherheit (±${unc_s} mm): t_min=${tmin_s} mm vs. Grenzwert ${allow_s} mm -> B-Rep-Nachpruefung erforderlich.")
+        WallThicknessStatus.NotVerified
+    } else {
+        WallThicknessStatus.Pass
+    }
+    let passed = status == WallThicknessStatus.Pass
+    let status_lbl = match status {
+        WallThicknessStatus.Pass => "PASS",
+        WallThicknessStatus.Fail => "FAIL",
+        WallThicknessStatus.NotVerified => "NOT_VERIFIED",
+    }
+
+    WallThicknessReport {
+        status: status,
+        passed: passed,
+        min_allowed_mm: min_allowed_mm,
+        min_thickness_mm: min_thickness_mm,
+        p05_thickness_mm: p05_thickness_mm,
+        mean_thickness_mm: mean_thickness_mm,
+        max_thickness_mm: max_thickness_mm,
+        uncertainty_mm: uncertainty_mm,
+        brep_verified: false,
+        thin_area_mm2: thin_area_mm2,
+        total_measured_area_mm2: total_measured_area_mm2,
+        thin_area_pct: thin_area_pct,
+        total_triangles: total_triangles,
+        sampled_triangles: sampled_triangles,
+        measured_triangles: samples.len(),
+        sampling_coverage_pct: sampling_coverage_pct,
+        measurement_coverage_pct: measurement_coverage_pct,
+        area_coverage_pct: area_coverage_pct,
+        unmeasured_vertex_count: unmeasured_vertex_count,
+        thin_region_count: thin_region_count,
+        hotspots: hotspots,
+        vertex_samples: vertex_samples,
+        vertex_thickness_mm: vertex_thickness_mm,
+        warnings: warnings,
+        summary_de: "${status_lbl}: t_min=${tmin_s} mm (±${unc_s} mm, Grenzwert ${allow_s} mm), P05=${p05_s} mm, Mittel=${mean_s} mm, Abdeckung=${ac_s}%, ${thin_region_count} kritische Zone(n).",
+    }
+}

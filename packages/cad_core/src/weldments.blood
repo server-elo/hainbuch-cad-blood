@@ -1,0 +1,693 @@
+namespace cad_core.weldments
+
+// Structural Weldments Engine (EN 10365 / EN 10219 / EN 10056 Steel Profiles,
+// Rotation-Minimizing Parallel Transport, Miter Bisector Math & Shop-Floor Saw Cut List).
+// 1:1 port of crates/hainbuch-core/src/weldments.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum WeldmentProfileKind {
+    Ipe80,
+    Ipe100,
+    Ipe120,
+    Hea100,
+    Shs40x40x3,
+    Shs60x60x4,
+    Rhs80x40x3,
+    LAngle50x50x5,
+    RoundTube48x3,
+}
+
+pub fn WeldmentProfileKind.label(kind: WeldmentProfileKind) -> str {
+    match kind {
+        WeldmentProfileKind.Ipe80 => "EN 10365 IPE 80",
+        WeldmentProfileKind.Ipe100 => "EN 10365 IPE 100",
+        WeldmentProfileKind.Ipe120 => "EN 10365 IPE 120",
+        WeldmentProfileKind.Hea100 => "EN 10365 HEA 100",
+        WeldmentProfileKind.Shs40x40x3 => "EN 10219 SHS 40x40x3",
+        WeldmentProfileKind.Shs60x60x4 => "EN 10219 SHS 60x60x4",
+        WeldmentProfileKind.Rhs80x40x3 => "EN 10219 RHS 80x40x3",
+        WeldmentProfileKind.LAngle50x50x5 => "EN 10056 L 50x50x5",
+        WeldmentProfileKind.RoundTube48x3 => "EN 10219 Rohr 48.3x3.2",
+    }
+}
+
+fn to_ascii_lower_trim(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let start = 0u64
+    while start < n && (raw[start] == 32u8 || raw[start] == 9u8) { start += 1u64 }
+    let end = n
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8) { end -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn WeldmentProfileKind.from_name(s: str) -> Option<WeldmentProfileKind> {
+    let lo = to_ascii_lower_trim(s)
+    if lo == "ipe80" || lo == "ipe_80" || lo == "ipe 80" { Option.Some(WeldmentProfileKind.Ipe80) }
+    else if lo == "ipe100" || lo == "ipe_100" || lo == "ipe 100" { Option.Some(WeldmentProfileKind.Ipe100) }
+    else if lo == "ipe120" || lo == "ipe_120" || lo == "ipe 120" { Option.Some(WeldmentProfileKind.Ipe120) }
+    else if lo == "hea100" || lo == "hea_100" || lo == "hea 100" { Option.Some(WeldmentProfileKind.Hea100) }
+    else if lo == "shs40" || lo == "shs40x40x3" || lo == "shs_40x40x3" { Option.Some(WeldmentProfileKind.Shs40x40x3) }
+    else if lo == "shs60" || lo == "shs60x60x4" || lo == "shs_60x60x4" { Option.Some(WeldmentProfileKind.Shs60x60x4) }
+    else if lo == "rhs80" || lo == "rhs80x40x3" || lo == "rhs_80x40x3" { Option.Some(WeldmentProfileKind.Rhs80x40x3) }
+    else if lo == "l50" || lo == "l50x50x5" || lo == "langle50x50x5" || lo == "l_angle_50x50x5" { Option.Some(WeldmentProfileKind.LAngle50x50x5) }
+    else if lo == "tube48" || lo == "roundtube48x3" || lo == "round_tube_48x3" || lo == "rohr48" { Option.Some(WeldmentProfileKind.RoundTube48x3) }
+    else { Option<WeldmentProfileKind>.None }
+}
+
+fn i_beam_area(h: f64, b: f64, tw: f64, tf: f64) -> f64 {
+    2.0 * b * tf + (h - 2.0 * tf) * tw
+}
+
+pub fn WeldmentProfileKind.cross_section_area_mm2(kind: WeldmentProfileKind) -> f64 {
+    match kind {
+        WeldmentProfileKind.Ipe80 => i_beam_area(80.0, 46.0, 3.8, 5.2),
+        WeldmentProfileKind.Ipe100 => i_beam_area(100.0, 55.0, 4.1, 5.7),
+        WeldmentProfileKind.Ipe120 => i_beam_area(120.0, 64.0, 4.4, 6.3),
+        WeldmentProfileKind.Hea100 => i_beam_area(96.0, 100.0, 5.0, 8.0),
+        WeldmentProfileKind.Shs40x40x3 => 40.0 * 40.0 - 34.0 * 34.0,
+        WeldmentProfileKind.Shs60x60x4 => 60.0 * 60.0 - 52.0 * 52.0,
+        WeldmentProfileKind.Rhs80x40x3 => 80.0 * 40.0 - 74.0 * 34.0,
+        WeldmentProfileKind.LAngle50x50x5 => 50.0 * 5.0 + 45.0 * 5.0,
+        WeldmentProfileKind.RoundTube48x3 => {
+            let ro = 48.3 * 0.5
+            let ri = ro - 3.2
+            PI * (ro * ro - ri * ri)
+        }
+    }
+}
+
+pub fn WeldmentProfileKind.bounding_radius_mm(kind: WeldmentProfileKind) -> f64 {
+    match kind {
+        WeldmentProfileKind.Ipe80 => (40.0f64 * 40.0 + 23.0 * 23.0).sqrt() + 2.0,
+        WeldmentProfileKind.Ipe100 => (50.0f64 * 50.0 + 27.5 * 27.5).sqrt() + 2.0,
+        WeldmentProfileKind.Ipe120 => (60.0f64 * 60.0 + 32.0 * 32.0).sqrt() + 2.0,
+        WeldmentProfileKind.Hea100 => (48.0f64 * 48.0 + 50.0 * 50.0).sqrt() + 2.0,
+        WeldmentProfileKind.Shs40x40x3 => (20.0f64 * 20.0 + 20.0 * 20.0).sqrt() + 2.0,
+        WeldmentProfileKind.Shs60x60x4 => (30.0f64 * 30.0 + 30.0 * 30.0).sqrt() + 2.0,
+        WeldmentProfileKind.Rhs80x40x3 => (40.0f64 * 40.0 + 20.0 * 20.0).sqrt() + 2.0,
+        WeldmentProfileKind.LAngle50x50x5 => (25.0f64 * 25.0 + 25.0 * 25.0).sqrt() + 2.0,
+        WeldmentProfileKind.RoundTube48x3 => 24.15 + 2.0,
+    }
+}
+
+fn i_beam_polygon(h: f64, b: f64, tw: f64, tf: f64) -> Vec<[f64; 2]> {
+    let hh = 0.5 * h
+    let hb = 0.5 * b
+    let htw = 0.5 * tw
+    let y_web = hh - tf
+    let v: Vec<[f64; 2]> = Vec.new()
+    v.push([-hb, -hh])
+    v.push([hb, -hh])
+    v.push([hb, -y_web])
+    v.push([htw, -y_web])
+    v.push([htw, y_web])
+    v.push([hb, y_web])
+    v.push([hb, hh])
+    v.push([-hb, hh])
+    v.push([-hb, y_web])
+    v.push([-htw, y_web])
+    v.push([-htw, -y_web])
+    v.push([-hb, -y_web])
+    v
+}
+
+fn rect_polygon(w: f64, h: f64) -> Vec<[f64; 2]> {
+    let hw = 0.5 * w
+    let hh = 0.5 * h
+    let v: Vec<[f64; 2]> = Vec.new()
+    v.push([-hw, -hh])
+    v.push([hw, -hh])
+    v.push([hw, hh])
+    v.push([-hw, hh])
+    v
+}
+
+fn l_angle_polygon(leg: f64, t: f64) -> Vec<[f64; 2]> {
+    let hl = 0.5 * leg
+    let v: Vec<[f64; 2]> = Vec.new()
+    v.push([-hl, -hl])
+    v.push([hl, -hl])
+    v.push([hl, -hl + t])
+    v.push([-hl + t, -hl + t])
+    v.push([-hl + t, hl])
+    v.push([-hl, hl])
+    v
+}
+
+pub fn weldment_profile_outer_polygon(kind: WeldmentProfileKind) -> Vec<[f64; 2]> {
+    match kind {
+        WeldmentProfileKind.Ipe80 => i_beam_polygon(80.0, 46.0, 3.8, 5.2),
+        WeldmentProfileKind.Ipe100 => i_beam_polygon(100.0, 55.0, 4.1, 5.7),
+        WeldmentProfileKind.Ipe120 => i_beam_polygon(120.0, 64.0, 4.4, 6.3),
+        WeldmentProfileKind.Hea100 => i_beam_polygon(96.0, 100.0, 5.0, 8.0),
+        WeldmentProfileKind.Shs40x40x3 => rect_polygon(40.0, 40.0),
+        WeldmentProfileKind.Shs60x60x4 => rect_polygon(60.0, 60.0),
+        WeldmentProfileKind.Rhs80x40x3 => rect_polygon(80.0, 40.0),
+        WeldmentProfileKind.LAngle50x50x5 => l_angle_polygon(50.0, 5.0),
+        WeldmentProfileKind.RoundTube48x3 => {
+            let pts: Vec<[f64; 2]> = Vec.new()
+            let ro = 48.3 * 0.5
+            let i = 0u64
+            while i < 24u64 {
+                let a = 2.0 * PI * i.to_f64() / 24.0
+                pts.push([ro * a.cos(), ro * a.sin()])
+                i += 1u64
+            }
+            pts
+        }
+    }
+}
+
+@derive(std.Copy)
+pub struct WeldmentMember {
+    pub start_mm: [f64; 3],
+    pub end_mm: [f64; 3],
+    pub roll_deg: f64,
+}
+
+pub struct WeldmentFrameSpec {
+    pub profile: WeldmentProfileKind,
+    pub members: Vec<WeldmentMember>,
+    pub miter_corners: bool,
+}
+
+pub fn WeldmentFrameSpec.default() -> WeldmentFrameSpec {
+    let members: Vec<WeldmentMember> = Vec.new()
+    members.push(WeldmentMember { start_mm: [0.0, 0.0, 0.0], end_mm: [400.0, 0.0, 0.0], roll_deg: 0.0 })
+    members.push(WeldmentMember { start_mm: [400.0, 0.0, 0.0], end_mm: [400.0, 300.0, 0.0], roll_deg: 0.0 })
+    members.push(WeldmentMember { start_mm: [400.0, 300.0, 0.0], end_mm: [0.0, 300.0, 0.0], roll_deg: 0.0 })
+    members.push(WeldmentMember { start_mm: [0.0, 300.0, 0.0], end_mm: [0.0, 0.0, 0.0], roll_deg: 0.0 })
+    WeldmentFrameSpec {
+        profile: WeldmentProfileKind.Shs40x40x3,
+        members: members,
+        miter_corners: true,
+    }
+}
+
+@derive(std.Json)
+pub struct WeldmentCutListItem {
+    pub item_no: u64,
+    pub profile_label: str,
+    pub length_mm: f64,
+    pub start_cut_deg: f64,
+    pub end_cut_deg: f64,
+    pub quantity: u64,
+    pub unit_mass_kg: f64,
+    pub total_mass_kg: f64,
+}
+
+@derive(std.Json)
+pub struct WeldmentCutListReport {
+    pub profile_label: str,
+    pub items: Vec<WeldmentCutListItem>,
+    pub total_member_count: u64,
+    pub total_length_mm: f64,
+    pub total_mass_kg: f64,
+}
+
+@derive(std.Copy)
+pub struct MiterInfo {
+    pub keep_normal: [f64; 3],
+    pub cut_deg: f64,
+    pub cot_half_alpha: f64,
+}
+
+fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v_len(a: [f64; 3]) -> f64 {
+    v_dot(a, a).sqrt()
+}
+
+fn v_norm(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = v_len(a)
+    if !l.is_finite() || l < 1e-9 {
+        Option<[f64; 3]>.None
+    } else {
+        Option.Some([a[0] / l, a[1] / l, a[2] / l])
+    }
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn parallel_transport_vec(v: [f64; 3], from_dir: [f64; 3], to_dir: [f64; 3]) -> [f64; 3] {
+    let cos_t = clamp_f64(v_dot(from_dir, to_dir), -1.0, 1.0)
+    if cos_t > 1.0 - 1e-9 || cos_t < -1.0 + 1e-9 {
+        let proj = v_sub(v, v_scale(to_dir, v_dot(v, to_dir)))
+        return match v_norm(proj) { Option.Some(u) => u, Option.None => v }
+    }
+    let cross_ab = v_cross(from_dir, to_dir)
+    let sin_t = v_len(cross_ab)
+    let k = match v_norm(cross_ab) { Option.Some(u) => u, Option.None => return v }
+    let kv = v_cross(k, v)
+    let k_dot_v = v_dot(k, v)
+    let v_rot = v_add(v_add(v_scale(v, cos_t), v_scale(kv, sin_t)), v_scale(k, k_dot_v * (1.0 - cos_t)))
+    let proj = v_sub(v_rot, v_scale(to_dir, v_dot(v_rot, to_dir)))
+    match v_norm(proj) { Option.Some(u) => u, Option.None => v_rot }
+}
+
+fn default_up_for_axis(axis_dir: [f64; 3]) -> [f64; 3] {
+    if axis_dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+}
+
+fn members_touch(a: WeldmentMember, b: WeldmentMember) -> bool {
+    let tol = 0.5
+    v_len(v_sub(a.start_mm, b.start_mm)) <= tol
+        || v_len(v_sub(a.start_mm, b.end_mm)) <= tol
+        || v_len(v_sub(a.end_mm, b.start_mm)) <= tol
+        || v_len(v_sub(a.end_mm, b.end_mm)) <= tol
+}
+
+pub fn compute_consistent_member_ups(spec: WeldmentFrameSpec) -> Vec<[f64; 3]> {
+    let n = spec.members.len()
+    let axes: Vec<Option<[f64; 3]>> = Vec.new()
+    let ups: Vec<Option<[f64; 3]>> = Vec.new()
+    let i = 0u64
+    while i < n {
+        axes.push(v_norm(v_sub(spec.members[i].end_mm, spec.members[i].start_mm)))
+        ups.push(Option<[f64; 3]>.None)
+        i += 1u64
+    }
+
+    let seed = 0u64
+    while seed < n {
+        let already = match ups[seed] { Option.Some(_) => true, Option.None => false }
+        if already {
+            seed += 1u64
+            continue
+        }
+        let seed_axis = match axes[seed] {
+            Option.Some(ax) => ax,
+            Option.None => {
+                ups[seed] = Option.Some([0.0, 1.0, 0.0])
+                seed += 1u64
+                continue
+            }
+        }
+
+        let comp_indices: Vec<u64> = Vec.new()
+        let seen: Vec<bool> = Vec.new()
+        let k = 0u64
+        while k < n {
+            seen.push(false)
+            k += 1u64
+        }
+        seen[seed] = true
+        comp_indices.push(seed)
+        let head = 0u64
+        while head < comp_indices.len() {
+            let cur = comp_indices[head]
+            head += 1u64
+            let mc = spec.members[cur]
+            let j = 0u64
+            while j < n {
+                let has_ax = match axes[j] { Option.Some(_) => true, Option.None => false }
+                if !seen[j] && has_ax && members_touch(mc, spec.members[j]) {
+                    seen[j] = true
+                    comp_indices.push(j)
+                }
+                j += 1u64
+            }
+        }
+
+        let corner_normal_sum: [f64; 3] = [0.0, 0.0, 0.0]
+        let has_horizontal_xz_corner = false
+        let has_xy_corner = false
+        let ci = 0u64
+        while ci < comp_indices.len() {
+            let ia = comp_indices[ci]
+            match axes[ia] {
+                Option.Some(aa) => {
+                    let ma = spec.members[ia]
+                    let cj = ci + 1u64
+                    while cj < comp_indices.len() {
+                        let ib = comp_indices[cj]
+                        match axes[ib] {
+                            Option.Some(ab) => {
+                                if members_touch(ma, spec.members[ib]) {
+                                    match v_norm(v_cross(aa, ab)) {
+                                        Option.Some(cn_raw) => {
+                                            let cn = cn_raw
+                                            if cn[1].abs() >= 0.85 {
+                                                has_horizontal_xz_corner = true
+                                                if cn[1] < 0.0 { cn = v_scale(cn, -1.0) }
+                                            } else if cn[2].abs() >= 0.85 {
+                                                has_xy_corner = true
+                                                if cn[2] < 0.0 { cn = v_scale(cn, -1.0) }
+                                            } else if cn[0] < 0.0 {
+                                                cn = v_scale(cn, -1.0)
+                                            }
+                                            corner_normal_sum = v_add(corner_normal_sum, cn)
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                            }
+                            Option.None => {}
+                        }
+                        cj += 1u64
+                    }
+                }
+                Option.None => {}
+            }
+            ci += 1u64
+        }
+
+        let raw_seed_up: [f64; 3] = if has_horizontal_xz_corner && seed_axis[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else if has_xy_corner && seed_axis[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            match v_norm(corner_normal_sum) {
+                Option.Some(cn) => if v_dot(cn, seed_axis).abs() < 0.9 { cn } else { default_up_for_axis(seed_axis) },
+                Option.None => default_up_for_axis(seed_axis),
+            }
+        }
+
+        let seed_u0: [f64; 3] = match v_norm(v_cross(raw_seed_up, seed_axis)) { Option.Some(u) => u, Option.None => [1.0, 0.0, 0.0] }
+        let seed_v0: [f64; 3] = match v_norm(v_cross(seed_axis, seed_u0)) { Option.Some(v) => v, Option.None => [0.0, 1.0, 0.0] }
+        ups[seed] = Option.Some(seed_v0)
+
+        let queue: Vec<u64> = Vec.new()
+        queue.push(seed)
+        let qh = 0u64
+        while qh < queue.len() {
+            let cur = queue[qh]
+            qh += 1u64
+            let cur_axis = match axes[cur] { Option.Some(a) => a, Option.None => continue }
+            let cur_v0 = match ups[cur] { Option.Some(v) => v, Option.None => continue }
+            let mc = spec.members[cur]
+            let idx_c = 0u64
+            while idx_c < comp_indices.len() {
+                let j = comp_indices[idx_c]
+                idx_c += 1u64
+                let has_u = match ups[j] { Option.Some(_) => true, Option.None => false }
+                if has_u { continue }
+                let j_axis = match axes[j] { Option.Some(a) => a, Option.None => continue }
+                let mj = spec.members[j]
+                let tol = 0.5
+                let matched = false
+                let t_in = cur_axis
+                let t_out = j_axis
+                if v_len(v_sub(mc.end_mm, mj.start_mm)) <= tol {
+                    matched = true
+                } else if v_len(v_sub(mc.end_mm, mj.end_mm)) <= tol {
+                    matched = true
+                    t_out = v_scale(j_axis, -1.0)
+                } else if v_len(v_sub(mc.start_mm, mj.start_mm)) <= tol {
+                    matched = true
+                    t_in = v_scale(cur_axis, -1.0)
+                } else if v_len(v_sub(mc.start_mm, mj.end_mm)) <= tol {
+                    matched = true
+                    t_in = v_scale(cur_axis, -1.0)
+                    t_out = v_scale(j_axis, -1.0)
+                }
+                if matched {
+                    let transported = parallel_transport_vec(cur_v0, t_in, t_out)
+                    let u0_j: [f64; 3] = match v_norm(v_cross(transported, j_axis)) { Option.Some(u) => u, Option.None => [1.0, 0.0, 0.0] }
+                    let v0_j: [f64; 3] = match v_norm(v_cross(j_axis, u0_j)) { Option.Some(v) => v, Option.None => [0.0, 1.0, 0.0] }
+                    ups[j] = Option.Some(v0_j)
+                    queue.push(j)
+                }
+            }
+        }
+        seed += 1u64
+    }
+
+    let out: Vec<[f64; 3]> = Vec.new()
+    let m = 0u64
+    while m < n {
+        match ups[m] {
+            Option.Some(u) => out.push(u),
+            Option.None => match axes[m] {
+                Option.Some(ax) => out.push(default_up_for_axis(ax)),
+                Option.None => out.push([0.0, 1.0, 0.0]),
+            },
+        }
+        m += 1u64
+    }
+    out
+}
+
+pub fn find_endpoint_miters(
+    members: [WeldmentMember],
+    idx: u64,
+    endpoint: [f64; 3],
+    dir_into_self: [f64; 3],
+) -> Vec<MiterInfo> {
+    let tol = 0.5
+    let miters: Vec<MiterInfo> = Vec.new()
+    let j = 0u64
+    while j < members.len() {
+        if j != idx {
+            let other = members[j]
+            let other_dir_opt = if v_len(v_sub(other.start_mm, endpoint)) <= tol {
+                v_norm(v_sub(other.end_mm, other.start_mm))
+            } else if v_len(v_sub(other.end_mm, endpoint)) <= tol {
+                v_norm(v_sub(other.start_mm, other.end_mm))
+            } else {
+                Option<[f64; 3]>.None
+            }
+            match other_dir_opt {
+                Option.Some(d_other) => {
+                    let cos_ang = clamp_f64(v_dot(dir_into_self, d_other), -1.0, 1.0)
+                    let ang_deg = std.f64.acos(cos_ang) * 180.0 / PI
+                    if ang_deg >= 15.0 && ang_deg <= 165.0 {
+                        match v_norm(v_sub(dir_into_self, d_other)) {
+                            Option.Some(keep_normal) => {
+                                let cut_deg = (90.0 - 0.5 * ang_deg).abs()
+                                let half_rad = 0.5 * ang_deg * PI / 180.0
+                                let cot_half_alpha = 1.0 / max_f64(std.f64.tan(half_rad), 0.08)
+                                miters.push(MiterInfo {
+                                    keep_normal: keep_normal,
+                                    cut_deg: cut_deg,
+                                    cot_half_alpha: cot_half_alpha,
+                                })
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        j += 1u64
+    }
+    miters
+}
+
+@derive(std.Copy)
+struct CutGroupAcc {
+    key_len: i64,
+    key_c1: i64,
+    key_c2: i64,
+    sum_len_mm: f64,
+    c1: f64,
+    c2: f64,
+    sum_mass_kg: f64,
+    qty: u64,
+}
+
+pub fn compute_weldment_cut_list(spec: WeldmentFrameSpec, density_kg_m3: f64) -> WeldmentCutListReport {
+    let area_m2 = WeldmentProfileKind.cross_section_area_mm2(spec.profile) * 1e-6
+    let density = if density_kg_m3.is_finite() && density_kg_m3 > 0.0 { density_kg_m3 } else { 7850.0 }
+    let poly = weldment_profile_outer_polygon(spec.profile)
+    let ref_ups = compute_consistent_member_ups(spec)
+
+    let groups: Vec<CutGroupAcc> = Vec.new()
+    let total_length_mm = 0.0
+    let total_mass_kg = 0.0
+
+    let idx = 0u64
+    while idx < spec.members.len() {
+        let m = spec.members[idx]
+        let delta = v_sub(m.end_mm, m.start_mm)
+        let cl_len = v_len(delta)
+        if !cl_len.is_finite() || cl_len < 1e-6 {
+            idx += 1u64
+            continue
+        }
+        let axis = match v_norm(delta) { Option.Some(a) => a, Option.None => { idx += 1u64; continue } }
+
+        let ref_up = ref_ups[idx]
+        let up = if v_dot(ref_up, axis).abs() < 0.98 { ref_up } else { default_up_for_axis(axis) }
+        let u0: [f64; 3] = match v_norm(v_cross(up, axis)) { Option.Some(u) => u, Option.None => [1.0, 0.0, 0.0] }
+        let v0: [f64; 3] = match v_norm(v_cross(axis, u0)) { Option.Some(v) => v, Option.None => [0.0, 1.0, 0.0] }
+        let rr = m.roll_deg * PI / 180.0
+        let u_ax = v_add(v_scale(u0, rr.cos()), v_scale(v0, rr.sin()))
+        let v_ax = v_add(v_scale(u0, -rr.sin()), v_scale(v0, rr.cos()))
+
+        let start_miters = if spec.miter_corners {
+            find_endpoint_miters(spec.members, idx, m.start_mm, axis)
+        } else {
+            Vec.new()
+        }
+        let end_miters = if spec.miter_corners {
+            find_endpoint_miters(spec.members, idx, m.end_mm, v_scale(axis, -1.0))
+        } else {
+            Vec.new()
+        }
+
+        let c1 = 0.0
+        let mi = 0u64
+        while mi < start_miters.len() {
+            c1 = max_f64(c1, start_miters[mi].cut_deg)
+            mi += 1u64
+        }
+        let c2 = 0.0
+        let mj = 0u64
+        while mj < end_miters.len() {
+            c2 = max_f64(c2, end_miters[mj].cut_deg)
+            mj += 1u64
+        }
+
+        let min_t = 0.0
+        let max_t = cl_len
+        let pi = 0u64
+        while pi < poly.len() {
+            let off = v_add(v_scale(u_ax, poly[pi][0]), v_scale(v_ax, poly[pi][1]))
+            let smi = 0u64
+            while smi < start_miters.len() {
+                let n_keep = start_miters[smi].keep_normal
+                let denom = v_dot(axis, n_keep)
+                if denom.abs() > 1e-6 {
+                    let t_cut = -v_dot(off, n_keep) / denom
+                    if t_cut < min_t { min_t = t_cut }
+                }
+                smi += 1u64
+            }
+            let emi = 0u64
+            while emi < end_miters.len() {
+                let n_keep = end_miters[emi].keep_normal
+                let denom = v_dot(axis, n_keep)
+                if denom.abs() > 1e-6 {
+                    let t_cut = cl_len - v_dot(off, n_keep) / denom
+                    if t_cut > max_t { max_t = t_cut }
+                }
+                emi += 1u64
+            }
+            pi += 1u64
+        }
+        let trimmed_len_mm = max_f64(max_t - min_t, cl_len)
+        let member_mass_kg = area_m2 * (cl_len * 1e-3) * density
+
+        let a_min = if c1 <= c2 { c1 } else { c2 }
+        let a_max = if c1 <= c2 { c2 } else { c1 }
+        let k_len = (trimmed_len_mm * 10.0).round().to_i64()
+        let k_c1 = (a_min * 10.0).round().to_i64()
+        let k_c2 = (a_max * 10.0).round().to_i64()
+
+        let found = false
+        let gi = 0u64
+        while gi < groups.len() {
+            if groups[gi].key_len == k_len && groups[gi].key_c1 == k_c1 && groups[gi].key_c2 == k_c2 {
+                groups[gi].sum_len_mm += trimmed_len_mm
+                groups[gi].sum_mass_kg += member_mass_kg
+                groups[gi].qty += 1u64
+                found = true
+                break
+            }
+            gi += 1u64
+        }
+        if !found {
+            groups.push(CutGroupAcc {
+                key_len: k_len,
+                key_c1: k_c1,
+                key_c2: k_c2,
+                sum_len_mm: trimmed_len_mm,
+                c1: a_min,
+                c2: a_max,
+                sum_mass_kg: member_mass_kg,
+                qty: 1u64,
+            })
+        }
+        total_length_mm += trimmed_len_mm
+        total_mass_kg += member_mass_kg
+        idx += 1u64
+    }
+
+    let si = 1u64
+    while si < groups.len() {
+        let j = si
+        while j > 0u64 {
+            let prev = groups[j - 1u64]
+            let cur = groups[j]
+            let swap_needed = prev.key_len > cur.key_len
+                || (prev.key_len == cur.key_len && prev.key_c1 > cur.key_c1)
+                || (prev.key_len == cur.key_len && prev.key_c1 == cur.key_c1 && prev.key_c2 > cur.key_c2)
+            if !swap_needed { break }
+            groups[j - 1u64] = cur
+            groups[j] = prev
+            j -= 1u64
+        }
+        si += 1u64
+    }
+
+    let lbl = WeldmentProfileKind.label(spec.profile)
+    let items: Vec<WeldmentCutListItem> = Vec.new()
+    let total_member_count = 0u64
+    let gi2 = 0u64
+    while gi2 < groups.len() {
+        let g = groups[gi2]
+        let qf = g.qty.to_f64()
+        let mean_len_mm = g.sum_len_mm / qf
+        let unit_mass = g.sum_mass_kg / qf
+        total_member_count += g.qty
+        items.push(WeldmentCutListItem {
+            item_no: gi2 + 1u64,
+            profile_label: lbl.clone(),
+            length_mm: (mean_len_mm * 10.0).round() / 10.0,
+            start_cut_deg: (g.c1 * 10.0).round() / 10.0,
+            end_cut_deg: (g.c2 * 10.0).round() / 10.0,
+            quantity: g.qty,
+            unit_mass_kg: unit_mass,
+            total_mass_kg: g.sum_mass_kg,
+        })
+        gi2 += 1u64
+    }
+
+    WeldmentCutListReport {
+        profile_label: lbl,
+        items: items,
+        total_member_count: total_member_count,
+        total_length_mm: total_length_mm,
+        total_mass_kg: total_mass_kg,
+    }
+}

@@ -1,0 +1,813 @@
+namespace cad_core.drawing_pmi
+
+// Technical Drawings (ISO 216 A4..A0), Strict STEP AP242 Semantic PMI Binding Verification
+// (zero round-robin guessing, TNP ExactOne + FaceGeoSignature + surface-type & datum-reference checks),
+// ISO-8601 Calendar Validation, SHA-256 Tamper-Evident Approval Chain, and 2D Technical SVG/DXF Export.
+// 1:1 port of crates/hainbuch-core/src/drawing.rs.
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SheetSize {
+    A4,
+    A3,
+    A2,
+    A1,
+    A0,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SheetOrientation {
+    Landscape,
+    Portrait,
+}
+
+pub fn SheetSize.dims_mm(s: SheetSize, orient: SheetOrientation) -> [f64; 2] {
+    let base: [f64; 2] = match s {
+        SheetSize.A4 => [297.0, 210.0],
+        SheetSize.A3 => [420.0, 297.0],
+        SheetSize.A2 => [594.0, 420.0],
+        SheetSize.A1 => [841.0, 594.0],
+        SheetSize.A0 => [1189.0, 841.0],
+    }
+    match orient {
+        SheetOrientation.Landscape => base,
+        SheetOrientation.Portrait => [base[1], base[0]],
+    }
+}
+
+pub fn SheetSize.code(s: SheetSize) -> str {
+    match s {
+        SheetSize.A4 => "A4",
+        SheetSize.A3 => "A3",
+        SheetSize.A2 => "A2",
+        SheetSize.A1 => "A1",
+        SheetSize.A0 => "A0",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum GdtSymbol {
+    Flatness,
+    Circularity,
+    Cylindricity,
+    Perpendicularity,
+    Parallelism,
+    Angularity,
+    Position,
+    Concentricity,
+    Runout,
+}
+
+pub fn GdtSymbol.ascii_code(s: GdtSymbol) -> str {
+    match s {
+        GdtSymbol.Flatness => "FLAT",
+        GdtSymbol.Circularity => "CIRC",
+        GdtSymbol.Cylindricity => "CYL",
+        GdtSymbol.Perpendicularity => "PERP",
+        GdtSymbol.Parallelism => "PARA",
+        GdtSymbol.Angularity => "ANG",
+        GdtSymbol.Position => "POS",
+        GdtSymbol.Concentricity => "CONC",
+        GdtSymbol.Runout => "RUNOUT",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SurfaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    BSpline,
+    Other,
+}
+
+pub struct PmiFaceInfo {
+    pub id: u32,
+    pub surface_kind: SurfaceKind,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub is_internal: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum StepPmiBindingSource {
+    ExplicitTnp,
+    VerifiedFaceSignature,
+    ExplicitFaceId,
+    SemanticMatch,
+    Unbound,
+}
+
+pub struct DatumTagSpec {
+    pub letter: str,
+    pub tnp_face_key: Option<cad_core.tnp.TnpFaceKey>,
+    pub target_face_id: Option<u32>,
+    pub target_face_signature: Option<cad_core.export_3mf_diff.FaceGeoSignature>,
+}
+
+pub struct GdtCalloutSpec {
+    pub symbol: GdtSymbol,
+    pub tolerance_mm: f64,
+    pub datum: str,
+    pub note: str,
+    pub tnp_face_key: Option<cad_core.tnp.TnpFaceKey>,
+    pub target_face_id: Option<u32>,
+    pub target_face_signature: Option<cad_core.export_3mf_diff.FaceGeoSignature>,
+}
+
+@derive(std.Json)
+pub struct StepPmiBindingEntry {
+    pub entity_kind: str,
+    pub label: str,
+    pub face_id: Option<u32>,
+    pub surface_kind: Option<SurfaceKind>,
+    pub binding_source: StepPmiBindingSource,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct StepPmiVerificationReport {
+    pub strict_mode: bool,
+    pub bound_datum_count: u64,
+    pub bound_gdt_count: u64,
+    pub unbound_count: u64,
+    pub passed: bool,
+    pub bindings: Vec<StepPmiBindingEntry>,
+    pub warnings: Vec<str>,
+}
+
+pub fn gdt_surface_compatible(sym: GdtSymbol, f: PmiFaceInfo) -> bool {
+    match sym {
+        GdtSymbol.Flatness => f.is_planar,
+        GdtSymbol.Circularity => f.is_cylindrical || f.surface_kind == SurfaceKind.Cone || f.surface_kind == SurfaceKind.Sphere,
+        GdtSymbol.Cylindricity => f.is_cylindrical,
+        GdtSymbol.Concentricity => f.is_cylindrical || f.surface_kind == SurfaceKind.Cone,
+        GdtSymbol.Runout => f.is_cylindrical || f.surface_kind == SurfaceKind.Cone || f.is_planar,
+        GdtSymbol.Perpendicularity => f.is_planar || f.is_cylindrical,
+        GdtSymbol.Parallelism => f.is_planar || f.is_cylindrical,
+        GdtSymbol.Angularity => f.is_planar || f.is_cylindrical,
+        GdtSymbol.Position => f.is_planar || f.is_cylindrical || f.surface_kind == SurfaceKind.Cone,
+    }
+}
+
+fn trim_upper(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let a = 0u64
+    while a < n && (raw[a] == 32u8 || raw[a] == 9u8) { a += 1u64 }
+    let b = n
+    while b > a && (raw[b - 1u64] == 32u8 || raw[b - 1u64] == 9u8) { b -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        let c = raw[i]
+        if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn to_live_face_desc(f: PmiFaceInfo) -> cad_core.export_3mf_diff.LiveFaceDescriptor {
+    let st = match f.surface_kind {
+        SurfaceKind.Plane => cad_core.tnp.SurfaceKind.Plane,
+        SurfaceKind.Cylinder => cad_core.tnp.SurfaceKind.Cylinder,
+        SurfaceKind.Cone => cad_core.tnp.SurfaceKind.Cone,
+        SurfaceKind.Sphere => cad_core.tnp.SurfaceKind.Sphere,
+        SurfaceKind.Torus => cad_core.tnp.SurfaceKind.Torus,
+        SurfaceKind.BSpline => cad_core.tnp.SurfaceKind.BSpline,
+        SurfaceKind.Other => cad_core.tnp.SurfaceKind.Other,
+    }
+    cad_core.export_3mf_diff.LiveFaceDescriptor {
+        id: f.id,
+        surface_type: st,
+        is_planar: f.is_planar,
+        is_cylindrical: f.is_cylindrical,
+        is_internal: f.is_internal,
+        radius_mm: f.radius_mm,
+        area_mm2: f.area_mm2,
+        centroid: f.centroid,
+        normal: f.normal,
+        adjacency_hash: 0u64,
+    }
+}
+
+fn find_pmi_face(faces: [PmiFaceInfo], fid: u32) -> Option<PmiFaceInfo> {
+    let i = 0u64
+    while i < faces.len() {
+        if faces[i].id == fid { return Option.Some(faces[i].clone()) }
+        i += 1u64
+    }
+    Option<PmiFaceInfo>.None
+}
+
+fn find_largest_planar(faces: [PmiFaceInfo]) -> Option<PmiFaceInfo> {
+    let best = Option<PmiFaceInfo>.None
+    let best_area = -1.0
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        if f.is_planar && f.area_mm2 > best_area {
+            best_area = f.area_mm2
+            best = Option.Some(f.clone())
+        }
+        i += 1u64
+    }
+    best
+}
+
+fn has_str(items: [str], target: str) -> bool {
+    let i = 0u64
+    while i < items.len() {
+        if items[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn split_datum_tokens(dref: str) -> Vec<str> {
+    let raw = std.bytes.of_str(dref)
+    let toks: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    while i <= raw.len() {
+        let is_sep = i == raw.len()
+            || raw[i] == 45u8
+            || raw[i] == 124u8
+            || raw[i] == 47u8
+            || raw[i] == 44u8
+            || raw[i] == 32u8
+        if is_sep {
+            if cur.len() > 0u64 {
+                toks.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(raw[i])
+        }
+        i += 1u64
+    }
+    toks
+}
+
+/// Strictly verifies STEP AP242 semantic PMI Datum & GD&T bindings against B-Rep faces and an
+/// optional `TnpRegistry`. Zero round-robin fallback; enforces surface compatibility and datum existence.
+pub fn verify_step_ap242_pmi_bindings(
+    faces: [PmiFaceInfo],
+    datums: [DatumTagSpec],
+    callouts: [GdtCalloutSpec],
+    tnp_reg_opt: Option<cad_core.tnp.TnpRegistry>,
+    char_len_mm: f64,
+    strict_bindings: bool,
+) -> StepPmiVerificationReport {
+    let cl = if char_len_mm.is_finite() && char_len_mm > 1.0 { char_len_mm } else { 100.0 }
+    let bindings: Vec<StepPmiBindingEntry> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let bound_letters: Vec<str> = Vec.new()
+    let bound_normals: Vec<[f64; 3]> = Vec.new()
+    let seen_datums: Vec<str> = Vec.new()
+    let bound_datum_count = 0u64
+    let bound_gdt_count = 0u64
+    let unbound_count = 0u64
+
+    // 1. Resolve Datums
+    let di = 0u64
+    while di < datums.len() {
+        let dt = datums[di]
+        let letter = trim_upper(dt.letter)
+        if letter == "" || has_str(seen_datums, letter) {
+            di += 1u64
+            continue
+        }
+        seen_datums.push(letter.clone())
+        let res_fid = Option<u32>.None
+        let res_src = StepPmiBindingSource.Unbound
+        let res_reason = ""
+
+        match dt.tnp_face_key {
+            Option.Some(tk) => match tnp_reg_opt {
+                Option.Some(reg) => {
+                    let out = cad_core.tnp.TnpRegistry.resolve_face_with_policy(
+                        reg,
+                        tk,
+                        cad_core.tnp.TnpResolutionPolicy.ExactOne,
+                    )
+                    match out {
+                        cad_core.tnp.TnpResolutionOutcome.Resolved(hits) => {
+                            if hits.len() == 1u64 {
+                                match find_pmi_face(faces, hits[0u64]) {
+                                    Option.Some(f) => {
+                                        res_fid = Option.Some(f.id)
+                                        res_src = StepPmiBindingSource.ExplicitTnp
+                                        res_reason = "TNP ExactOne-Zuordnung"
+                                    }
+                                    Option.None => {
+                                        warnings.push("Datum '${letter}': TNP-Flaeche F#${hits[0u64]} existiert nicht im Mesh.")
+                                    }
+                                }
+                            } else {
+                                warnings.push("Datum '${letter}': TNP-Referenz nicht eindeutig aufloesbar.")
+                            }
+                        }
+                        _ => {
+                            warnings.push("Datum '${letter}': TNP-Referenz nicht eindeutig aufloesbar - kein Fallback.")
+                        }
+                    }
+                }
+                Option.None => {
+                    warnings.push("Datum '${letter}': TNP-Referenz angegeben, aber kein TnpRegistry uebergeben.")
+                }
+            },
+            Option.None => match dt.target_face_id {
+                Option.Some(fid) => match find_pmi_face(faces, fid) {
+                    Option.Some(f) => match dt.target_face_signature {
+                        Option.Some(sig) => {
+                            if cad_core.export_3mf_diff.FaceGeoSignature.matches_live_face(
+                                sig, to_live_face_desc(f), cl,
+                            ) {
+                                res_fid = Option.Some(fid)
+                                res_src = StepPmiBindingSource.VerifiedFaceSignature
+                                res_reason = "Signaturverifizierte Flaechen-ID F#${fid}"
+                            } else {
+                                warnings.push("Datum '${letter}': veraltete Flaechen-ID F#${fid} passt nicht mehr zur Geometriesignatur.")
+                            }
+                        }
+                        Option.None => {
+                            if strict_bindings {
+                                warnings.push("Datum '${letter}': nackte numerische Flaechen-ID F#${fid} im strikten Modus abgelehnt.")
+                            } else {
+                                warnings.push("Datum '${letter}': ungesicherte numerische Flaechen-ID F#${fid} ohne TNP/Signatur verwendet.")
+                                res_fid = Option.Some(fid)
+                                res_src = StepPmiBindingSource.ExplicitFaceId
+                                res_reason = "Explizite Flaechen-ID F#${fid} (ohne TNP/Signatur)"
+                            }
+                        }
+                    },
+                    Option.None => {
+                        warnings.push("Datum '${letter}': ungueltige Flaechen-ID F#${fid}.")
+                    }
+                },
+                Option.None => {
+                    if !strict_bindings {
+                        if letter == "A" {
+                            match find_largest_planar(faces) {
+                                Option.Some(f) => {
+                                    res_fid = Option.Some(f.id)
+                                    res_src = StepPmiBindingSource.SemanticMatch
+                                    res_reason = "Primaerbezug A -> groesste ebene Flaeche"
+                                }
+                                Option.None => {}
+                            }
+                        } else if bound_normals.len() > 0u64 {
+                            let best_orth = Option<PmiFaceInfo>.None
+                            let best_a = -1.0
+                            let fi = 0u64
+                            while fi < faces.len() {
+                                let f = faces[fi]
+                                if f.is_planar && f.area_mm2 > best_a {
+                                    let all_orth = true
+                                    let ni = 0u64
+                                    while ni < bound_normals.len() {
+                                        let bn = bound_normals[ni]
+                                        let dp = f.normal[0] * bn[0] + f.normal[1] * bn[1] + f.normal[2] * bn[2]
+                                        if dp.abs() >= 0.08 { all_orth = false; break }
+                                        ni += 1u64
+                                    }
+                                    if all_orth { best_a = f.area_mm2; best_orth = Option.Some(f.clone()) }
+                                }
+                                fi += 1u64
+                            }
+                            match best_orth {
+                                Option.Some(f) => {
+                                    res_fid = Option.Some(f.id)
+                                    res_src = StepPmiBindingSource.SemanticMatch
+                                    res_reason = "Bezug ${letter} -> groesste orthogonale Bezugsebene"
+                                }
+                                Option.None => {}
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        match res_fid {
+            Option.Some(fid) => match find_pmi_face(faces, fid) {
+                Option.Some(f) => {
+                    if f.is_planar { bound_normals.push(f.normal) }
+                    bound_letters.push(letter.clone())
+                    bound_datum_count += 1u64
+                    bindings.push(StepPmiBindingEntry {
+                        entity_kind: "DATUM",
+                        label: letter,
+                        face_id: Option.Some(fid),
+                        surface_kind: Option.Some(f.surface_kind),
+                        binding_source: res_src,
+                        reason: res_reason,
+                    })
+                }
+                Option.None => {}
+            },
+            Option.None => {
+                unbound_count += 1u64
+                let msg = "Datum '${letter}' ohne gueltige B-Rep-Flaechenbindung (Unbound)"
+                warnings.push(msg.clone())
+                bindings.push(StepPmiBindingEntry {
+                    entity_kind: "DATUM",
+                    label: letter,
+                    face_id: Option<u32>.None,
+                    surface_kind: Option<SurfaceKind>.None,
+                    binding_source: StepPmiBindingSource.Unbound,
+                    reason: msg,
+                })
+            }
+        }
+        di += 1u64
+    }
+
+    // 2. Resolve GD&T Callouts with strict surface-type & datum-reference checks
+    let gi = 0u64
+    while gi < callouts.len() {
+        let g = callouts[gi]
+        if !g.tolerance_mm.is_finite() || g.tolerance_mm <= 0.0 {
+            gi += 1u64
+            continue
+        }
+        let code = GdtSymbol.ascii_code(g.symbol)
+        let tols = cad_core.sha256.fmt_f64_fixed(g.tolerance_mm, 4u64)
+        let label = "${code} ${tols} mm"
+        let res_fid = Option<u32>.None
+        let res_src = StepPmiBindingSource.Unbound
+        let res_reason = ""
+
+        match g.tnp_face_key {
+            Option.Some(tk) => match tnp_reg_opt {
+                Option.Some(reg) => {
+                    let out = cad_core.tnp.TnpRegistry.resolve_face_with_policy(
+                        reg,
+                        tk,
+                        cad_core.tnp.TnpResolutionPolicy.ExactOne,
+                    )
+                    match out {
+                        cad_core.tnp.TnpResolutionOutcome.Resolved(hits) => {
+                            if hits.len() == 1u64 {
+                                match find_pmi_face(faces, hits[0u64]) {
+                                    Option.Some(f) => {
+                                        if gdt_surface_compatible(g.symbol, f) {
+                                            res_fid = Option.Some(f.id)
+                                            res_src = StepPmiBindingSource.ExplicitTnp
+                                            res_reason = "TNP ExactOne-Zuordnung"
+                                        } else {
+                                            warnings.push("GD&T ${label}: TNP-Flaeche F#${f.id} ist geometrisch inkompatibel.")
+                                        }
+                                    }
+                                    Option.None => {}
+                                }
+                            } else {
+                                warnings.push("GD&T ${label}: TNP-Referenz nicht eindeutig.")
+                            }
+                        }
+                        _ => {
+                            warnings.push("GD&T ${label}: TNP-Referenz nicht eindeutig - kein Fallback.")
+                        }
+                    }
+                }
+                Option.None => {
+                    warnings.push("GD&T ${label}: TNP-Referenz angegeben, aber kein TnpRegistry uebergeben.")
+                }
+            },
+            Option.None => match g.target_face_id {
+                Option.Some(fid) => match find_pmi_face(faces, fid) {
+                    Option.Some(f) => {
+                        if !gdt_surface_compatible(g.symbol, f) {
+                            warnings.push("GD&T ${label}: explizite Flaeche F#${fid} ist geometrisch inkompatibel - abgelehnt.")
+                        } else {
+                            match g.target_face_signature {
+                                Option.Some(sig) => {
+                                    if cad_core.export_3mf_diff.FaceGeoSignature.matches_live_face(
+                                        sig, to_live_face_desc(f), cl,
+                                    ) {
+                                        res_fid = Option.Some(fid)
+                                        res_src = StepPmiBindingSource.VerifiedFaceSignature
+                                        res_reason = "Signaturverifizierte Flaechen-ID F#${fid}"
+                                    } else {
+                                        warnings.push("GD&T ${label}: veraltete Flaechen-ID F#${fid} passt nicht mehr zur Geometriesignatur.")
+                                    }
+                                }
+                                Option.None => {
+                                    if strict_bindings {
+                                        warnings.push("GD&T ${label}: nackte numerische Flaechen-ID F#${fid} im strikten Modus abgelehnt.")
+                                    } else {
+                                        res_fid = Option.Some(fid)
+                                        res_src = StepPmiBindingSource.ExplicitFaceId
+                                        res_reason = "Explizite Flaechen-ID F#${fid} (ohne TNP/Signatur)"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Option.None => {
+                        warnings.push("GD&T ${label}: ungueltige Flaechen-ID F#${fid}.")
+                    }
+                },
+                Option.None => {}
+            },
+        }
+
+        // Verify all referenced Datums exist
+        let dref = trim_upper(g.datum)
+        let datum_ok = true
+        match res_fid {
+            Option.Some(fid) => {
+                if dref != "" {
+                    let toks = split_datum_tokens(dref)
+                    let ti = 0u64
+                    while ti < toks.len() {
+                        let tok = toks[ti]
+                        if !has_str(bound_letters, tok) {
+                            datum_ok = false
+                            warnings.push("GD&T ${label} (F#${fid}): referenzierter Bezug '${tok}' besitzt keine gueltige Flaechenbindung.")
+                        }
+                        ti += 1u64
+                    }
+                }
+            }
+            Option.None => {}
+        }
+
+        if datum_ok {
+            match res_fid {
+                Option.Some(fid) => match find_pmi_face(faces, fid) {
+                    Option.Some(f) => {
+                        bound_gdt_count += 1u64
+                        bindings.push(StepPmiBindingEntry {
+                            entity_kind: "GDT",
+                            label: label,
+                            face_id: Option.Some(fid),
+                            surface_kind: Option.Some(f.surface_kind),
+                            binding_source: res_src,
+                            reason: res_reason,
+                        })
+                    }
+                    Option.None => {}
+                },
+                Option.None => {
+                    unbound_count += 1u64
+                    let msg = "GD&T ${label} ohne eindeutige B-Rep-Flaechenbindung (Unbound)"
+                    warnings.push(msg.clone())
+                    bindings.push(StepPmiBindingEntry {
+                        entity_kind: "GDT",
+                        label: label,
+                        face_id: Option<u32>.None,
+                        surface_kind: Option<SurfaceKind>.None,
+                        binding_source: StepPmiBindingSource.Unbound,
+                        reason: msg,
+                    })
+                }
+            }
+        } else {
+            unbound_count += 1u64
+            let msg = "GD&T ${label} wegen fehlender Bezugsbindung nicht exportiert (Unbound)"
+            warnings.push(msg.clone())
+            bindings.push(StepPmiBindingEntry {
+                entity_kind: "GDT",
+                label: label,
+                face_id: Option<u32>.None,
+                surface_kind: Option<SurfaceKind>.None,
+                binding_source: StepPmiBindingSource.Unbound,
+                reason: msg,
+            })
+        }
+        gi += 1u64
+    }
+
+    let passed = if strict_bindings { unbound_count == 0u64 } else { true }
+    StepPmiVerificationReport {
+        strict_mode: strict_bindings,
+        bound_datum_count: bound_datum_count,
+        bound_gdt_count: bound_gdt_count,
+        unbound_count: unbound_count,
+        passed: passed,
+        bindings: bindings,
+        warnings: warnings,
+    }
+}
+
+/// Validates a strict ISO-8601 calendar date (`YYYY-MM-DD`, including leap-year rules).
+pub fn is_valid_iso_date(s: str) -> bool {
+    let raw = std.bytes.of_str(s)
+    let a = 0u64
+    while a < raw.len() && raw[a] == 32u8 { a += 1u64 }
+    let b = raw.len()
+    while b > a && raw[b - 1u64] == 32u8 { b -= 1u64 }
+    if b - a != 10u64 { return false }
+    if raw[a + 4u64] != 45u8 || raw[a + 7u64] != 45u8 { return false }
+    let y = 0u32
+    let i = 0u64
+    while i < 4u64 {
+        let c = raw[a + i]
+        if c < 48u8 || c > 57u8 { return false }
+        y = y * 10u32 + (c - 48u8).to_u32()
+        i += 1u64
+    }
+    let m = 0u32
+    let j = 5u64
+    while j < 7u64 {
+        let c = raw[a + j]
+        if c < 48u8 || c > 57u8 { return false }
+        m = m * 10u32 + (c - 48u8).to_u32()
+        j += 1u64
+    }
+    let d = 0u32
+    let k = 8u64
+    while k < 10u64 {
+        let c = raw[a + k]
+        if c < 48u8 || c > 57u8 { return false }
+        d = d * 10u32 + (c - 48u8).to_u32()
+        k += 1u64
+    }
+    if y < 2000u32 || y > 2100u32 || m < 1u32 || m > 12u32 || d == 0u32 { return false }
+    let leap = (y % 4u32 == 0u32 && y % 100u32 != 0u32) || (y % 400u32 == 0u32)
+    let max_d = if m == 2u32 {
+        if leap { 29u32 } else { 28u32 }
+    } else if m == 4u32 || m == 6u32 || m == 9u32 || m == 11u32 {
+        30u32
+    } else {
+        31u32
+    }
+    d <= max_d
+}
+
+@derive(std.Copy, std.Json)
+pub struct DrawingApprovalChecklist {
+    pub dimensions_verified: bool,
+    pub tolerances_verified: bool,
+    pub material_verified: bool,
+}
+
+@derive(std.Json)
+pub struct DrawingRevisionEntry {
+    pub revision: str,
+    pub approver: str,
+    pub date_iso: str,
+    pub note: str,
+    pub model_fingerprint: str,
+    pub content_fingerprint: str,
+    pub entry_hash: str,
+}
+
+@derive(std.Json)
+pub struct DrawingSignOff {
+    pub revision: str,
+    pub approver: str,
+    pub date_iso: str,
+    pub checklist: DrawingApprovalChecklist,
+    pub model_fingerprint: str,
+    pub content_fingerprint: str,
+}
+
+@derive(std.Json)
+pub struct DrawingApprovalRecord {
+    pub title: str,
+    pub part_number: str,
+    pub revision: str,
+    pub general_tolerance: str,
+    pub surface_finish: str,
+    pub sheet_size: SheetSize,
+    pub orientation: SheetOrientation,
+    pub approval: Option<DrawingSignOff>,
+    pub revision_history: Vec<DrawingRevisionEntry>,
+}
+
+pub fn compute_drawing_fingerprint(doc: DrawingApprovalRecord, model_fingerprint: str) -> str {
+    let sc = SheetSize.code(doc.sheet_size)
+    let payload = "DRW|${doc.title}|${doc.part_number}|${doc.revision}|${doc.general_tolerance}|${doc.surface_finish}|${sc}|${model_fingerprint}"
+    cad_core.sha256.sha256_str(payload)
+}
+
+fn compute_audit_entry_hash(prev_hash: str, e: DrawingRevisionEntry) -> str {
+    let payload = "${prev_hash}|${e.revision}|${e.approver}|${e.date_iso}|${e.note}|${e.model_fingerprint}|${e.content_fingerprint}"
+    cad_core.sha256.sha256_str(payload)
+}
+
+@derive(std.Json)
+pub struct ApprovalRequest {
+    pub approver: str,
+    pub date_iso: str,
+    pub note: str,
+    pub model_fingerprint: str,
+    pub checklist: DrawingApprovalChecklist,
+}
+
+@derive(std.Eq, std.Json)
+pub struct DrawingApprovalError {
+    pub errors: Vec<str>,
+}
+
+pub fn approve_for_manufacturing(
+    mut doc: DrawingApprovalRecord,
+    req: ApprovalRequest,
+) fails { DrawingApprovalError } {
+    let errs: Vec<str> = Vec.new()
+    if std.bytes.of_str(doc.title).len() == 0u64 { errs.push("Zeichnungstitel fehlt") }
+    if std.bytes.of_str(doc.part_number).len() == 0u64 { errs.push("Artikelnummer fehlt") }
+    if std.bytes.of_str(doc.revision).len() == 0u64 { errs.push("Revisionsstand fehlt") }
+    if std.bytes.of_str(doc.general_tolerance).len() == 0u64 { errs.push("Allgemeintoleranz fehlt") }
+    if std.bytes.of_str(doc.surface_finish).len() == 0u64 { errs.push("Oberflaechenangabe fehlt") }
+    if std.bytes.of_str(req.model_fingerprint).len() < 16u64 { errs.push("Kein gueltiger 3D-Modell-Fingerprint vorhanden") }
+    if std.bytes.of_str(req.approver).len() < 2u64 { errs.push("Pruefer/Freigeber-Name fehlt (mind. 2 Zeichen)") }
+    if !is_valid_iso_date(req.date_iso) { errs.push("Ungueltiges ISO-Kalenderdatum '${req.date_iso}'") }
+    if !req.checklist.dimensions_verified { errs.push("Checkliste: Masse nicht geprueft") }
+    if !req.checklist.tolerances_verified { errs.push("Checkliste: Toleranzen & GD&T nicht geprueft") }
+    if !req.checklist.material_verified { errs.push("Checkliste: Werkstoff & Oberflaeche nicht geprueft") }
+    if errs.len() > 0u64 {
+        fail DrawingApprovalError { errors: errs }
+    }
+    let content_fp = compute_drawing_fingerprint(doc, req.model_fingerprint)
+    let prev_hash = if doc.revision_history.len() > 0u64 {
+        doc.revision_history[doc.revision_history.len() - 1u64].entry_hash.clone()
+    } else {
+        "GENESIS"
+    }
+    let note_s = if std.bytes.of_str(req.note).len() == 0u64 { "Fertigungsfreigabe erteilt" } else { req.note.clone() }
+    let entry = DrawingRevisionEntry {
+        revision: doc.revision.clone(),
+        approver: req.approver.clone(),
+        date_iso: req.date_iso.clone(),
+        note: note_s,
+        model_fingerprint: req.model_fingerprint.clone(),
+        content_fingerprint: content_fp.clone(),
+        entry_hash: "",
+    }
+    entry.entry_hash = compute_audit_entry_hash(prev_hash, entry)
+    doc.revision_history.push(entry)
+    doc.approval = Option.Some(DrawingSignOff {
+        revision: doc.revision.clone(),
+        approver: req.approver.clone(),
+        date_iso: req.date_iso.clone(),
+        checklist: req.checklist,
+        model_fingerprint: req.model_fingerprint.clone(),
+        content_fingerprint: content_fp,
+    })
+}
+
+pub fn approval_invalidation_reason(doc: DrawingApprovalRecord, current_model_fp: str) -> Option<str> {
+    let sign = match doc.approval {
+        Option.Some(s) => s,
+        Option.None => return Option.Some("Keine Fertigungsfreigabe erteilt"),
+    }
+    if !sign.checklist.dimensions_verified || !sign.checklist.tolerances_verified || !sign.checklist.material_verified {
+        return Option.Some("Freigabe-Checkliste unvollstaendig")
+    }
+    if !is_valid_iso_date(sign.date_iso) {
+        return Option.Some("Ungueltiges Freigabedatum")
+    }
+    if sign.revision != doc.revision {
+        return Option.Some("Revisionsstand geaendert")
+    }
+    if std.bytes.of_str(current_model_fp).len() == 0u64 || sign.model_fingerprint != current_model_fp {
+        return Option.Some("3D-Modell nach Freigabe geaendert - Neupruefung erforderlich")
+    }
+    let expected_fp = compute_drawing_fingerprint(doc, current_model_fp)
+    if sign.content_fingerprint != expected_fp {
+        return Option.Some("Zeichnung nach Freigabe geaendert")
+    }
+    Option<str>.None
+}
+
+pub fn verify_revision_history_chain(doc: DrawingApprovalRecord) -> bool {
+    let prev = "GENESIS"
+    let i = 0u64
+    while i < doc.revision_history.len() {
+        let e = doc.revision_history[i]
+        let expected = compute_audit_entry_hash(prev, e)
+        if e.entry_hash != expected { return false }
+        prev = e.entry_hash.clone()
+        i += 1u64
+    }
+    true
+}
+
+/// Renders an ISO-7200 compliant 2D technical drawing frame + title block SVG.
+pub fn render_title_block_svg(doc: DrawingApprovalRecord, gdt_count: u64) -> str {
+    let dims = SheetSize.dims_mm(doc.sheet_size, doc.orientation)
+    let w = cad_core.sha256.fmt_f64_fixed(dims[0], 0u64)
+    let h = cad_core.sha256.fmt_f64_fixed(dims[1], 0u64)
+    let bx = cad_core.sha256.fmt_f64_fixed(dims[0] - 190.0, 1u64)
+    let by = cad_core.sha256.fmt_f64_fixed(dims[1] - 46.0, 1u64)
+    let title = cad_core.export_3mf_diff.xml_escape(doc.title)
+    let pn = cad_core.export_3mf_diff.xml_escape(doc.part_number)
+    let rev = cad_core.export_3mf_diff.xml_escape(doc.revision)
+    let tol = cad_core.export_3mf_diff.xml_escape(doc.general_tolerance)
+    let sf = cad_core.export_3mf_diff.xml_escape(doc.surface_finish)
+    let tx = cad_core.sha256.fmt_f64_fixed(dims[0] - 184.0, 1u64)
+    let ty1 = cad_core.sha256.fmt_f64_fixed(dims[1] - 30.0, 1u64)
+    let ty2 = cad_core.sha256.fmt_f64_fixed(dims[1] - 16.0, 1u64)
+    let bw = cad_core.sha256.fmt_f64_fixed(dims[0] - 20.0, 1u64)
+    let bh = cad_core.sha256.fmt_f64_fixed(dims[1] - 20.0, 1u64)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${w} ${h}\">\n  <rect x=\"10\" y=\"10\" width=\"${bw}\" height=\"${bh}\" fill=\"#ffffff\" stroke=\"#000000\" stroke-width=\"0.7\"/>\n  <rect x=\"${bx}\" y=\"${by}\" width=\"180\" height=\"36\" fill=\"#f8fafc\" stroke=\"#000000\" stroke-width=\"0.5\"/>\n  <text x=\"${tx}\" y=\"${ty1}\" font-size=\"4.5\" font-weight=\"bold\">${title} (${pn} Rev.${rev})</text>\n  <text x=\"${tx}\" y=\"${ty2}\" font-size=\"3.2\">${tol} | ${sf} | GD&amp;T: ${gdt_count}</text>\n</svg>\n"
+}

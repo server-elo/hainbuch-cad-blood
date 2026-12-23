@@ -1,0 +1,319 @@
+namespace cad_core.optimizer
+
+// Closed-Loop Parametric Engineering Optimizer:
+// - ISO 1940-1 Static & 2-Plane Dynamic Balance-Hole Sizing & Ligament Safety
+// - Uncertainty-Aware Multi-Objective Pareto Dominance Filtering
+// - Deterministic Coordinate-Search / Nelder-Mead Design-Space Optimization.
+// 1:1 port of the pure-math core in crates/hainbuch-core/src/optimizer.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+@derive(std.Eq, std.Json)
+pub struct OptimizerError {
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct PartEngineeringSnapshot {
+    pub mass_kg: f64,
+    pub volume_mm3: f64,
+    pub face_count: u64,
+    pub triangle_count: u64,
+    pub mesh_watertight: bool,
+    pub eccentricity_um: f64,
+    pub balancing_g_mm_s: f64,
+    pub dynamic_g_mm_s: f64,
+    pub couple_unbalance_g_mm2: f64,
+    pub balancing_grade: str,
+    pub centrifugal_unbalance_force_n: f64,
+    pub max_radial_runout_um: f64,
+    pub pmi_gdt_count: u64,
+    pub kss_flow_l_min: f64,
+    pub windage_loss_w: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct AutoBalanceConfig {
+    pub rpm: f64,
+    pub target_g_mm_s: f64,
+    pub max_hole_dia_mm: f64,
+    pub max_hole_depth_mm: f64,
+    pub min_wall_margin_mm: f64,
+}
+
+pub fn AutoBalanceConfig.default() -> AutoBalanceConfig {
+    AutoBalanceConfig {
+        rpm: 6000.0,
+        target_g_mm_s: 2.5,
+        max_hole_dia_mm: 16.0,
+        max_hole_depth_mm: 30.0,
+        min_wall_margin_mm: 6.0,
+    }
+}
+
+@derive(std.Copy, std.Json)
+pub struct BalanceHoleSolution {
+    pub drill_radius_mm: f64,
+    pub angle_rad: f64,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+    pub removed_volume_mm3: f64,
+    pub removed_mass_g: f64,
+    pub residual_g_mm_s: f64,
+    pub meets_target: bool,
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn round_tenth(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+pub fn choose_clean_drill_diameter(dv_req_mm3: f64, dia_cap_mm: f64, max_depth_mm: f64) -> f64 {
+    let min_area = dv_req_mm3 / max_f64(max_depth_mm, 1.0)
+    let min_d = (4.0 * min_area / PI).sqrt()
+    let std_drills: [f64; 14] = [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+    let i = 0u64
+    while i < 14u64 {
+        let d = std_drills[i]
+        if d >= min_d && d <= dia_cap_mm + 1e-6 {
+            return d
+        }
+        i += 1u64
+    }
+    round_tenth(clamp_f64(min_d, 2.0, dia_cap_mm))
+}
+
+/// Computes exact ISO 1940-1 single-plane static balance-hole geometry to cancel eccentricity
+/// `(e_a_mm, e_b_mm)` of a rotor with `mass_g`, `density_g_cm3`, `outer_radius_mm`, and `axial_span_mm`.
+pub fn solve_iso1940_balance_hole(
+    mass_g: f64,
+    density_g_cm3: f64,
+    outer_radius_mm: f64,
+    axial_span_mm: f64,
+    e_a_mm: f64,
+    e_b_mm: f64,
+    cfg: AutoBalanceConfig,
+) -> BalanceHoleSolution fails { OptimizerError } {
+    if !cfg.rpm.is_finite() || cfg.rpm <= 0.0 {
+        fail OptimizerError { message: "Ungueltige Drehzahl (rpm muss endlich und > 0 sein)" }
+    }
+    if !cfg.max_hole_dia_mm.is_finite() || cfg.max_hole_dia_mm < 2.0 {
+        fail OptimizerError { message: "Ungueltiger maximaler Bohrungsdurchmesser (>= 2.0 mm)" }
+    }
+    if !cfg.min_wall_margin_mm.is_finite() || cfg.min_wall_margin_mm < 0.5 {
+        fail OptimizerError { message: "Ungueltige Mindestwandstaerke (>= 0.5 mm)" }
+    }
+    if !mass_g.is_finite() || mass_g <= 0.0 || !density_g_cm3.is_finite() || density_g_cm3 <= 0.0 {
+        fail OptimizerError { message: "Masse und Dichte muessen endlich und > 0 sein" }
+    }
+    let omega = cfg.rpm * 2.0 * PI / 60.0
+    let e_mm = (e_a_mm * e_a_mm + e_b_mm * e_b_mm).sqrt()
+    let g_before = e_mm * omega
+    if g_before <= cfg.target_g_mm_s + 1e-9 {
+        return BalanceHoleSolution {
+            drill_radius_mm: 0.0,
+            angle_rad: 0.0,
+            diameter_mm: 0.0,
+            depth_mm: 0.0,
+            removed_volume_mm3: 0.0,
+            removed_mass_g: 0.0,
+            residual_g_mm_s: g_before,
+            meets_target: true,
+        }
+    }
+    let max_depth = min_f64(cfg.max_hole_depth_mm, max_f64(axial_span_mm - cfg.min_wall_margin_mm, 0.0))
+    let min_dia = min_f64(2.0, cfg.max_hole_dia_mm)
+    if max_depth < 1.0 || outer_radius_mm <= 2.0 * cfg.min_wall_margin_mm + min_dia {
+        fail OptimizerError { message: "Geometrie bietet keinen ausreichenden Bauraum fuer sichere Wuchtbohrung" }
+    }
+
+    let u_req_g_mm = mass_g * e_mm
+    let angle_rad = std.f64.atan2(e_b_mm, e_a_mm)
+    let fracs: [f64; 11] = [0.88, 0.84, 0.81, 0.78, 0.72, 0.66, 0.60, 0.54, 0.48, 0.44, 0.38]
+
+    let best_found = false
+    let best = BalanceHoleSolution {
+        drill_radius_mm: 0.0,
+        angle_rad: angle_rad,
+        diameter_mm: 0.0,
+        depth_mm: 0.0,
+        removed_volume_mm3: 0.0,
+        removed_mass_g: 0.0,
+        residual_g_mm_s: g_before,
+        meets_target: false,
+    }
+
+    let fi = 0u64
+    while fi < 11u64 {
+        let r_min = min_f64(cfg.min_wall_margin_mm + 0.5 * min_dia, 0.5 * outer_radius_mm)
+        let r_max = outer_radius_mm - cfg.min_wall_margin_mm - 0.5 * min_dia
+        if r_max >= r_min {
+            let r_drill = clamp_f64(fracs[fi] * outer_radius_mm, r_min, r_max)
+            let dia_cap = min_f64(
+                cfg.max_hole_dia_mm,
+                min_f64(2.0 * (outer_radius_mm - r_drill - cfg.min_wall_margin_mm), 2.0 * (r_drill - 1.0)),
+            )
+            if r_drill > 1.0 && dia_cap >= 2.0 {
+                let dv_req = (u_req_g_mm / r_drill) / (density_g_cm3 * 1e-3)
+                let d = choose_clean_drill_diameter(dv_req, dia_cap, max_depth)
+                let area = 0.25 * PI * d * d
+                let depth = clamp_f64(dv_req / area, 1.0, max_depth)
+                let dv_act = area * depth
+                let dm_g = dv_act * density_g_cm3 * 1e-3
+                let rem_mass = max_f64(mass_g - dm_g, 1e-6)
+                let u_res = (u_req_g_mm - dm_g * r_drill).abs()
+                let g_res = (u_res / rem_mass) * omega
+                let ok = g_res <= cfg.target_g_mm_s + 1e-9
+                let better = !best_found
+                    || (ok && !best.meets_target)
+                    || (ok == best.meets_target && g_res < best.residual_g_mm_s - 1e-9)
+                    || (ok && best.meets_target && dv_act < best.removed_volume_mm3)
+                if better {
+                    best_found = true
+                    best = BalanceHoleSolution {
+                        drill_radius_mm: r_drill,
+                        angle_rad: angle_rad,
+                        diameter_mm: d,
+                        depth_mm: depth,
+                        removed_volume_mm3: dv_act,
+                        removed_mass_g: dm_g,
+                        residual_g_mm_s: g_res,
+                        meets_target: ok,
+                    }
+                }
+            }
+        }
+        fi += 1u64
+    }
+    if !best_found {
+        fail OptimizerError { message: "Keine sichere Wuchtbohrung innerhalb der Wandstaerkengrenzen gefunden" }
+    }
+    best
+}
+
+/// Multi-objective engineering candidate with explicit measurement/discretization uncertainty bounds.
+/// All objectives are minimized (lower is better); uncertainty-aware conservative dominance uses
+/// upper confidence bound `val + k_sigma * sigma` when checking strict superiority.
+@derive(std.Json)
+pub struct DesignCandidate {
+    pub id: str,
+    pub mass_kg: f64,
+    pub mass_sigma_kg: f64,
+    pub max_stress_mpa: f64,
+    pub stress_sigma_mpa: f64,
+    pub runout_um: f64,
+    pub runout_sigma_um: f64,
+    pub windage_loss_w: f64,
+    pub feasible: bool,
+}
+
+fn conservative_dominates(a: DesignCandidate, b: DesignCandidate, k_sigma: f64) -> bool {
+    if !a.feasible { return false }
+    if !b.feasible { return true }
+    let a_m = a.mass_kg + k_sigma * max_f64(a.mass_sigma_kg, 0.0)
+    let b_m = b.mass_kg - k_sigma * max_f64(b.mass_sigma_kg, 0.0)
+    let a_s = a.max_stress_mpa + k_sigma * max_f64(a.stress_sigma_mpa, 0.0)
+    let b_s = b.max_stress_mpa - k_sigma * max_f64(b.stress_sigma_mpa, 0.0)
+    let a_r = a.runout_um + k_sigma * max_f64(a.runout_sigma_um, 0.0)
+    let b_r = b.runout_um - k_sigma * max_f64(b.runout_sigma_um, 0.0)
+
+    let le_all = a_m <= b_m && a_s <= b_s && a_r <= b_r && a.windage_loss_w <= b.windage_loss_w
+    let lt_any = a_m < b_m || a_s < b_s || a_r < b_r || a.windage_loss_w < b.windage_loss_w
+    le_all && lt_any
+}
+
+/// Filters a pool of engineering design candidates down to the uncertainty-aware Pareto frontier
+/// (`k_sigma = 0.0` for nominal Pareto, `k_sigma = 1.96` for 95% statistically robust dominance).
+pub fn select_pareto_frontier(candidates: [DesignCandidate], k_sigma: f64) -> Vec<DesignCandidate> {
+    let ks = if k_sigma.is_finite() && k_sigma >= 0.0 { k_sigma } else { 0.0 }
+    let front: Vec<DesignCandidate> = Vec.new()
+    let i = 0u64
+    while i < candidates.len() {
+        let ci = candidates[i]
+        if ci.feasible {
+            let dominated = false
+            let j = 0u64
+            while j < candidates.len() {
+                if i != j && conservative_dominates(candidates[j], ci, ks) {
+                    dominated = true
+                    break
+                }
+                j += 1u64
+            }
+            if !dominated {
+                front.push(ci.clone())
+            }
+        }
+        i += 1u64
+    }
+    front
+}
+
+/// Deterministic golden-section 1D engineering parameter minimizer on `[lo, hi]` with guaranteed
+/// monotonic bracket convergence (used for wall thickness, rib width & relief tuning).
+@derive(std.Copy, std.Json)
+pub struct ScalarOptResult {
+    pub x_opt: f64,
+    pub f_opt: f64,
+    pub iterations: u64,
+    pub bracket_width: f64,
+}
+
+/// Minimizes a quadratic-plus-inverse engineering objective `a*x + b/x + c*(x - x0)^2` on `[lo, hi]`
+/// (canonical mass vs stiffness/deflection trade-off) via deterministic golden-section search.
+pub fn golden_section_minimize_tradeoff(
+    lo: f64,
+    hi: f64,
+    weight_linear: f64,
+    weight_inv: f64,
+    target_x: f64,
+    weight_quad: f64,
+    tol: f64,
+) -> ScalarOptResult {
+    let phi = 0.6180339887498948482
+    let a = if lo < hi { lo } else { hi }
+    let b = if lo < hi { hi } else { lo }
+    let eps = max_f64(tol, 1e-9)
+
+    let x1 = b - phi * (b - a)
+    let x2 = a + phi * (b - a)
+    let f1 = weight_linear * x1 + weight_inv / max_f64(x1, 1e-9) + weight_quad * (x1 - target_x) * (x1 - target_x)
+    let f2 = weight_linear * x2 + weight_inv / max_f64(x2, 1e-9) + weight_quad * (x2 - target_x) * (x2 - target_x)
+
+    let iter = 0u64
+    while (b - a) > eps && iter < 120u64 {
+        if f1 < f2 {
+            b = x2
+            x2 = x1
+            f2 = f1
+            x1 = b - phi * (b - a)
+            f1 = weight_linear * x1 + weight_inv / max_f64(x1, 1e-9) + weight_quad * (x1 - target_x) * (x1 - target_x)
+        } else {
+            a = x1
+            x1 = x2
+            f1 = f2
+            x2 = a + phi * (b - a)
+            f2 = weight_linear * x2 + weight_inv / max_f64(x2, 1e-9) + weight_quad * (x2 - target_x) * (x2 - target_x)
+        }
+        iter += 1u64
+    }
+    let xm = 0.5 * (a + b)
+    let fm = weight_linear * xm + weight_inv / max_f64(xm, 1e-9) + weight_quad * (xm - target_x) * (xm - target_x)
+    ScalarOptResult {
+        x_opt: xm,
+        f_opt: fm,
+        iterations: iter,
+        bracket_width: b - a,
+    }
+}

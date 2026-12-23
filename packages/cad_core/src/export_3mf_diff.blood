@@ -1,0 +1,477 @@
+namespace cad_core.export_3mf_diff
+
+// Standards-compliant 3MF (Core Spec 1.2.3) OPC ZIP Exporter (IEEE CRC-32 + OPC package),
+// Deterministic 3D Revision Diff Engine (2nd/3rd order spatial surface moments + face matching),
+// Geometric Signature Fallback (FaceSignature.matches_live_face), and Parametric Surfacing helpers.
+// 1:1 port of export_3mf.rs, diff.rs, naming.rs, and surfacing.rs.
+
+@derive(std.Eq, std.Json)
+pub struct Export3mfError {
+    pub message: str,
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+// ============================================================================
+// 1. Standards-Compliant 3MF OPC ZIP Builder (Core Spec 1.2.3)
+// ============================================================================
+
+@derive(std.Json)
+pub struct Export3mfBundle {
+    pub vertex_count: u64,
+    pub triangle_count: u64,
+    pub archive_bytes: Vec<u8>,
+    pub material_name: str,
+    pub color_hex: str,
+    pub model_xml: str,
+}
+
+/// XML-escapes special markup characters `& < > " '`.
+pub fn xml_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8u64)
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 38u8 { out.push_str("&amp;") }
+        else if c == 60u8 { out.push_str("&lt;") }
+        else if c == 62u8 { out.push_str("&gt;") }
+        else if c == 34u8 { out.push_str("&quot;") }
+        else if c == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Computes exact IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`).
+pub fn crc32_ieee(data: Vec<u8>) -> u32 {
+    let crc = 0xFFFF_FFFFu32
+    let i = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let bit = 0u64
+        while bit < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+fn push_le_u16(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFFu16).to_u8())
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_le_u32(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_vec_u8(mut dst: Vec<u8>, src: Vec<u8>) {
+    for b in src { dst.push(b) }
+}
+
+struct ZipEntryIn {
+    name: str,
+    raw: Vec<u8>,
+}
+
+struct ZipCentralRec {
+    name_bytes: Vec<u8>,
+    crc: u32,
+    size: u32,
+    local_offset: u32,
+}
+
+/// Builds a valid PKZIP 2.0 archive (STORE method 0, IEEE CRC-32 checksums, Central Directory + EOCD).
+fn build_opc_zip(entries: Vec<ZipEntryIn>) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let recs: Vec<ZipCentralRec> = Vec.with_capacity(entries.len())
+
+    for e in entries {
+        let crc = crc32_ieee(e.raw)
+        let local_offset = buf.len().to_u32()
+        let name_bytes = std.bytes.of_str(e.name)
+        let sz = e.raw.len().to_u32()
+
+        push_le_u32(mut buf, 0x0403_4B50u32) // PK\x03\x04
+        push_le_u16(mut buf, 20u16)          // version needed 2.0
+        push_le_u16(mut buf, 0u16)           // flags
+        push_le_u16(mut buf, 0u16)           // method: STORE (valid OPC 3MF)
+        push_le_u16(mut buf, 0u16)           // mod time
+        push_le_u16(mut buf, 0u16)           // mod date
+        push_le_u32(mut buf, crc)
+        push_le_u32(mut buf, sz)
+        push_le_u32(mut buf, sz)
+        push_le_u16(mut buf, name_bytes.len().to_u16())
+        push_le_u16(mut buf, 0u16)           // extra len
+        push_vec_u8(mut buf, name_bytes)
+        push_vec_u8(mut buf, e.raw)
+
+        recs.push(ZipCentralRec { name_bytes: name_bytes, crc: crc, size: sz, local_offset: local_offset })
+    }
+
+    let cd_offset = buf.len().to_u32()
+    for r in recs {
+        push_le_u32(mut buf, 0x0201_4B50u32) // PK\x01\x02
+        push_le_u16(mut buf, 20u16)
+        push_le_u16(mut buf, 20u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u32(mut buf, r.crc)
+        push_le_u32(mut buf, r.size)
+        push_le_u32(mut buf, r.size)
+        push_le_u16(mut buf, r.name_bytes.len().to_u16())
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u16(mut buf, 0u16)
+        push_le_u32(mut buf, 0u32)
+        push_le_u32(mut buf, r.local_offset)
+        push_vec_u8(mut buf, r.name_bytes)
+    }
+    let cd_size = buf.len().to_u32() - cd_offset
+
+    push_le_u32(mut buf, 0x0605_4B50u32) // PK\x05\x06 EOCD
+    push_le_u16(mut buf, 0u16)
+    push_le_u16(mut buf, 0u16)
+    push_le_u16(mut buf, recs.len().to_u16())
+    push_le_u16(mut buf, recs.len().to_u16())
+    push_le_u32(mut buf, cd_size)
+    push_le_u32(mut buf, cd_offset)
+    push_le_u16(mut buf, 0u16)
+    buf
+}
+
+fn byte_to_hex2(v: u8) -> str {
+    let hex: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(hex[(v >> 4u8).to_u64()])
+    out.push_byte(hex[(v & 15u8).to_u64()])
+    out.into_str_lossy()
+}
+
+/// Builds a complete 3MF OPC ZIP package (`unit="millimeter"`) with sRGB material color & CRC-32.
+pub fn build_mesh_3mf_package(
+    positions: Vec<[f64; 3]>,
+    indices: Vec<u32>,
+    material: cad_core.materials.MaterialKind,
+    part_name: str,
+) -> Export3mfBundle fails { Export3mfError } {
+    if positions.is_empty() || indices.len() < 3u64 {
+        fail Export3mfError { message: "Cannot export 3MF: mesh has no triangles" }
+    }
+    let mat_name = cad_core.materials.MaterialKind.name(material)
+    let rgb = cad_core.materials.MaterialKind.base_color(material)
+    let r = (clamp_f64(rgb.r.to_f64(), 0.0, 1.0) * 255.0).round().to_u8()
+    let g = (clamp_f64(rgb.g.to_f64(), 0.0, 1.0) * 255.0).round().to_u8()
+    let b = (clamp_f64(rgb.b.to_f64(), 0.0, 1.0) * 255.0).round().to_u8()
+    let color_hex = "#${byte_to_hex2(r)}${byte_to_hex2(g)}${byte_to_hex2(b)}"
+
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+
+    let clean_name = if part_name.trim().is_empty() { "Hainbuch_Part" } else { part_name.trim() }
+    let esc_title = xml_escape(clean_name)
+    let esc_mat = xml_escape(mat_name)
+
+    let xml = std.bytes.Bytes.with_capacity(positions.len() * 48u64 + indices.len() * 24u64 + 512u64)
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n")
+    xml.push_str("  <metadata name=\"Application\">Hainbuch CAD</metadata>\n")
+    xml.push_str("  <metadata name=\"Title\">${esc_title}</metadata>\n")
+    xml.push_str("  <resources>\n    <basematerials id=\"1\">\n")
+    xml.push_str("      <base name=\"${esc_mat}\" displaycolor=\"${color_hex}\"/>\n")
+    xml.push_str("    </basematerials>\n    <object id=\"2\" type=\"model\" name=\"${esc_title}\" pid=\"1\" pindex=\"0\">\n      <mesh>\n        <vertices>\n")
+
+    let n_verts = positions.len()
+    for p in positions {
+        let xf = if p[0].is_finite() { p[0] } else { 0.0 }
+        let yf = if p[1].is_finite() { p[1] } else { 0.0 }
+        let zf = if p[2].is_finite() { p[2] } else { 0.0 }
+        let xs = cad_core.sha256.fmt_f64_fixed(xf, 6u64)
+        let ys = cad_core.sha256.fmt_f64_fixed(yf, 6u64)
+        let zs = cad_core.sha256.fmt_f64_fixed(zf, 6u64)
+        xml.push_str("          <vertex x=\"${xs}\" y=\"${ys}\" z=\"${zs}\"/>\n")
+    }
+    xml.push_str("        </vertices>\n        <triangles>\n")
+
+    let tri_count = 0u64
+    let n_tris = indices.len() / 3u64
+    let t = 0u64
+    while t < n_tris {
+        let v1 = indices[t * 3u64].to_u64()
+        let v2 = indices[t * 3u64 + 1u64].to_u64()
+        let v3 = indices[t * 3u64 + 2u64].to_u64()
+        if v1 < n_verts && v2 < n_verts && v3 < n_verts && v1 != v2 && v2 != v3 && v1 != v3 {
+            xml.push_str("          <triangle v1=\"${v1}\" v2=\"${v2}\" v3=\"${v3}\"/>\n")
+            tri_count += 1u64
+        }
+        t += 1u64
+    }
+    if tri_count == 0u64 {
+        fail Export3mfError { message: "Cannot export 3MF: mesh contains no valid non-degenerate triangles" }
+    }
+    xml.push_str("        </triangles>\n      </mesh>\n    </object>\n  </resources>\n  <build>\n    <item objectid=\"2\"/>\n  </build>\n</model>\n")
+    let model_xml = xml.into_str_lossy()
+
+    let entries: Vec<ZipEntryIn> = Vec.with_capacity(3u64)
+    entries.push(ZipEntryIn { name: "[Content_Types].xml", raw: std.bytes.of_str(content_types) })
+    entries.push(ZipEntryIn { name: "_rels/.rels", raw: std.bytes.of_str(rels) })
+    entries.push(ZipEntryIn { name: "3D/3dmodel.model", raw: std.bytes.of_str(model_xml) })
+    let archive = build_opc_zip(entries)
+
+    Export3mfBundle {
+        vertex_count: n_verts,
+        triangle_count: tri_count,
+        archive_bytes: archive,
+        material_name: mat_name,
+        color_hex: color_hex,
+        model_xml: model_xml,
+    }
+}
+
+// ============================================================================
+// 2. Deterministic 3D Revision Diff & Spatial Surface Moments (`diff.rs`)
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum FeatureDiffKind {
+    Added,
+    Removed,
+    Modified,
+    SuppressionChanged { from: bool, to: bool },
+}
+
+@derive(std.Eq, std.Json)
+pub struct FeatureDiffEntry {
+    pub feature_id: u64,
+    pub name: str,
+    pub feature_kind: str,
+    pub change: FeatureDiffKind,
+}
+
+@derive(std.Eq, std.Json)
+pub struct ParameterDiffEntry {
+    pub name: str,
+    pub before: Option<str>,
+    pub after: Option<str>,
+}
+
+/// Computes sampled 2nd and 3rd order area-weighted surface moments `[xx, yy, zz, xy, xz, yz, xxy, yyz, zzx]`
+/// to detect symmetric hole/feature relocations with identical volume, surface area, CoG, and AABB.
+pub fn compute_mesh_surface_moments(positions: Vec<[f64; 3]>, indices: Vec<u32>) -> [f64; 9] {
+    let acc: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n_pos = positions.len()
+    let tri_count = indices.len() / 3u64
+    let stride = if tri_count / 4096u64 > 1u64 { tri_count / 4096u64 } else { 1u64 }
+    let t = 0u64
+    while t < tri_count {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        if i0 < n_pos && i1 < n_pos && i2 < n_pos {
+            let p0 = positions[i0]; let p1 = positions[i1]; let p2 = positions[i2]
+            let ux = p1[0] - p0[0]; let uy = p1[1] - p0[1]; let uz = p1[2] - p0[2]
+            let vx = p2[0] - p0[0]; let vy = p2[1] - p0[1]; let vz = p2[2] - p0[2]
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let area = 0.5 * (nx * nx + ny * ny + nz * nz).sqrt() * stride.to_f64()
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0
+            let cy = (p0[1] + p1[1] + p2[1]) / 3.0
+            let cz = (p0[2] + p1[2] + p2[2]) / 3.0
+            acc[0] = acc[0] + area * cx * cx
+            acc[1] = acc[1] + area * cy * cy
+            acc[2] = acc[2] + area * cz * cz
+            acc[3] = acc[3] + area * cx * cy
+            acc[4] = acc[4] + area * cx * cz
+            acc[5] = acc[5] + area * cy * cz
+            acc[6] = acc[6] + area * cx * cx * cy
+            acc[7] = acc[7] + area * cy * cy * cz
+            acc[8] = acc[8] + area * cz * cz * cx
+        }
+        t += stride
+    }
+    acc
+}
+
+/// Checks whether two surface meshes are spatially equivalent (including 2nd/3rd order surface moments).
+pub fn meshes_spatially_equivalent(
+    pos_a: Vec<[f64; 3]>,
+    idx_a: Vec<u32>,
+    pos_b: Vec<[f64; 3]>,
+    idx_b: Vec<u32>,
+) -> bool {
+    let ma = compute_mesh_surface_moments(pos_a, idx_a)
+    let mb = compute_mesh_surface_moments(pos_b, idx_b)
+    let k = 0u64
+    while k < 9u64 {
+        let scale = max_f64(max_f64(ma[k].abs(), mb[k].abs()), 1.0)
+        if (ma[k] - mb[k]).abs() > scale * 2e-2 { return false }
+        k += 1u64
+    }
+    true
+}
+
+// ============================================================================
+// 3. Geometric Face Signature Verification (`naming.rs`) & Surfacing (`surfacing.rs`)
+// ============================================================================
+
+/// Continuity specification for lofted / boundary surface operations.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SurfaceContinuity {
+    G0Position,
+    G1Tangent,
+    G2Curvature,
+}
+
+/// Live B-Rep face summary for geometric signature matching.
+pub struct LiveFaceDescriptor {
+    pub id: u32,
+    pub surface_type: cad_core.tnp.SurfaceKind,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub is_internal: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub adjacency_hash: u64,
+}
+
+/// Persistent geometric face signature for secondary verification behind TNP 3.0.
+pub struct FaceGeoSignature {
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+    pub radius_mm: f64,
+    pub surface_type: Option<cad_core.tnp.SurfaceKind>,
+    pub area_mm2: Option<f64>,
+    pub is_internal: Option<bool>,
+    pub adjacency_hash: u64,
+}
+
+fn norm3_f(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// Verifies that a live B-Rep face still matches this stored geometric signature within strict bounds.
+pub fn FaceGeoSignature.matches_live_face(
+    sig: FaceGeoSignature,
+    f: LiveFaceDescriptor,
+    char_length_mm: f64,
+) -> bool {
+    let cleared = !sig.is_planar && !sig.is_cylindrical
+        && match sig.surface_type { .None => true, .Some(_) => false }
+        && match sig.area_mm2 { .None => true, .Some(_) => false }
+        && norm3_f(sig.normal) < 1e-6
+    if cleared { return false }
+
+    match sig.surface_type {
+        .Some(st) => { if st != f.surface_type { return false } }
+        .None => {}
+    }
+    if sig.is_planar != f.is_planar || sig.is_cylindrical != f.is_cylindrical { return false }
+    match sig.is_internal {
+        .Some(int_v) => { if int_v != f.is_internal { return false } }
+        .None => {}
+    }
+    let n1 = norm3_f(sig.normal)
+    let n2 = norm3_f(f.normal)
+    if n1 > 1e-6 && n2 > 1e-6 {
+        let dot = (sig.normal[0] * f.normal[0] + sig.normal[1] * f.normal[1] + sig.normal[2] * f.normal[2]) / (n1 * n2)
+        if !dot.is_finite() || dot < 0.995 { return false }
+    }
+    let centroid_tol = clamp_f64(max_f64(char_length_mm, 1.0) * 1e-3, 1e-3, 0.25)
+    let dx = sig.centroid[0] - f.centroid[0]
+    let dy = sig.centroid[1] - f.centroid[1]
+    let dz = sig.centroid[2] - f.centroid[2]
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if !dist.is_finite() || dist > centroid_tol { return false }
+    match sig.area_mm2 {
+        .Some(area) => {
+            if area.is_finite() && f.area_mm2.is_finite() {
+                let denom = max_f64(max_f64(area.abs(), f.area_mm2.abs()), 1e-6)
+                if (area - f.area_mm2).abs() / denom > 0.05 { return false }
+            }
+        }
+        .None => {}
+    }
+    if sig.is_cylindrical && sig.radius_mm.is_finite() && sig.radius_mm > 0.0 {
+        let r_tol = max_f64(sig.radius_mm * 0.005, 0.05)
+        if !f.radius_mm.is_finite() || (sig.radius_mm - f.radius_mm).abs() > r_tol { return false }
+    }
+    true
+}
+
+/// Extrapolated inner-shell loft profile avoiding end-cap barrel kinks (`surfacing.rs`).
+@derive(std.Json)
+pub struct LoftInnerProfile {
+    pub inner_heights: Vec<f64>,
+    pub inner_radii: Vec<f64>,
+}
+
+pub fn compute_tapered_loft_inner_profile(
+    heights: Vec<f64>,
+    outer_radii: Vec<f64>,
+    wall_thickness_mm: f64,
+) -> LoftInnerProfile {
+    let n = if heights.len() < outer_radii.len() { heights.len() } else { outer_radii.len() }
+    let inner_heights: Vec<f64> = Vec.with_capacity(n)
+    let inner_radii: Vec<f64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        inner_heights.push(heights[i])
+        inner_radii.push(max_f64(outer_radii[i] - wall_thickness_mm, 0.2))
+        i += 1u64
+    }
+    if n >= 2u64 {
+        let dir = if heights[n - 1u64] >= heights[0] { 1.0 } else { -1.0 }
+        let dh0 = heights[1] - heights[0]
+        let slope0 = if dh0.abs() > 1e-9 { (inner_radii[1] - inner_radii[0]) / dh0 } else { 0.0 }
+        let ext0 = 1.0
+        if slope0 * (-dir) < -1e-9 {
+            let max_ext = max_f64((inner_radii[0] - 0.25) / (slope0 * dir).abs(), 0.05)
+            ext0 = min_f64(ext0, max_ext)
+        }
+        let new_h0 = heights[0] - dir * ext0
+        let base_r0 = inner_radii[0]
+        inner_heights[0] = new_h0
+        inner_radii[0] = max_f64(base_r0 + slope0 * (new_h0 - heights[0]), 0.2)
+
+        let dh1 = heights[n - 1u64] - heights[n - 2u64]
+        let slope1 = if dh1.abs() > 1e-9 { (inner_radii[n - 1u64] - inner_radii[n - 2u64]) / dh1 } else { 0.0 }
+        let ext1 = 1.0
+        if slope1 * dir < -1e-9 {
+            let max_ext = max_f64((inner_radii[n - 1u64] - 0.25) / (slope1 * dir).abs(), 0.05)
+            ext1 = min_f64(ext1, max_ext)
+        }
+        let new_hn = heights[n - 1u64] + dir * ext1
+        let base_rn = inner_radii[n - 1u64]
+        inner_heights[n - 1u64] = new_hn
+        inner_radii[n - 1u64] = max_f64(base_rn + slope1 * (new_hn - heights[n - 1u64]), 0.2)
+    }
+    LoftInnerProfile { inner_heights: inner_heights, inner_radii: inner_radii }
+}

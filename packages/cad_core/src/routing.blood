@@ -1,0 +1,421 @@
+namespace cad_core.routing
+
+// Parametric 3D Pipe & Tube Routing Engine (DIN 2605 / EN 10255 Bauart 3)
+// with exact 3D tangent-arc bends and CNC Tube-Bender YBC Bend Schedules.
+// 1:1 port of crates/hainbuch-core/src/routing.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+@derive(std.Eq, std.Json)
+pub struct RoutingError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum PipeScheduleKind {
+    Dn15,
+    Dn20,
+    Dn25,
+    Dn32,
+    Dn40,
+    Dn50,
+    Dn65,
+    Dn80,
+    Dn100,
+}
+
+pub fn PipeScheduleKind.label(kind: PipeScheduleKind) -> str {
+    match kind {
+        PipeScheduleKind.Dn15 => "DN15 (21.3 x 2.6 | R32)",
+        PipeScheduleKind.Dn20 => "DN20 (26.9 x 2.6 | R40.5)",
+        PipeScheduleKind.Dn25 => "DN25 (33.7 x 3.2 | R50.5)",
+        PipeScheduleKind.Dn32 => "DN32 (42.4 x 3.2 | R63.5)",
+        PipeScheduleKind.Dn40 => "DN40 (48.3 x 3.2 | R72.5)",
+        PipeScheduleKind.Dn50 => "DN50 (60.3 x 3.6 | R90.5)",
+        PipeScheduleKind.Dn65 => "DN65 (76.1 x 3.6 | R114)",
+        PipeScheduleKind.Dn80 => "DN80 (88.9 x 4.0 | R133.5)",
+        PipeScheduleKind.Dn100 => "DN100 (114.3 x 4.5 | R171.5)",
+    }
+}
+
+fn to_ascii_lower_trim(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let n = raw.len()
+    let start = 0u64
+    while start < n && (raw[start] == 32u8 || raw[start] == 9u8) { start += 1u64 }
+    let end = n
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8) { end -= 1u64 }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn PipeScheduleKind.from_name(s: str) -> Option<PipeScheduleKind> {
+    let lo = to_ascii_lower_trim(s)
+    if lo == "dn15" || lo == "15" { Option.Some(PipeScheduleKind.Dn15) }
+    else if lo == "dn20" || lo == "20" { Option.Some(PipeScheduleKind.Dn20) }
+    else if lo == "dn25" || lo == "25" { Option.Some(PipeScheduleKind.Dn25) }
+    else if lo == "dn32" || lo == "32" { Option.Some(PipeScheduleKind.Dn32) }
+    else if lo == "dn40" || lo == "40" { Option.Some(PipeScheduleKind.Dn40) }
+    else if lo == "dn50" || lo == "50" { Option.Some(PipeScheduleKind.Dn50) }
+    else if lo == "dn65" || lo == "65" { Option.Some(PipeScheduleKind.Dn65) }
+    else if lo == "dn80" || lo == "80" { Option.Some(PipeScheduleKind.Dn80) }
+    else if lo == "dn100" || lo == "100" { Option.Some(PipeScheduleKind.Dn100) }
+    else { Option<PipeScheduleKind>.None }
+}
+
+/// Returns `[outer_diameter_mm, wall_thickness_mm, default_din2605_bend_radius_mm]`.
+pub fn PipeScheduleKind.dims_mm(kind: PipeScheduleKind) -> [f64; 3] {
+    match kind {
+        PipeScheduleKind.Dn15 => [21.3, 2.6, 32.0],
+        PipeScheduleKind.Dn20 => [26.9, 2.6, 40.5],
+        PipeScheduleKind.Dn25 => [33.7, 3.2, 50.5],
+        PipeScheduleKind.Dn32 => [42.4, 3.2, 63.5],
+        PipeScheduleKind.Dn40 => [48.3, 3.2, 72.5],
+        PipeScheduleKind.Dn50 => [60.3, 3.6, 90.5],
+        PipeScheduleKind.Dn65 => [76.1, 3.6, 114.0],
+        PipeScheduleKind.Dn80 => [88.9, 4.0, 133.5],
+        PipeScheduleKind.Dn100 => [114.3, 4.5, 171.5],
+    }
+}
+
+pub fn PipeScheduleKind.cross_section_area_mm2(kind: PipeScheduleKind) -> f64 {
+    let dims = PipeScheduleKind.dims_mm(kind)
+    let ro = 0.5 * dims[0]
+    let ri = ro - dims[1]
+    PI * (ro * ro - ri * ri)
+}
+
+pub struct PipeRouteSpec {
+    pub schedule: PipeScheduleKind,
+    pub waypoints_mm: Vec<[f64; 3]>,
+    pub custom_bend_radius_mm: Option<f64>,
+}
+
+pub fn PipeRouteSpec.default() -> PipeRouteSpec {
+    let wp: Vec<[f64; 3]> = Vec.new()
+    wp.push([0.0, 0.0, 0.0])
+    wp.push([180.0, 0.0, 0.0])
+    wp.push([180.0, 140.0, 0.0])
+    wp.push([180.0, 140.0, 160.0])
+    PipeRouteSpec {
+        schedule: PipeScheduleKind.Dn25,
+        waypoints_mm: wp,
+        custom_bend_radius_mm: Option<f64>.None,
+    }
+}
+
+@derive(std.Copy)
+pub enum PipeCenterlineSeg {
+    Line { start: [f64; 3], end: [f64; 3] },
+    Arc3Pt { start: [f64; 3], mid: [f64; 3], end: [f64; 3] },
+}
+
+pub struct PipeBendItem {
+    pub bend_no: u64,
+    pub waypoint_mm: [f64; 3],
+    pub feed_y_mm: f64,
+    pub rotation_b_deg: f64,
+    pub bend_c_deg: f64,
+    pub bend_radius_mm: f64,
+    pub arc_length_mm: f64,
+}
+
+pub struct PipeBendScheduleReport {
+    pub schedule_label: str,
+    pub od_mm: f64,
+    pub wall_mm: f64,
+    pub bend_radius_mm: f64,
+    pub bend_count: u64,
+    pub total_cut_length_mm: f64,
+    pub total_mass_kg: f64,
+    pub bends: Vec<PipeBendItem>,
+}
+
+pub struct PipeCenterlineResult {
+    pub spine: Vec<[f64; 3]>,
+    pub wire_segs: Vec<PipeCenterlineSeg>,
+    pub report: PipeBendScheduleReport,
+}
+
+fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v_len(a: [f64; 3]) -> f64 {
+    v_dot(a, a).sqrt()
+}
+
+fn v_norm(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = v_len(a)
+    if !l.is_finite() || l < 1e-9 { Option<[f64; 3]>.None } else { Option.Some([a[0] / l, a[1] / l, a[2] / l]) }
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn compute_pipe_centerline_and_schedule(
+    spec: PipeRouteSpec,
+    density_kg_m3: f64,
+) -> PipeCenterlineResult fails { RoutingError } {
+    if spec.waypoints_mm.len() < 2u64 {
+        fail RoutingError { message: "PipeRouting erfordert mindestens 2 3D-Wegpunkte" }
+    }
+    if spec.waypoints_mm.len() > 128u64 {
+        fail RoutingError { message: "PipeRouting ueberschreitet das Limit von 128 Wegpunkten" }
+    }
+    let wi = 0u64
+    while wi < spec.waypoints_mm.len() {
+        let p = spec.waypoints_mm[wi]
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            fail RoutingError { message: "PipeRouting Wegpunkt enthaelt nicht-endliche Koordinaten" }
+        }
+        wi += 1u64
+    }
+
+    let dims = PipeScheduleKind.dims_mm(spec.schedule)
+    let od_mm = dims[0]
+    let wall_mm = dims[1]
+    let default_r = dims[2]
+    let outer_r = 0.5 * od_mm
+    let min_safe_r = outer_r * 1.05
+    let bend_r = match spec.custom_bend_radius_mm {
+        Option.Some(r) => {
+            if !r.is_finite() || r <= min_safe_r {
+                let rs = cad_core.sha256.fmt_f64_fixed(r, 2u64)
+                let ms = cad_core.sha256.fmt_f64_fixed(min_safe_r, 2u64)
+                fail RoutingError {
+                    message: "PipeRouting Biegeradius ${rs} mm muss > ${ms} mm (1.05 * Aussenradius) sein",
+                }
+            }
+            r
+        }
+        Option.None => default_r,
+    }
+
+    let w = 1u64
+    while w < spec.waypoints_mm.len() {
+        if v_len(v_sub(spec.waypoints_mm[w], spec.waypoints_mm[w - 1u64])) < 1.0 {
+            fail RoutingError { message: "PipeRouting Segment ist kuerzer als 1 mm" }
+        }
+        w += 1u64
+    }
+
+    let collapsed: Vec<[f64; 3]> = Vec.new()
+    collapsed.push(spec.waypoints_mm[0u64])
+    let ci = 1u64
+    while ci + 1u64 < spec.waypoints_mm.len() {
+        let p_prev = collapsed[collapsed.len() - 1u64]
+        let p_cur = spec.waypoints_mm[ci]
+        let p_next = spec.waypoints_mm[ci + 1u64]
+        let is_collinear = false
+        match v_norm(v_sub(p_cur, p_prev)) {
+            Option.Some(u_in) => match v_norm(v_sub(p_next, p_cur)) {
+                Option.Some(u_out) => {
+                    let turn_deg = std.f64.acos(clamp_f64(v_dot(u_in, u_out), -1.0, 1.0)) * 180.0 / PI
+                    if turn_deg <= 1e-3 {
+                        is_collinear = true
+                    }
+                }
+                Option.None => {}
+            },
+            Option.None => {}
+        }
+        if !is_collinear {
+            collapsed.push(p_cur)
+        }
+        ci += 1u64
+    }
+    collapsed.push(spec.waypoints_mm[spec.waypoints_mm.len() - 1u64])
+
+    let n = collapsed.len()
+    let spine: Vec<[f64; 3]> = Vec.new()
+    spine.push(collapsed[0u64])
+    let wire_segs: Vec<PipeCenterlineSeg> = Vec.new()
+
+    let bends: Vec<PipeBendItem> = Vec.new()
+    let has_min_r = false
+    let min_eff_r = bend_r
+    let prev_tangent_end = collapsed[0u64]
+    let pending_feed_mm = 0.0
+    let line_cursor = collapsed[0u64]
+    let prev_bend_normal = Option<[f64; 3]>.None
+    let total_cut_length_mm = 0.0
+
+    let i = 1u64
+    while i + 1u64 < n {
+        let p_prev = collapsed[i - 1u64]
+        let p_cur = collapsed[i]
+        let p_next = collapsed[i + 1u64]
+        let seg_in = v_sub(p_cur, p_prev)
+        let seg_out = v_sub(p_next, p_cur)
+        let len_in = v_len(seg_in)
+        let len_out = v_len(seg_out)
+        if len_in < 1.0 || len_out < 1.0 {
+            fail RoutingError { message: "PipeRouting Segment ist kuerzer als 1 mm" }
+        }
+        let u_in = match v_norm(seg_in) {
+            Option.Some(u) => u,
+            Option.None => fail RoutingError { message: "Degenerate incoming pipe segment" },
+        }
+        let u_out = match v_norm(seg_out) {
+            Option.Some(u) => u,
+            Option.None => fail RoutingError { message: "Degenerate outgoing pipe segment" },
+        }
+        let cos_theta = clamp_f64(v_dot(u_in, u_out), -1.0, 1.0)
+        let theta_rad = std.f64.acos(cos_theta)
+        let theta_deg = theta_rad * 180.0 / PI
+
+        if theta_deg > 175.0 {
+            fail RoutingError { message: "PipeRouting Biegung ist zu scharf (> 175 deg)" }
+        }
+
+        let tan_half = std.f64.tan(0.5 * theta_rad)
+        let max_setback = 0.45 * min_f64(len_in, len_out)
+        let raw_setback = bend_r * tan_half
+        let setback = min_f64(raw_setback, max_setback)
+        let eff_r = if tan_half > 1e-12 { setback / tan_half } else { bend_r }
+        let sagitta = eff_r * (1.0 - (0.5 * theta_rad).cos())
+
+        if theta_deg < 1.0 && (sagitta < 2e-5 || eff_r <= min_safe_r) {
+            spine.push(p_cur)
+            let seg_len = v_len(v_sub(p_cur, prev_tangent_end))
+            if v_len(v_sub(p_cur, line_cursor)) > 1e-4 {
+                wire_segs.push(PipeCenterlineSeg.Line { start: line_cursor, end: p_cur })
+                line_cursor = p_cur
+            }
+            pending_feed_mm += seg_len
+            prev_tangent_end = p_cur
+            i += 1u64
+            continue
+        }
+
+        if eff_r <= min_safe_r {
+            fail RoutingError { message: "PipeRouting Segment zu kurz fuer Rohrbiegung (Selbstueberschneidung)" }
+        }
+        if !has_min_r || eff_r < min_eff_r {
+            min_eff_r = eff_r
+            has_min_r = true
+        }
+
+        let t_in = v_sub(p_cur, v_scale(u_in, setback))
+        let t_out = v_add(p_cur, v_scale(u_out, setback))
+        let feed_y = pending_feed_mm + v_len(v_sub(t_in, prev_tangent_end))
+        pending_feed_mm = 0.0
+        let arc_len = eff_r * theta_rad
+
+        let bend_normal: [f64; 3] = match v_norm(v_cross(u_in, u_out)) { Option.Some(u) => u, Option.None => [0.0, 0.0, 1.0] }
+        let rot_b_deg = match prev_bend_normal {
+            Option.Some(prev_n) => {
+                let c = clamp_f64(v_dot(prev_n, bend_normal), -1.0, 1.0)
+                let s = v_dot(v_cross(prev_n, bend_normal), u_in)
+                std.f64.atan2(s, c) * 180.0 / PI
+            }
+            Option.None => 0.0,
+        }
+        prev_bend_normal = Option.Some(bend_normal)
+
+        let bisector: [f64; 3] = match v_norm(v_sub(u_out, u_in)) { Option.Some(u) => u, Option.None => [0.0, 1.0, 0.0] }
+        let center_dist = eff_r / max_f64((0.5 * theta_rad).cos(), 1e-6)
+        let arc_center = v_add(p_cur, v_scale(bisector, center_dist))
+        let r0 = v_sub(t_in, arc_center)
+
+        if v_len(v_sub(t_in, line_cursor)) > 1e-4 {
+            wire_segs.push(PipeCenterlineSeg.Line { start: line_cursor, end: t_in })
+        }
+        let mid_ang = 0.5 * theta_rad
+        let p_arc_mid = v_add(arc_center, v_add(v_scale(r0, mid_ang.cos()), v_scale(u_in, eff_r * mid_ang.sin())))
+        wire_segs.push(PipeCenterlineSeg.Arc3Pt { start: t_in, mid: p_arc_mid, end: t_out })
+        line_cursor = t_out
+
+        if v_len(v_sub(t_in, spine[spine.len() - 1u64])) > 1e-4 {
+            spine.push(t_in)
+        }
+        let s = 1u64
+        while s < 6u64 {
+            let ang = (s.to_f64() / 6.0) * theta_rad
+            let p_arc = v_add(arc_center, v_add(v_scale(r0, ang.cos()), v_scale(u_in, eff_r * ang.sin())))
+            spine.push(p_arc)
+            s += 1u64
+        }
+        spine.push(t_out)
+
+        total_cut_length_mm += feed_y + arc_len
+        prev_tangent_end = t_out
+
+        bends.push(PipeBendItem {
+            bend_no: bends.len() + 1u64,
+            waypoint_mm: p_cur,
+            feed_y_mm: feed_y,
+            rotation_b_deg: rot_b_deg,
+            bend_c_deg: theta_deg,
+            bend_radius_mm: eff_r,
+            arc_length_mm: arc_len,
+        })
+        i += 1u64
+    }
+
+    let last_pt = collapsed[n - 1u64]
+    let final_tail = pending_feed_mm + v_len(v_sub(last_pt, prev_tangent_end))
+    total_cut_length_mm += final_tail
+    if v_len(v_sub(last_pt, line_cursor)) > 1e-4 {
+        wire_segs.push(PipeCenterlineSeg.Line { start: line_cursor, end: last_pt })
+    }
+    if v_len(v_sub(last_pt, spine[spine.len() - 1u64])) > 1e-4 {
+        spine.push(last_pt)
+    }
+
+    let density = if density_kg_m3.is_finite() && density_kg_m3 > 0.0 { density_kg_m3 } else { 7850.0 }
+    let area_m2 = PipeScheduleKind.cross_section_area_mm2(spec.schedule) * 1e-6
+    let total_mass_kg = area_m2 * (total_cut_length_mm * 1e-3) * density
+    let bcount = bends.len()
+
+    PipeCenterlineResult {
+        spine: spine,
+        wire_segs: wire_segs,
+        report: PipeBendScheduleReport {
+            schedule_label: PipeScheduleKind.label(spec.schedule),
+            od_mm: od_mm,
+            wall_mm: wall_mm,
+            bend_radius_mm: if has_min_r { min_eff_r } else { bend_r },
+            bend_count: bcount,
+            total_cut_length_mm: total_cut_length_mm,
+            total_mass_kg: total_mass_kg,
+            bends: bends,
+        },
+    }
+}

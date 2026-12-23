@@ -1,0 +1,243 @@
+namespace cad_core.batch4a_tests
+
+// Comprehensive parity tests for Batch 4A:
+// 1. FEM 3-grid & 4-grid Richardson GCI (non-uniform Celik root finder, StationaryUnverified, 4-grid gate)
+// 2. 3D Wall-Thickness Amanatides-Woo DDA analyzer (thin wall FAIL, thick PASS, unmeasured vertex honesty)
+// 3. Mesh-to-B-Rep Kahan volume, watertight manifold, Kåsa cylinder fit, Theorema Egregium & frustum unfolding
+// 4. 3MF OPC ZIP package + IEEE CRC-32 + 3D spatial surface moment diff + FaceGeoSignature verification
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+fn make_gci_step(res: u64, elems: u64, h: f64, u: f64, e: f64, vm: f64) -> cad_core.fem_gci.AdaptiveConvergenceStep {
+    cad_core.fem_gci.AdaptiveConvergenceStep {
+        grid_resolution: res,
+        num_elements: elems,
+        num_dofs: elems * 3u64,
+        characteristic_h_mm: Option<f64>.Some(h),
+        max_displacement_mm: u,
+        strain_energy_mj: e,
+        max_von_mises_mpa: vm,
+        probe_von_mises_mpa: Vec.new(),
+        disp_delta_pct: Option<f64>.None,
+        energy_delta_pct: Option<f64>.None,
+        stress_delta_pct: Option<f64>.None,
+        equilibrium_error_rel: 1e-9,
+        elapsed_ms: 10.0,
+    }
+}
+
+test "fem_gci_exact_nonuniform_order_4grid_verification_and_stagnation_rejection" {
+    // 1. Exact O(h^2) convergence on 4 non-uniform grids: f(h) = 1.0 - 0.1 * h^2
+    // h = [0.8, 0.5, 0.3, 0.18] -> r12=1.6, r23=1.6667, r34=1.6667
+    let steps: Vec<cad_core.fem_gci.AdaptiveConvergenceStep> = Vec.with_capacity(4u64)
+    let hs: [f64; 4] = [0.8, 0.5, 0.3, 0.18]
+    let i = 0u64
+    while i < 4u64 {
+        let h = hs[i]
+        let u = 1.0 - 0.1 * h * h
+        let e = 50.0 - 4.0 * h * h
+        let vm = 120.0 - 10.0 * h * h
+        steps.push(make_gci_step(4u64 + i * 3u64, (i + 1u64) * 200u64, h, u, e, vm))
+        i += 1u64
+    }
+    let est = cad_core.fem_gci.compute_richardson_gci(
+        steps,
+        cad_core.fem_gci.FemMesherKind.ConformalTet10Gmsh,
+    )
+    match est {
+        .Some(d) => {
+            assert (d.observed_order_disp - 2.0).abs() < 1e-4
+            assert (d.observed_order_energy - 2.0).abs() < 1e-4
+            assert (d.extrapolated_displacement_mm - 1.0).abs() < 1e-5
+            assert (d.extrapolated_strain_energy_mj - 50.0).abs() < 1e-4
+            assert d.monotonic_convergence
+            assert d.asymptotic_range_verified
+            assert d.disp_status == cad_core.fem_gci.GciConvergenceStatus.AsymptoticMonotonic
+            assert d.fourth_grid_verified == Option<bool>.Some(true)
+            let lvl = cad_core.fem_gci.classify_verification_level(
+                Option<cad_core.fem_gci.DiscretizationEstimate>.Some(d),
+                cad_core.fem_gci.AdaptiveConvergenceConfig.default(),
+                true,
+            )
+            assert lvl == cad_core.fem_gci.FemVerificationLevel.FourGridVerified
+        }
+        .None => assert false,
+    }
+
+    // 2. Identical stagnant grids MUST be classified StationaryUnverified & blocked from verification!
+    let stag: Vec<cad_core.fem_gci.AdaptiveConvergenceStep> = Vec.with_capacity(3u64)
+    stag.push(make_gci_step(4u64, 100u64, 1.0, 0.5, 10.0, 80.0))
+    stag.push(make_gci_step(8u64, 800u64, 0.5, 0.5, 10.0, 80.0))
+    stag.push(make_gci_step(16u64, 6400u64, 0.25, 0.5, 10.0, 80.0))
+    let stag_est = cad_core.fem_gci.compute_richardson_gci(stag, cad_core.fem_gci.FemMesherKind.VoxelHex8)
+    match stag_est {
+        .Some(d) => {
+            assert d.disp_status == cad_core.fem_gci.GciConvergenceStatus.StationaryUnverified
+            assert !d.monotonic_convergence
+            let lvl = cad_core.fem_gci.classify_verification_level(
+                Option<cad_core.fem_gci.DiscretizationEstimate>.Some(d),
+                cad_core.fem_gci.AdaptiveConvergenceConfig.default(),
+                true,
+            )
+            assert lvl == cad_core.fem_gci.FemVerificationLevel.Unverified
+        }
+        .None => assert false,
+    }
+
+    // 3. Uncapped GCI: diverging/coarse step with > 100% GCI must NOT be clamped to 100%
+    let q_big = cad_core.fem_gci.evaluate_quantity_gci(1.0, 1.4, 1.75, 1.2, 1.2, 1.0)
+    assert q_big.gci_fine_pct > 100.0
+}
+
+fn make_box_mesh(lx: f64, ly: f64, lz: f64, ox: f64, oy: f64, oz: f64) -> cad_core.wall_thickness.SurfaceMesh {
+    let pos: Vec<[f64; 3]> = Vec.with_capacity(8u64)
+    pos.push([ox, oy, oz])
+    pos.push([ox + lx, oy, oz])
+    pos.push([ox + lx, oy + ly, oz])
+    pos.push([ox, oy + ly, oz])
+    pos.push([ox, oy, oz + lz])
+    pos.push([ox + lx, oy, oz + lz])
+    pos.push([ox + lx, oy + ly, oz + lz])
+    pos.push([ox, oy + ly, oz + lz])
+
+    // Outward-facing CCW triangles (12 triangles for closed box)
+    let idx: Vec<u32> = Vec.with_capacity(36u64)
+    // -Z (z=0): normal (0,0,-1)
+    idx.push(0u32); idx.push(2u32); idx.push(1u32); idx.push(0u32); idx.push(3u32); idx.push(2u32)
+    // +Z (z=lz): normal (0,0,+1)
+    idx.push(4u32); idx.push(5u32); idx.push(6u32); idx.push(4u32); idx.push(6u32); idx.push(7u32)
+    // -Y (y=0): normal (0,-1,0)
+    idx.push(0u32); idx.push(1u32); idx.push(5u32); idx.push(0u32); idx.push(5u32); idx.push(4u32)
+    // +Y (y=ly): normal (0,+1,0)
+    idx.push(3u32); idx.push(7u32); idx.push(6u32); idx.push(3u32); idx.push(6u32); idx.push(2u32)
+    // -X (x=0): normal (-1,0,0)
+    idx.push(0u32); idx.push(4u32); idx.push(7u32); idx.push(0u32); idx.push(7u32); idx.push(3u32)
+    // +X (x=lx): normal (+1,0,0)
+    idx.push(1u32); idx.push(2u32); idx.push(6u32); idx.push(1u32); idx.push(6u32); idx.push(5u32)
+
+    let fids: Vec<u32> = Vec.with_capacity(8u64)
+    let k = 0u64
+    while k < 8u64 { fids.push(1u32); k += 1u64 }
+    cad_core.wall_thickness.SurfaceMesh { positions: pos, indices: idx, vert_face_ids: fids, faces: Vec.new() }
+}
+
+test "wall_thickness_dda_exact_plate_thickness_fail_pass_and_unmeasured_honesty" {
+    // 2.0 mm thick plate (40 x 40 x 2 mm) -> exact measured min_thickness_mm == 2.0 mm
+    let plate = make_box_mesh(40.0, 40.0, 2.0, 0.0, 0.0, 0.0)
+    let rep_pass = cad_core.wall_thickness.analyze_wall_thickness(plate, 1.5)
+    assert rep_pass.passed
+    assert rep_pass.status == cad_core.wall_thickness.WallThicknessStatus.Pass
+    assert (rep_pass.min_thickness_mm - 2.0).abs() < 1e-3
+    assert rep_pass.unmeasured_vertex_count == 0u64
+
+    // Same 2.0 mm plate audited against 3.0 mm minimum -> strict FAIL with hotspot!
+    let rep_fail = cad_core.wall_thickness.analyze_wall_thickness(plate, 3.0)
+    assert !rep_fail.passed
+    assert rep_fail.status == cad_core.wall_thickness.WallThicknessStatus.Fail
+    assert !rep_fail.hotspots.is_empty()
+    assert (rep_fail.hotspots[0].thickness_mm - 2.0).abs() < 1e-3
+
+    // Open single-sided mesh with no opposing wall -> NotVerified, ALL vertices explicitly Unmeasured (None)!
+    let open_pos: Vec<[f64; 3]> = Vec.with_capacity(6u64)
+    open_pos.push([0.0, 0.0, 0.0]); open_pos.push([10.0, 0.0, 0.0]); open_pos.push([10.0, 10.0, 0.0])
+    open_pos.push([0.0, 10.0, 0.0]); open_pos.push([20.0, 0.0, 0.0]); open_pos.push([20.0, 10.0, 0.0])
+    let open_idx: Vec<u32> = Vec.with_capacity(12u64)
+    open_idx.push(0u32); open_idx.push(1u32); open_idx.push(2u32)
+    open_idx.push(0u32); open_idx.push(2u32); open_idx.push(3u32)
+    open_idx.push(1u32); open_idx.push(4u32); open_idx.push(5u32)
+    open_idx.push(1u32); open_idx.push(5u32); open_idx.push(2u32)
+    let open_mesh = cad_core.wall_thickness.SurfaceMesh {
+        positions: open_pos, indices: open_idx, vert_face_ids: Vec.new(), faces: Vec.new(),
+    }
+    let rep_open = cad_core.wall_thickness.analyze_wall_thickness(open_mesh, 1.0)
+    assert !rep_open.passed
+    assert rep_open.status == cad_core.wall_thickness.WallThicknessStatus.NotVerified
+    assert rep_open.unmeasured_vertex_count == 6u64
+    assert rep_open.vertex_thickness_mm[0] == Option<f64>.None
+}
+
+fn make_cylinder_mesh(radius: f64, height: f64, segs: u64) -> cad_core.wall_thickness.SurfaceMesh {
+    let pos: Vec<[f64; 3]> = Vec.with_capacity(2u64 * segs + 2u64)
+    let i = 0u64
+    while i < segs {
+        let ang = 2.0 * PI * i.to_f64() / segs.to_f64()
+        pos.push([radius * ang.cos(), 0.0, radius * ang.sin()])
+        i += 1u64
+    }
+    i = 0u64
+    while i < segs {
+        let ang = 2.0 * PI * i.to_f64() / segs.to_f64()
+        pos.push([radius * ang.cos(), height, radius * ang.sin()])
+        i += 1u64
+    }
+    let c_bot = 2u64 * segs
+    let c_top = 2u64 * segs + 1u64
+    pos.push([0.0, 0.0, 0.0])
+    pos.push([0.0, height, 0.0])
+
+    let idx: Vec<u32> = Vec.with_capacity(segs * 12u64)
+    i = 0u64
+    while i < segs {
+        let j = (i + 1u64) % segs
+        let b0 = i.to_u32(); let b1 = j.to_u32()
+        let t0 = (segs + i).to_u32(); let t1 = (segs + j).to_u32()
+        // Side quads (outward normal in +radial)
+        idx.push(b0); idx.push(t0); idx.push(t1)
+        idx.push(b0); idx.push(t1); idx.push(b1)
+        // Bottom cap (normal -Y)
+        idx.push(c_bot.to_u32()); idx.push(b0); idx.push(b1)
+        // Top cap (normal +Y)
+        idx.push(c_top.to_u32()); idx.push(t1); idx.push(t0)
+        i += 1u64
+    }
+    cad_core.wall_thickness.SurfaceMesh { positions: pos, indices: idx, vert_face_ids: Vec.new(), faces: Vec.new() }
+}
+
+test "mesh_fit_kahan_volume_analytic_cylinder_developability_and_3mf_diff" {
+    // 1. Far-from-origin box Kahan signed volume (10x20x30 = 6000 mm^3 at x=1e6 mm)
+    let far_box = make_box_mesh(10.0, 20.0, 30.0, 1_000_000.0, -500_000.0, 250_000.0)
+    let vol = cad_core.mesh_fit.kahan_signed_mesh_volume_mm3(far_box.positions, far_box.indices)
+    assert (vol - 6000.0).abs() < 1e-6
+    assert cad_core.mesh_fit.is_watertight_manifold(far_box.positions, far_box.indices)
+
+    // 2. Analytical cylinder reconstruction from 48-sided cylinder mesh (R=25 mm, H=60 mm)
+    let cyl = make_cylinder_mesh(25.0, 60.0, 48u64)
+    assert cad_core.mesh_fit.is_watertight_manifold(cyl.positions, cyl.indices)
+    let fit = cad_core.mesh_fit.detect_analytical_primitives_from_mesh(cyl.positions, cyl.indices, 0.05)?
+    assert fit.kind == cad_core.mesh_fit.ReconstructionKind.Analytic
+    assert fit.watertight_manifold
+    let expected_cyl_v = PI * 25.0 * 25.0 * 60.0
+    assert (fit.analytic_volume_mm3 - expected_cyl_v).abs() / expected_cyl_v < 1e-3
+
+    // 3. Theorema Egregium interval developability: cylinder (k2=0) Developable, sphere (k1=k2=1/50) NotDevelopable!
+    let dev_cyl = cad_core.mesh_fit.check_surface_developability(1.0 / 25.0, 0.0, 100.0, 0.0)
+    assert dev_cyl.class == cad_core.mesh_fit.DevelopabilityClass.Developable
+    let dev_sph = cad_core.mesh_fit.check_surface_developability(1.0 / 50.0, 1.0 / 50.0, 100.0, 0.0)
+    assert dev_sph.class == cad_core.mesh_fit.DevelopabilityClass.NotDevelopable
+
+    // 4. Exact conical frustum flat development: R=40, r=20, H=30 -> slant = sqrt(400+900)=36.0555
+    let cone = cad_core.mesh_fit.unfold_conical_frustum(40.0, 20.0, 30.0)?
+    let exp_slant = (20.0f64 * 20.0 + 30.0 * 30.0).sqrt()
+    assert (cone.slant_height_mm - exp_slant).abs() < 1e-9
+    assert (cone.flat_area_mm2 - PI * 60.0 * exp_slant).abs() < 1e-6
+
+    // 5. 3MF OPC ZIP package + IEEE CRC-32 ("123456789" -> 0xCBF43926) + PK\x03\x04 header
+    let crc = cad_core.export_3mf_diff.crc32_ieee(std.bytes.of_str("123456789"))
+    assert crc == 0xCBF4_3926u32
+    let pkg = cad_core.export_3mf_diff.build_mesh_3mf_package(
+        far_box.positions,
+        far_box.indices,
+        cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        "Spannfutter <A&B>",
+    )?
+    assert pkg.triangle_count == 12u64
+    assert pkg.archive_bytes[0] == 80u8 && pkg.archive_bytes[1] == 75u8 && pkg.archive_bytes[2] == 3u8 && pkg.archive_bytes[3] == 4u8
+    assert pkg.model_xml.contains("unit=\"millimeter\"")
+    assert pkg.model_xml.contains("Spannfutter &lt;A&amp;B&gt;")
+
+    // 6. Spatial surface moment diff catches shifted identical boxes!
+    let box_a = make_box_mesh(20.0, 20.0, 10.0, 0.0, 0.0, 0.0)
+    let box_b = make_box_mesh(20.0, 20.0, 10.0, 5.0, 0.0, 0.0)
+    assert cad_core.export_3mf_diff.meshes_spatially_equivalent(box_a.positions, box_a.indices, box_a.positions, box_a.indices)
+    assert !cad_core.export_3mf_diff.meshes_spatially_equivalent(box_a.positions, box_a.indices, box_b.positions, box_b.indices)
+}

@@ -1,0 +1,594 @@
+namespace cad_core.document_featureworks
+
+// Parametric PartDocument Model, Certified One-Click Geometry Remedy Applicator
+// (strict RepairProvenance + FitBound verification), Cycle-Blocking DAG Rebuild Guard,
+// STEP/B-Rep FeatureWorks Recognizer (holes, fillets, chamfers, pockets),
+// and Project Manifest / LiveSync Envelope.
+// 1:1 port of document.rs, eval.rs (pure logic), featureworks.rs, project.rs, and live_sync.rs.
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 19u32
+const PI: f64 = 3.14159265358979323846264338327950288
+
+@derive(std.Eq, std.Json)
+pub struct DocumentError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BasePlane {
+    FrontXY,
+    TopXZ,
+    RightYZ,
+}
+
+@derive(std.Copy, std.Json)
+pub struct PlaneRef {
+    pub base: BasePlane,
+    pub offset_mm: f64,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+@derive(std.Json)
+pub struct FeatureDiagnostic {
+    pub feature_id: u32,
+    pub severity: DiagnosticSeverity,
+    pub message: str,
+}
+
+pub enum FeatureKind {
+    ExtrudeBoss { depth_mm: f64, midplane: bool },
+    ExtrudeCut { depth_mm: f64, through_all: bool },
+    RevolveBoss { angle_deg: f64 },
+    Fillet { radius_mm: f64, radius_end_mm: Option<f64>, edge_ids: Vec<u32> },
+    Chamfer { distance_mm: f64, edge_ids: Vec<u32> },
+    AsymmetricChamfer { dist1_mm: f64, dist2_mm: f64, edge_ids: Vec<u32> },
+    Shell { thickness_mm: f64, open_face_ids: Vec<u32> },
+    HoleWizard { diameter_mm: f64, depth_mm: f64, through_all: bool },
+    LinearPattern { count_x: u32, count_z: u32, step_x_mm: f64, step_z_mm: f64 },
+    CircularHolePattern { count: u32, bcd_mm: f64, diameter_mm: f64 },
+    SheetMetal { base_width_mm: f64, base_depth_mm: f64, thickness_mm: f64 },
+    ImportedStep { path: str },
+}
+
+pub struct ParameterBinding {
+    pub feature_id: u32,
+    pub field_name: str,
+    pub expression: str,
+}
+
+pub struct FeatureNode {
+    pub id: u32,
+    pub name: str,
+    pub suppressed: bool,
+    pub parent_ids: Vec<u32>,
+    pub kind: FeatureKind,
+}
+
+pub struct PartDocument {
+    pub schema_version: u32,
+    pub name: str,
+    pub material: cad_core.materials.MaterialKind,
+    pub next_id: u32,
+    pub rollback_count: Option<u64>,
+    pub parameters: Map<str, f64>,
+    pub bindings: Vec<ParameterBinding>,
+    pub features: Vec<FeatureNode>,
+}
+
+pub fn PartDocument.new(name: str, material: cad_core.materials.MaterialKind) -> PartDocument {
+    PartDocument {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        name: name.clone(),
+        material: material,
+        next_id: 1u32,
+        rollback_count: Option<u64>.None,
+        parameters: Map.new(),
+        bindings: Vec.new(),
+        features: Vec.new(),
+    }
+}
+
+pub fn PartDocument.add_feature(mut doc: PartDocument, name: str, parent_ids: Vec<u32>, kind: FeatureKind) -> u32 {
+    let fid = doc.next_id
+    doc.next_id += 1u32
+    doc.features.push(FeatureNode {
+        id: fid,
+        name: name.clone(),
+        suppressed: false,
+        parent_ids: parent_ids.clone(),
+        kind: kind.clone(),
+    })
+    fid
+}
+
+/// Computes canonical SHA-256 hash of a `PartDocument` state for `RepairProvenance` and Evidence Graph.
+pub fn PartDocument.content_hash(doc: PartDocument) -> cad_core.sha256.ContentHash {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("DOC|v${doc.schema_version}|${doc.name}|${cad_core.materials.MaterialKind.name(doc.material)}|")
+    let i = 0u64
+    while i < doc.features.len() {
+        let f = doc.features[i]
+        let sup = if f.suppressed { "S" } else { "A" }
+        let kind_tag = match f.kind {
+            FeatureKind.ExtrudeBoss { depth_mm, .. } => "EB:${cad_core.sha256.fmt_f64_fixed(depth_mm, 4u64)}",
+            FeatureKind.ExtrudeCut { depth_mm, .. } => "EC:${cad_core.sha256.fmt_f64_fixed(depth_mm, 4u64)}",
+            FeatureKind.RevolveBoss { angle_deg } => "RB:${cad_core.sha256.fmt_f64_fixed(angle_deg, 4u64)}",
+            FeatureKind.Fillet { radius_mm, .. } => "FL:${cad_core.sha256.fmt_f64_fixed(radius_mm, 5u64)}",
+            FeatureKind.Chamfer { distance_mm, .. } => "CH:${cad_core.sha256.fmt_f64_fixed(distance_mm, 5u64)}",
+            FeatureKind.AsymmetricChamfer { dist1_mm, dist2_mm, .. } => "AC:${cad_core.sha256.fmt_f64_fixed(dist1_mm, 5u64)}:${cad_core.sha256.fmt_f64_fixed(dist2_mm, 5u64)}",
+            FeatureKind.Shell { thickness_mm, .. } => "SH:${cad_core.sha256.fmt_f64_fixed(thickness_mm, 5u64)}",
+            FeatureKind.HoleWizard { diameter_mm, depth_mm, .. } => "HW:${cad_core.sha256.fmt_f64_fixed(diameter_mm, 4u64)}:${cad_core.sha256.fmt_f64_fixed(depth_mm, 4u64)}",
+            FeatureKind.LinearPattern { count_x, count_z, .. } => "LP:${count_x}x${count_z}",
+            FeatureKind.CircularHolePattern { count, bcd_mm, .. } => "CP:${count}@${cad_core.sha256.fmt_f64_fixed(bcd_mm, 3u64)}",
+            FeatureKind.SheetMetal { base_width_mm, base_depth_mm, .. } => "SM:${cad_core.sha256.fmt_f64_fixed(base_width_mm, 2u64)}x${cad_core.sha256.fmt_f64_fixed(base_depth_mm, 2u64)}",
+            FeatureKind.ImportedStep { path } => "ST:${path}",
+        }
+        buf.push_str("#${f.id}:${sup}:${f.name}:${kind_tag};")
+        i += 1u64
+    }
+    cad_core.sha256.ContentHash.from_str(buf.into_str_lossy())
+}
+
+/// Validates unique feature IDs, monotonic `next_id`, and rollback bounds.
+pub fn PartDocument.validate_and_migrate(mut doc: PartDocument) fails { DocumentError } {
+    let max_id = 0u32
+    let i = 0u64
+    while i < doc.features.len() {
+        let fid = doc.features[i].id
+        let j = 0u64
+        while j < i {
+            if doc.features[j].id == fid {
+                fail DocumentError { message: "Doppelte Feature-ID #${fid}" }
+            }
+            j += 1u64
+        }
+        if fid > max_id { max_id = fid }
+        i += 1u64
+    }
+    if doc.next_id <= max_id {
+        if max_id == 4294967295u32 {
+            fail DocumentError { message: "Feature-ID Ueberlauf (u32::MAX)" }
+        }
+        doc.next_id = max_id + 1u32
+    }
+    match doc.rollback_count {
+        Option.Some(rc) => {
+            if rc > doc.features.len() { doc.rollback_count = Option.Some(doc.features.len()) }
+        }
+        Option.None => {}
+    }
+    doc.schema_version = CURRENT_SCHEMA_VERSION
+}
+
+/// Applies a verified `GeometryFit` repair bound to a single `FeatureKind`, guaranteeing every
+/// mutated dimension satisfies `fit.is_satisfied_by(...)` and strictly rejecting mismatched feature kinds.
+pub fn apply_geometry_fit_to_kind(
+    mut kind: FeatureKind,
+    label: str,
+    fit: cad_core.failure.GeometryFit,
+) -> str fails { DocumentError } {
+    let target_val = match cad_core.failure.GeometryFit.suggested_repair_value(fit) {
+        Option.Some(v) => v,
+        Option.None => fail DocumentError { message: "Kein gueltiger grenzwertkonformer Reparaturwert im GeometryFit enthalten" },
+    }
+    if !cad_core.failure.GeometryFit.is_satisfied_by(fit, target_val) {
+        let ts = cad_core.failure.GeometryFit.format_size_value(target_val)
+        let bd = cad_core.failure.GeometryFit.format_bound_de(fit)
+        fail DocumentError { message: "Interner Sicherheitsabbruch: Reparaturwert ${ts} verletzt Grenze ${bd}" }
+    }
+    let target_str = cad_core.failure.GeometryFit.format_size_value(target_val)
+    let bound_de = cad_core.failure.GeometryFit.format_bound_de(fit)
+    match kind {
+        FeatureKind.Fillet { radius_mm, radius_end_mm, edge_ids } => {
+            if fit.measure != cad_core.failure.FitMeasure.Radius {
+                fail DocumentError { message: "Reparatur-Typ stimmt nicht mit Feature '${label}' (Fillet) ueberein" }
+            }
+            let end_violates = match radius_end_mm {
+                Option.Some(r2) => !cad_core.failure.GeometryFit.is_satisfied_by(fit, r2),
+                Option.None => false,
+            }
+            let new_r1 = if !cad_core.failure.GeometryFit.is_satisfied_by(fit, radius_mm) || !end_violates {
+                target_val
+            } else {
+                radius_mm
+            }
+            let new_r2 = match radius_end_mm {
+                Option.Some(r2) => if !cad_core.failure.GeometryFit.is_satisfied_by(fit, r2) { Option.Some(target_val) } else { Option.Some(r2) },
+                Option.None => Option<f64>.None,
+            }
+            kind = FeatureKind.Fillet { radius_mm: new_r1, radius_end_mm: new_r2, edge_ids: edge_ids.clone() }
+            "'${label}': Radius auf ${target_str} mm angepasst (${bound_de})"
+        }
+        FeatureKind.Chamfer { edge_ids, .. } => {
+            if fit.measure != cad_core.failure.FitMeasure.ChamferDistance {
+                fail DocumentError { message: "Reparatur-Typ stimmt nicht mit Feature '${label}' (Chamfer) ueberein" }
+            }
+            kind = FeatureKind.Chamfer { distance_mm: target_val, edge_ids: edge_ids.clone() }
+            "'${label}': Fasenmass auf ${target_str} mm angepasst (${bound_de})"
+        }
+        FeatureKind.AsymmetricChamfer { dist1_mm, dist2_mm, edge_ids } => {
+            if fit.measure != cad_core.failure.FitMeasure.ChamferDistance {
+                fail DocumentError { message: "Reparatur-Typ stimmt nicht mit Feature '${label}' (AsymmetricChamfer) ueberein" }
+            }
+            let d1_bad = !cad_core.failure.GeometryFit.is_satisfied_by(fit, dist1_mm)
+            let d2_bad = !cad_core.failure.GeometryFit.is_satisfied_by(fit, dist2_mm)
+            let nd1 = if d1_bad || !d2_bad { target_val } else { dist1_mm }
+            let nd2 = if d2_bad || !d1_bad { target_val } else { dist2_mm }
+            kind = FeatureKind.AsymmetricChamfer { dist1_mm: nd1, dist2_mm: nd2, edge_ids: edge_ids.clone() }
+            "'${label}': Asymmetrische Fase auf ${target_str} mm angepasst (${bound_de})"
+        }
+        FeatureKind.Shell { open_face_ids, .. } => {
+            if fit.measure != cad_core.failure.FitMeasure.WallThickness {
+                fail DocumentError { message: "Reparatur-Typ stimmt nicht mit Feature '${label}' (Shell) ueberein" }
+            }
+            kind = FeatureKind.Shell { thickness_mm: target_val, open_face_ids: open_face_ids.clone() }
+            "'${label}': Wandstaerke auf ${target_str} mm angepasst (${bound_de})"
+        }
+        _ => fail DocumentError { message: "Feature '${label}' unterstuetzt diesen GeometryFit-Reparaturtyp nicht" },
+    }
+}
+
+/// Applies a certified one-click remedy ONLY after proving `provenance.doc_hash` matches the
+/// current document state AND the targeted feature's ID/measure/kind still match (zero stale repairs!).
+pub fn PartDocument.apply_certified_remedy(
+    mut doc: PartDocument,
+    provenance: cad_core.failure.RepairProvenance,
+    fit: cad_core.failure.GeometryFit,
+) -> str fails { DocumentError } {
+    let cur_hash = PartDocument.content_hash(doc)
+    if cur_hash != provenance.doc_hash {
+        fail DocumentError { message: "Veraltete Reparatur abgelehnt: Dokument wurde seit der Diagnose geaendert (Hash-Abweichung)" }
+    }
+    let idx = 0u64
+    let found = false
+    while idx < doc.features.len() {
+        if doc.features[idx].id.to_u64() == provenance.feature_id {
+            found = true
+            break
+        }
+        idx += 1u64
+    }
+    if !found {
+        fail DocumentError { message: "Ziel-Feature #${provenance.feature_id} existiert nicht mehr im Dokument" }
+    }
+    let lbl = doc.features[idx].name.clone()
+    let kind_val = doc.features[idx].kind.clone()
+    let summary = apply_geometry_fit_to_kind(mut kind_val, lbl, fit)?
+    doc.features[idx].kind = kind_val
+    summary
+}
+
+pub struct RebuildGuardReport {
+    pub blocked: bool,
+    pub stale_geometry_kept: bool,
+    pub topo_order: Vec<u32>,
+    pub diagnostics: Vec<FeatureDiagnostic>,
+}
+
+/// Cycle-blocking and parameter-binding-checked parametric rebuild pre-flight gate.
+/// Any DAG cycle or invalid parameter binding BLOCKS the rebuild cleanly rather than silently
+/// evaluating stale or cyclic parameters!
+pub fn PartDocument.preflight_rebuild_guard(mut doc: PartDocument) -> RebuildGuardReport {
+    let diags: Vec<FeatureDiagnostic> = Vec.new()
+    let blocked = false
+
+    // 1. Build dependency graph & block on any cycle
+    let descs: Vec<cad_core.dag.FeatureDescriptor> = Vec.with_capacity(doc.features.len())
+    let i = 0u64
+    while i < doc.features.len() {
+        let f = doc.features[i]
+        let exp_p: Vec<u64> = Vec.with_capacity(f.parent_ids.len())
+        let pi = 0u64
+        while pi < f.parent_ids.len() {
+            exp_p.push(f.parent_ids[pi].to_u64())
+            pi += 1u64
+        }
+        descs.push(cad_core.dag.FeatureDescriptor {
+            id: f.id.to_u64(),
+            name: f.name.clone(),
+            suppressed: f.suppressed,
+            creates_base_solid: false,
+            requires_base_body: false,
+            produces_solid: true,
+            has_topological_body_ref: false,
+            explicit_parents: exp_p,
+            tnp_parents: Vec.new(),
+        })
+        i += 1u64
+    }
+    let dag = cad_core.dag.DependencyGraph.build(descs)
+    let cycles = cad_core.dag.DependencyGraph.detect_cycles(dag)
+    if cycles.len() > 0u64 {
+        blocked = true
+        let ci = 0u64
+        while ci < cycles.len() {
+            let cyc = cycles[ci]
+            let fid = if cyc.len() > 0u64 { cyc[0u64].to_u32() } else { 0u32 }
+            diags.push(FeatureDiagnostic {
+                feature_id: fid,
+                severity: DiagnosticSeverity.Error,
+                message: "Zyklische Feature-Abhaengigkeit erkannt - Rebuild blockiert",
+            })
+            ci += 1u64
+        }
+    }
+
+    // 2. Evaluate and validate every parameter binding (errors block affected features!)
+    let bi = 0u64
+    while bi < doc.bindings.len() {
+        let b = doc.bindings[bi]
+        let val_opt = try {
+            Option.Some(cad_core.params.eval_expression(b.expression, doc.parameters)?)
+        } catch {
+            e => {
+                let _ = cad_core.params.ParamError.message_de(e)
+                Option<f64>.None
+            }
+        }
+        match val_opt {
+            Option.None => {
+                blocked = true
+                diags.push(FeatureDiagnostic {
+                    feature_id: b.feature_id,
+                    severity: DiagnosticSeverity.Error,
+                    message: "Parameterbindung '${b.field_name}' = '${b.expression}' ungueltig - Rebuild blockiert",
+                })
+            }
+            Option.Some(val) => {
+                if !val.is_finite() || val <= 0.0 {
+                    blocked = true
+                    diags.push(FeatureDiagnostic {
+                        feature_id: b.feature_id,
+                        severity: DiagnosticSeverity.Error,
+                        message: "Parameterbindung '${b.field_name}' ergab nicht-positiven Wert",
+                    })
+                } else {
+                    let applied = false
+                    let fi = 0u64
+                    while fi < doc.features.len() {
+                        if doc.features[fi].id == b.feature_id {
+                            match doc.features[fi].kind {
+                                FeatureKind.ExtrudeBoss { midplane, .. } => {
+                                    if b.field_name == "depth_mm" {
+                                        doc.features[fi].kind = FeatureKind.ExtrudeBoss { depth_mm: val, midplane: midplane }
+                                        applied = true
+                                    }
+                                }
+                                FeatureKind.Fillet { radius_end_mm, edge_ids, .. } => {
+                                    if b.field_name == "radius_mm" {
+                                        doc.features[fi].kind = FeatureKind.Fillet { radius_mm: val, radius_end_mm: radius_end_mm, edge_ids: edge_ids.clone() }
+                                        applied = true
+                                    }
+                                }
+                                FeatureKind.Chamfer { edge_ids, .. } => {
+                                    if b.field_name == "distance_mm" {
+                                        doc.features[fi].kind = FeatureKind.Chamfer { distance_mm: val, edge_ids: edge_ids.clone() }
+                                        applied = true
+                                    }
+                                }
+                                FeatureKind.Shell { open_face_ids, .. } => {
+                                    if b.field_name == "thickness_mm" {
+                                        doc.features[fi].kind = FeatureKind.Shell { thickness_mm: val, open_face_ids: open_face_ids.clone() }
+                                        applied = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        fi += 1u64
+                    }
+                    if !applied {
+                        blocked = true
+                        diags.push(FeatureDiagnostic {
+                            feature_id: b.feature_id,
+                            severity: DiagnosticSeverity.Error,
+                            message: "Unbekanntes Parameterfeld '${b.field_name}' an Feature #${b.feature_id} - Rebuild blockiert",
+                        })
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    let order: Vec<u32> = Vec.new()
+    if !blocked {
+        let fi2 = 0u64
+        while fi2 < doc.features.len() {
+            if !doc.features[fi2].suppressed { order.push(doc.features[fi2].id) }
+            fi2 += 1u64
+        }
+    }
+    RebuildGuardReport {
+        blocked: blocked,
+        stale_geometry_kept: blocked,
+        topo_order: order,
+        diagnostics: diags,
+    }
+}
+
+// ============================================================================
+// 2. STEP / B-Rep FeatureWorks Recognizer (featureworks.rs)
+// ============================================================================
+
+pub struct RecognizedHole {
+    pub face_ids: Vec<u32>,
+    pub diameter_mm: f64,
+    pub depth_mm: f64,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub label_de: str,
+}
+
+@derive(std.Copy, std.Json)
+pub struct RecognizedFillet {
+    pub face_id: u32,
+    pub radius_mm: f64,
+    pub is_concave: bool,
+    pub area_mm2: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct RecognizedChamfer {
+    pub face_id: u32,
+    pub width_mm: f64,
+    pub area_mm2: f64,
+}
+
+pub struct FeatureWorksReport {
+    pub holes: Vec<RecognizedHole>,
+    pub fillets: Vec<RecognizedFillet>,
+    pub chamfers: Vec<RecognizedChamfer>,
+    pub summary_de: str,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn point_to_line_dist(p: [f64; 3], orig: [f64; 3], dir: [f64; 3]) -> f64 {
+    let rel = sub3(p, orig)
+    let proj = dot3(rel, dir)
+    let perp = [rel[0] - dir[0] * proj, rel[1] - dir[1] * proj, rel[2] - dir[2] * proj]
+    norm3(perp)
+}
+
+/// Automatically recognizes coaxial cylindrical holes, concave/convex blend fillets, and bevel
+/// chamfers directly from B-Rep face descriptors.
+pub fn recognize_brep_features(faces: [cad_core.export_3mf_diff.LiveFaceDescriptor]) -> FeatureWorksReport {
+    let holes: Vec<RecognizedHole> = Vec.new()
+    let fillets: Vec<RecognizedFillet> = Vec.new()
+    let chamfers: Vec<RecognizedChamfer> = Vec.new()
+    let used_cyl: Vec<bool> = Vec.with_capacity(faces.len())
+    let z = 0u64
+    while z < faces.len() { used_cyl.push(false); z += 1u64 }
+
+    let i = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        if f.is_cylindrical && f.radius_mm > 0.1 {
+            if f.is_internal && !used_cyl[i] {
+                let d_mm = 2.0 * f.radius_mm
+                let ax = f.normal
+                let alen = norm3(ax)
+                let u_ax: [f64; 3] = if alen > 1e-9 { [ax[0] / alen, ax[1] / alen, ax[2] / alen] } else { [0.0, 1.0, 0.0] }
+                let group_ids: Vec<u32> = Vec.new()
+                group_ids.push(f.id)
+                used_cyl[i] = true
+                let sum_area = f.area_mm2
+                let j = i + 1u64
+                while j < faces.len() {
+                    let g = faces[j]
+                    if !used_cyl[j] && g.is_cylindrical && g.is_internal && (g.radius_mm - f.radius_mm).abs() <= 0.05 {
+                        let gl = norm3(g.normal)
+                        let gu: [f64; 3] = if gl > 1e-9 { [g.normal[0] / gl, g.normal[1] / gl, g.normal[2] / gl] } else { [0.0, 1.0, 0.0] }
+                        if dot3(u_ax, gu).abs() > 0.995 && point_to_line_dist(g.centroid, f.centroid, u_ax) <= 0.1 {
+                            group_ids.push(g.id)
+                            used_cyl[j] = true
+                            sum_area += g.area_mm2
+                        }
+                    }
+                    j += 1u64
+                }
+                let depth_mm = sum_area / (2.0 * PI * f.radius_mm)
+                // Distinguish small partial-arc concave fillets from full cylindrical bores
+                if depth_mm >= 0.4 * d_mm || group_ids.len() >= 2u64 {
+                    let ds = cad_core.sha256.fmt_f64_fixed(d_mm, 2u64)
+                    let ts = cad_core.sha256.fmt_f64_fixed(depth_mm, 2u64)
+                    holes.push(RecognizedHole {
+                        face_ids: group_ids,
+                        diameter_mm: d_mm,
+                        depth_mm: depth_mm,
+                        axis_origin: f.centroid,
+                        axis_dir: u_ax,
+                        label_de: "Bohrung D${ds} x ${ts} mm",
+                    })
+                } else {
+                    fillets.push(RecognizedFillet {
+                        face_id: f.id,
+                        radius_mm: f.radius_mm,
+                        is_concave: true,
+                        area_mm2: f.area_mm2,
+                    })
+                }
+            } else if !f.is_internal && f.radius_mm <= 12.0 {
+                let full_cyl_area = 2.0 * PI * f.radius_mm * (f.radius_mm * 2.0)
+                if f.area_mm2 < 0.85 * full_cyl_area {
+                    fillets.push(RecognizedFillet {
+                        face_id: f.id,
+                        radius_mm: f.radius_mm,
+                        is_concave: false,
+                        area_mm2: f.area_mm2,
+                    })
+                }
+            }
+        } else if f.surface_type == cad_core.tnp.SurfaceKind.Cone && f.area_mm2 > 0.1 && f.area_mm2 < 250.0 {
+            let w_est = (f.area_mm2 / (2.0 * PI * if f.radius_mm > 1.0 { f.radius_mm } else { 5.0 })).abs()
+            if w_est > 0.1 && w_est <= 10.0 {
+                chamfers.push(RecognizedChamfer { face_id: f.id, width_mm: w_est, area_mm2: f.area_mm2 })
+            }
+        }
+        i += 1u64
+    }
+
+    let nh = holes.len()
+    let nf = fillets.len()
+    let nc = chamfers.len()
+    FeatureWorksReport {
+        holes: holes,
+        fillets: fillets,
+        chamfers: chamfers,
+        summary_de: "FeatureWorks: ${nh} Bohrungen, ${nf} Verrundungen, ${nc} Fasen erkannt",
+    }
+}
+
+// ============================================================================
+// 3. Project Manifest & Live-Sync Change Envelope (project.rs, live_sync.rs)
+// ============================================================================
+
+@derive(std.Json)
+pub struct ProjectManifest {
+    pub project_name: str,
+    pub schema_version: u32,
+    pub active_part_path: str,
+    pub active_assembly_path: Option<str>,
+    pub active_drawing_path: Option<str>,
+    pub revision: str,
+}
+
+@derive(std.Json)
+pub struct LiveSyncEnvelope {
+    pub sequence_no: u64,
+    pub document_hash: str,
+    pub source_client: str,
+    pub changed_feature_id: Option<u32>,
+}
+
+pub fn build_live_sync_envelope(
+    sequence_no: u64,
+    doc: PartDocument,
+    source_client: str,
+    changed_feature_id: Option<u32>,
+) -> LiveSyncEnvelope {
+    let h = PartDocument.content_hash(doc)
+    LiveSyncEnvelope {
+        sequence_no: sequence_no,
+        document_hash: h.hex,
+        source_client: source_client.clone(),
+        changed_feature_id: changed_feature_id,
+    }
+}

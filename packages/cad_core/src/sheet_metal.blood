@@ -1,0 +1,1420 @@
+namespace cad_core.sheet_metal
+
+// Parametric Sheet Metal (Blechkonstruktion) engine, DIN 6935 bend calculations,
+// flange collision checks, 2D flat-pattern unfolding, and Laser-DXF / SVG export.
+// 1:1 port of crates/hainbuch-core/src/sheet_metal.rs.
+
+pub const MIN_K_FACTOR: f64 = 0.05
+pub const MAX_K_FACTOR: f64 = 0.95
+pub const MIN_BEND_ANGLE_DEG: f64 = 10.0
+pub const MAX_BEND_ANGLE_DEG: f64 = 170.0
+pub const MAX_SHEET_HOLES: u64 = 512u64
+const PI: f64 = 3.14159265358979323846264338327950288
+
+@derive(std.Eq, std.Json)
+pub struct SheetMetalError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Json)
+pub struct SheetMetalParams {
+    pub thickness_mm: f64,
+    pub bend_radius_mm: f64,
+    pub k_factor: f64,
+    pub relief_width_mm: f64,
+    pub relief_depth_mm: f64,
+}
+
+pub fn SheetMetalParams.default() -> SheetMetalParams {
+    SheetMetalParams {
+        thickness_mm: 2.0,
+        bend_radius_mm: 2.0,
+        k_factor: 0.44,
+        relief_width_mm: 2.0,
+        relief_depth_mm: 2.0,
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum FlangeEdge {
+    PosX,
+    NegX,
+    PosZ,
+    NegZ,
+}
+
+pub fn FlangeEdge.idx(e: FlangeEdge) -> u64 {
+    match e {
+        FlangeEdge.PosX => 0u64,
+        FlangeEdge.NegX => 1u64,
+        FlangeEdge.PosZ => 2u64,
+        FlangeEdge.NegZ => 3u64,
+    }
+}
+
+pub fn FlangeEdge.label_de(e: FlangeEdge) -> str {
+    match e {
+        FlangeEdge.PosX => "Kante +X (Rechts)",
+        FlangeEdge.NegX => "Kante -X (Links)",
+        FlangeEdge.PosZ => "Kante +Z (Vorne)",
+        FlangeEdge.NegZ => "Kante -Z (Hinten)",
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BendDirection {
+    Up,
+    Down,
+}
+
+pub fn BendDirection.label_de(d: BendDirection) -> str {
+    match d {
+        BendDirection.Up => "Hoch (+Y)",
+        BendDirection.Down => "Runter (-Y)",
+    }
+}
+
+fn bend_direction_dxf_keyword(d: BendDirection) -> str {
+    match d {
+        BendDirection.Up => "HOCH",
+        BendDirection.Down => "RUNTER",
+    }
+}
+
+@derive(std.Json)
+pub struct EdgeFlangeSpec {
+    pub edge: FlangeEdge,
+    pub length_mm: f64,
+    pub angle_deg: f64,
+    pub direction: BendDirection,
+    pub bend_radius_mm: Option<f64>,
+    pub relief_width_mm: Option<f64>,
+    pub relief_depth_mm: Option<f64>,
+}
+
+pub fn effective_bend_radius(spec: EdgeFlangeSpec, params: SheetMetalParams) -> f64 {
+    match spec.bend_radius_mm {
+        Option.Some(v) => v,
+        Option.None => params.bend_radius_mm,
+    }
+}
+
+pub fn effective_relief_width(spec: EdgeFlangeSpec, params: SheetMetalParams) -> f64 {
+    match spec.relief_width_mm {
+        Option.Some(v) => v,
+        Option.None => params.relief_width_mm,
+    }
+}
+
+pub fn effective_relief_depth(spec: EdgeFlangeSpec, params: SheetMetalParams) -> f64 {
+    match spec.relief_depth_mm {
+        Option.Some(v) => v,
+        Option.None => params.relief_depth_mm,
+    }
+}
+
+@derive(std.Copy, std.Json)
+pub struct SheetHoleSpec {
+    pub x_mm: f64,
+    pub z_mm: f64,
+    pub diameter_mm: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct SheetHemSpec {
+    pub edge: FlangeEdge,
+    pub leg_length_mm: f64,
+    pub gap_mm: f64,
+    pub direction: BendDirection,
+}
+
+@derive(std.Copy, std.Json)
+pub struct SheetJogSpec {
+    pub edge: FlangeEdge,
+    pub offset_mm: f64,
+    pub run_mm: f64,
+    pub angle_deg: f64,
+    pub direction: BendDirection,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SheetMetalMaterial {
+    SteelS235,
+    Stainless14301,
+    AluminumAlMg3,
+    BrassCuZn37,
+}
+
+@derive(std.Copy, std.Json)
+pub struct Din6935BendEntry {
+    pub material: SheetMetalMaterial,
+    pub thickness_mm: f64,
+    pub v_die_mm: f64,
+    pub inner_radius_mm: f64,
+    pub k_factor: f64,
+}
+
+@derive(std.Json)
+pub struct SheetMetalPart {
+    pub name: str,
+    pub params: SheetMetalParams,
+    pub base_width_mm: f64,
+    pub base_depth_mm: f64,
+    pub flanges: Vec<EdgeFlangeSpec>,
+    pub hems: Vec<SheetHemSpec>,
+    pub jogs: Vec<SheetJogSpec>,
+    pub holes: Vec<SheetHoleSpec>,
+}
+
+pub fn SheetMetalPart.sample_bracket() -> SheetMetalPart {
+    let flanges: Vec<EdgeFlangeSpec> = Vec.new()
+    flanges.push(EdgeFlangeSpec {
+        edge: FlangeEdge.PosX,
+        length_mm: 30.0,
+        angle_deg: 90.0,
+        direction: BendDirection.Up,
+        bend_radius_mm: Option<f64>.None,
+        relief_width_mm: Option<f64>.None,
+        relief_depth_mm: Option<f64>.None,
+    })
+    flanges.push(EdgeFlangeSpec {
+        edge: FlangeEdge.NegX,
+        length_mm: 30.0,
+        angle_deg: 90.0,
+        direction: BendDirection.Up,
+        bend_radius_mm: Option<f64>.None,
+        relief_width_mm: Option<f64>.None,
+        relief_depth_mm: Option<f64>.None,
+    })
+    let holes: Vec<SheetHoleSpec> = Vec.new()
+    holes.push(SheetHoleSpec { x_mm: -32.0, z_mm: -18.0, diameter_mm: 6.5 })
+    holes.push(SheetHoleSpec { x_mm: 32.0, z_mm: -18.0, diameter_mm: 6.5 })
+    holes.push(SheetHoleSpec { x_mm: 32.0, z_mm: 18.0, diameter_mm: 6.5 })
+    holes.push(SheetHoleSpec { x_mm: -32.0, z_mm: 18.0, diameter_mm: 6.5 })
+    SheetMetalPart {
+        name: "U-Haltewinkel 100x60x2",
+        params: SheetMetalParams.default(),
+        base_width_mm: 100.0,
+        base_depth_mm: 60.0,
+        flanges: flanges,
+        hems: Vec.new(),
+        jogs: Vec.new(),
+        holes: holes,
+    }
+}
+
+@derive(std.Copy, std.Json)
+pub struct FlatHole2D {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub diameter_mm: f64,
+}
+
+pub struct BendLine2D {
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+    pub angle_deg: f64,
+    pub inner_radius_mm: f64,
+    pub direction: BendDirection,
+    pub bend_allowance_mm: f64,
+    pub bend_deduction_mm: f64,
+    pub label: str,
+}
+
+pub struct FlatPattern2D {
+    pub outer_contour: Vec<[f64; 2]>,
+    pub holes: Vec<FlatHole2D>,
+    pub bend_lines: Vec<BendLine2D>,
+    pub flat_width_mm: f64,
+    pub flat_height_mm: f64,
+    pub blank_area_mm2: f64,
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn to_radians(deg: f64) -> f64 {
+    deg * PI / 180.0
+}
+
+fn hypot2(dx: f64, dy: f64) -> f64 {
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn is_pos_finite(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+fn is_nonneg_finite(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+pub fn lookup_din6935_bend_table(material: SheetMetalMaterial, thickness_mm: f64) -> Din6935BendEntry {
+    let t = if thickness_mm.is_finite() { clamp_f64(thickness_mm, 0.5, 20.0) } else { 2.0 }
+    let v_mult = match material {
+        SheetMetalMaterial.Stainless14301 => 10.0,
+        _ => 8.0,
+    }
+    let k_base = match material {
+        SheetMetalMaterial.SteelS235 => 0.44,
+        SheetMetalMaterial.Stainless14301 => 0.46,
+        SheetMetalMaterial.AluminumAlMg3 => 0.41,
+        SheetMetalMaterial.BrassCuZn37 => 0.43,
+    }
+    let v_die = max_f64(v_mult * t, 6.0)
+    let ri = max_f64(0.16 * v_die, t)
+    let ratio = ri / t
+    let k_factor = clamp_f64(k_base + 0.04 * clamp_f64(ratio - 1.0, 0.0, 3.0), MIN_K_FACTOR, MAX_K_FACTOR)
+    Din6935BendEntry {
+        material: material,
+        thickness_mm: t,
+        v_die_mm: v_die,
+        inner_radius_mm: ri,
+        k_factor: k_factor,
+    }
+}
+
+pub fn bend_allowance_mm(
+    angle_deg: f64,
+    inner_radius_mm: f64,
+    thickness_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    to_radians(angle_deg) * (inner_radius_mm + k_factor * thickness_mm)
+}
+
+pub fn outside_setback_mm(angle_deg: f64, inner_radius_mm: f64, thickness_mm: f64) -> f64 {
+    let half_theta_rad = 0.5 * to_radians(angle_deg)
+    (inner_radius_mm + thickness_mm) * std.f64.tan(half_theta_rad)
+}
+
+pub fn bend_deduction_mm(
+    angle_deg: f64,
+    inner_radius_mm: f64,
+    thickness_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    let ossb = outside_setback_mm(angle_deg, inner_radius_mm, thickness_mm)
+    let ba = bend_allowance_mm(angle_deg, inner_radius_mm, thickness_mm, k_factor)
+    2.0 * ossb - ba
+}
+
+fn effective_hem_gap_mm(gap_mm: f64, thickness_mm: f64) -> f64 {
+    let g = if gap_mm.is_finite() { max_f64(gap_mm, 0.0) } else { 0.0 }
+    max_f64(g, 0.15 * max_f64(thickness_mm, 0.0))
+}
+
+pub fn hem_flat_addition_mm(thickness_mm: f64, hem_leg_mm: f64, k_factor: f64) -> f64 {
+    hem_flat_addition_with_gap_mm(thickness_mm, hem_leg_mm, 0.0, k_factor)
+}
+
+pub fn hem_flat_addition_with_gap_mm(
+    thickness_mm: f64,
+    hem_leg_mm: f64,
+    gap_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    let t = if thickness_mm.is_finite() { max_f64(thickness_mm, 0.0) } else { 0.0 }
+    let g = effective_hem_gap_mm(gap_mm, t)
+    let k = if k_factor.is_finite() { clamp_f64(k_factor, MIN_K_FACTOR, MAX_K_FACTOR) } else { 0.44 }
+    let r_in = 0.5 * g
+    let r_out = r_in + t
+    let ba_180 = PI * (r_in + k * t)
+    let leg = if hem_leg_mm.is_finite() { max_f64(hem_leg_mm, r_out) } else { r_out }
+    max_f64(leg - r_out + ba_180, 0.0)
+}
+
+pub fn jog_flat_addition_mm(
+    thickness_mm: f64,
+    offset_mm: f64,
+    angle_deg: f64,
+    inner_radius_mm: f64,
+    k_factor: f64,
+) -> f64 {
+    if !thickness_mm.is_finite()
+        || !offset_mm.is_finite()
+        || !angle_deg.is_finite()
+        || !inner_radius_mm.is_finite()
+        || !k_factor.is_finite()
+    {
+        return 0.0
+    }
+    let t = max_f64(thickness_mm, 0.0)
+    let h = offset_mm.abs()
+    if h <= 1e-9 {
+        return 0.0
+    }
+    let clamped_deg = clamp_f64(angle_deg, 15.0, 89.0)
+    let th = to_radians(clamped_deg)
+    let r_in = max_f64(inner_radius_mm, 0.0)
+    let k = clamp_f64(k_factor, MIN_K_FACTOR, MAX_K_FACTOR)
+    let bd = bend_deduction_mm(clamped_deg, r_in, t, k)
+    let slant_oml = h / th.sin() + 2.0 * t * std.f64.tan(0.5 * th)
+    let horiz = h / std.f64.tan(th)
+    max_f64(slant_oml - 2.0 * bd - horiz, 0.0)
+}
+
+struct ResolvedFlange {
+    edge: FlangeEdge,
+    direction: BendDirection,
+    angle_deg: f64,
+    length_mm: f64,
+    inner_radius_mm: f64,
+    relief_width_mm: f64,
+    relief_depth_mm: f64,
+    ossb_mm: f64,
+    ba_mm: f64,
+    bd_mm: f64,
+}
+
+fn resolve_flange(spec: EdgeFlangeSpec, params: SheetMetalParams) -> ResolvedFlange {
+    let r = effective_bend_radius(spec, params)
+    let ossb = outside_setback_mm(spec.angle_deg, r, params.thickness_mm)
+    let ba = bend_allowance_mm(spec.angle_deg, r, params.thickness_mm, params.k_factor)
+    let bd = bend_deduction_mm(spec.angle_deg, r, params.thickness_mm, params.k_factor)
+    ResolvedFlange {
+        edge: spec.edge,
+        direction: spec.direction,
+        angle_deg: spec.angle_deg,
+        length_mm: spec.length_mm,
+        inner_radius_mm: r,
+        relief_width_mm: effective_relief_width(spec, params),
+        relief_depth_mm: effective_relief_depth(spec, params),
+        ossb_mm: ossb,
+        ba_mm: ba,
+        bd_mm: bd,
+    }
+}
+
+fn rf_unfold_from_tangent(rf: ResolvedFlange) -> f64 {
+    rf.ba_mm + (rf.length_mm - rf.ossb_mm)
+}
+
+fn rf_flange_flat_add(rf: ResolvedFlange) -> f64 {
+    rf.length_mm - rf.bd_mm
+}
+
+fn find_flange(part: SheetMetalPart, edge: FlangeEdge) -> Option<ResolvedFlange> {
+    let i = 0u64
+    while i < part.flanges.len() {
+        if part.flanges[i].edge == edge {
+            return Option.Some(resolve_flange(part.flanges[i], part.params))
+        }
+        i += 1u64
+    }
+    Option<ResolvedFlange>.None
+}
+
+fn find_hem(part: SheetMetalPart, edge: FlangeEdge) -> Option<SheetHemSpec> {
+    let i = 0u64
+    while i < part.hems.len() {
+        if part.hems[i].edge == edge {
+            return Option.Some(part.hems[i])
+        }
+        i += 1u64
+    }
+    Option<SheetHemSpec>.None
+}
+
+fn find_jog(part: SheetMetalPart, edge: FlangeEdge) -> Option<SheetJogSpec> {
+    let i = 0u64
+    while i < part.jogs.len() {
+        if part.jogs[i].edge == edge {
+            return Option.Some(part.jogs[i])
+        }
+        i += 1u64
+    }
+    Option<SheetJogSpec>.None
+}
+
+fn inward_projection(f: ResolvedFlange, t: f64) -> f64 {
+    let th = to_radians(f.angle_deg)
+    let straight = max_f64(f.length_mm - f.ossb_mm, 0.0)
+    if f.angle_deg > 90.0 {
+        f.ossb_mm + straight * max_f64(-th.cos(), 0.0) + t
+    } else {
+        f.ossb_mm
+    }
+}
+
+fn check_opposite_flanges(
+    a_opt: Option<ResolvedFlange>,
+    b_opt: Option<ResolvedFlange>,
+    span: f64,
+    t: f64,
+    axis_lbl: str,
+    mut issues: Vec<str>,
+) {
+    match a_opt {
+        Option.Some(fa) => match b_opt {
+            Option.Some(fb) => {
+                if fa.direction == fb.direction && (fa.angle_deg > 90.0 || fb.angle_deg > 90.0) {
+                    if inward_projection(fa, t) + inward_projection(fb, t) >= span - 0.1 {
+                        let la = FlangeEdge.label_de(fa.edge)
+                        let lb = FlangeEdge.label_de(fb.edge)
+                        let aa = cad_core.sha256.fmt_f64_fixed(fa.angle_deg, 1u64)
+                        let ab = cad_core.sha256.fmt_f64_fixed(fb.angle_deg, 1u64)
+                        issues.push("Flanschkollision entlang ${axis_lbl}: ${la} (${aa} deg) und ${lb} (${ab} deg) ueberschneiden sich")
+                    }
+                }
+            }
+            Option.None => {}
+        },
+        Option.None => {}
+    }
+}
+
+fn check_adjacent_flanges(
+    a_opt: Option<ResolvedFlange>,
+    b_opt: Option<ResolvedFlange>,
+    mut issues: Vec<str>,
+) {
+    match a_opt {
+        Option.Some(fa) => match b_opt {
+            Option.Some(fb) => {
+                if fa.direction == fb.direction && fa.angle_deg > 95.0 && fb.angle_deg > 95.0 {
+                    let tip_a = max_f64(fa.length_mm - fa.ossb_mm, 0.0) * (-to_radians(fa.angle_deg).cos())
+                    let tip_b = max_f64(fb.length_mm - fb.ossb_mm, 0.0) * (-to_radians(fb.angle_deg).cos())
+                    let corner_clear = max_f64(fa.relief_width_mm, fb.relief_width_mm)
+                    if tip_a > corner_clear + 0.2 && tip_b > corner_clear + 0.2 {
+                        let la = FlangeEdge.label_de(fa.edge)
+                        let lb = FlangeEdge.label_de(fb.edge)
+                        let aa = cad_core.sha256.fmt_f64_fixed(fa.angle_deg, 1u64)
+                        let ab = cad_core.sha256.fmt_f64_fixed(fb.angle_deg, 1u64)
+                        let cc = cad_core.sha256.fmt_f64_fixed(corner_clear, 2u64)
+                        issues.push("Eck-Kollision zwischen ${la} (${aa} deg) und ${lb} (${ab} deg): Einwaertsbiegung ueberschreitet Eckfreischnitt (${cc} mm)")
+                    }
+                }
+            }
+            Option.None => {}
+        },
+        Option.None => {}
+    }
+}
+
+pub fn detect_flange_collisions(part: SheetMetalPart) -> Vec<str> {
+    let issues: Vec<str> = Vec.new()
+    let t = part.params.thickness_mm
+    let pos_x = find_flange(part, FlangeEdge.PosX)
+    let neg_x = find_flange(part, FlangeEdge.NegX)
+    let pos_z = find_flange(part, FlangeEdge.PosZ)
+    let neg_z = find_flange(part, FlangeEdge.NegZ)
+
+    check_opposite_flanges(pos_x, neg_x, part.base_width_mm, t, "X", mut issues)
+    check_opposite_flanges(pos_z, neg_z, part.base_depth_mm, t, "Z", mut issues)
+    check_adjacent_flanges(pos_x, pos_z, mut issues)
+    check_adjacent_flanges(pos_x, neg_z, mut issues)
+    check_adjacent_flanges(neg_x, pos_z, mut issues)
+    check_adjacent_flanges(neg_x, neg_z, mut issues)
+    issues
+}
+
+pub fn validate_sheet_metal_part(part: SheetMetalPart) fails { SheetMetalError } {
+    let p = part.params
+    if !is_pos_finite(p.thickness_mm) {
+        fail SheetMetalError { message: "Blechdicke muss endlich und > 0 sein" }
+    }
+    if !is_pos_finite(p.bend_radius_mm) {
+        fail SheetMetalError { message: "Standard-Biegeradius muss endlich und > 0 sein" }
+    }
+    if !p.k_factor.is_finite() || p.k_factor < MIN_K_FACTOR || p.k_factor > MAX_K_FACTOR {
+        fail SheetMetalError { message: "K-Faktor muss im Bereich [0.05, 0.95] liegen" }
+    }
+    if !is_nonneg_finite(p.relief_width_mm) || !is_nonneg_finite(p.relief_depth_mm) {
+        fail SheetMetalError { message: "Freischnitt-Masse muessen endlich und >= 0 sein" }
+    }
+    if !is_pos_finite(part.base_width_mm) || !is_pos_finite(part.base_depth_mm) {
+        fail SheetMetalError { message: "Grundplatten-Abmessungen muessen endlich und > 0 sein" }
+    }
+
+    let seen_edges = [false, false, false, false]
+    let ossb_px = 0.0
+    let ossb_nx = 0.0
+    let ossb_pz = 0.0
+    let ossb_nz = 0.0
+
+    let fi = 0u64
+    while fi < part.flanges.len() {
+        let fl = part.flanges[fi]
+        let eidx = FlangeEdge.idx(fl.edge)
+        if seen_edges[eidx] {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Doppelte Kantenlasche an ${lbl} ist nicht zulaessig" }
+        }
+        seen_edges[eidx] = true
+        if !fl.angle_deg.is_finite() || fl.angle_deg < MIN_BEND_ANGLE_DEG || fl.angle_deg > MAX_BEND_ANGLE_DEG {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Biegewinkel an ${lbl} muss in [10, 170] deg liegen" }
+        }
+        if !is_pos_finite(fl.length_mm) {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Flanschlaenge an ${lbl} muss endlich und > 0 sein" }
+        }
+        let radius = effective_bend_radius(fl, p)
+        if !is_pos_finite(radius) {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Biegeradius an ${lbl} muss endlich und > 0 sein" }
+        }
+        let rw = effective_relief_width(fl, p)
+        let rd = effective_relief_depth(fl, p)
+        if !is_nonneg_finite(rw) || !is_nonneg_finite(rd) {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Freischnitt an ${lbl} muss endlich und >= 0 sein" }
+        }
+        let ossb = outside_setback_mm(fl.angle_deg, radius, p.thickness_mm)
+        if fl.length_mm + 1e-9 < ossb {
+            let lbl = FlangeEdge.label_de(fl.edge)
+            fail SheetMetalError { message: "Flanschlaenge an ${lbl} ist kleiner als der Aussenruecksprung OSSB" }
+        }
+        match fl.edge {
+            FlangeEdge.PosX => { ossb_px = ossb }
+            FlangeEdge.NegX => { ossb_nx = ossb }
+            FlangeEdge.PosZ => { ossb_pz = ossb }
+            FlangeEdge.NegZ => { ossb_nz = ossb }
+        }
+        fi += 1u64
+    }
+
+    let hi = 0u64
+    while hi < part.hems.len() {
+        let hem = part.hems[hi]
+        let eidx = FlangeEdge.idx(hem.edge)
+        if seen_edges[eidx] {
+            let lbl = FlangeEdge.label_de(hem.edge)
+            fail SheetMetalError { message: "Umschlag (Hem) an ${lbl} kollidiert mit bestehender Kantenlasche/Abkroepfung" }
+        }
+        seen_edges[eidx] = true
+        if !is_nonneg_finite(hem.gap_mm) {
+            fail SheetMetalError { message: "Umschlag-Spalt muss endlich und >= 0 sein" }
+        }
+        let g_eff = effective_hem_gap_mm(hem.gap_mm, p.thickness_mm)
+        let min_leg = 0.5 * g_eff + p.thickness_mm + 0.2
+        if !is_pos_finite(hem.leg_length_mm) || hem.leg_length_mm < min_leg {
+            fail SheetMetalError { message: "Umschlag-Schenkellaenge ist kleiner als R_aussen + 0.2 mm" }
+        }
+        hi += 1u64
+    }
+
+    let ji = 0u64
+    while ji < part.jogs.len() {
+        let jog = part.jogs[ji]
+        let eidx = FlangeEdge.idx(jog.edge)
+        if seen_edges[eidx] {
+            let lbl = FlangeEdge.label_de(jog.edge)
+            fail SheetMetalError { message: "Abkroepfung (Jog) an ${lbl} kollidiert mit bestehender Kantenlasche/Umschlag" }
+        }
+        seen_edges[eidx] = true
+        if !is_pos_finite(jog.offset_mm) || !is_pos_finite(jog.run_mm) {
+            fail SheetMetalError { message: "Abkroepfung erfordert positive Hoehe (offset_mm) und Schenkellaenge (run_mm)" }
+        }
+        if !jog.angle_deg.is_finite() || jog.angle_deg < 20.0 || jog.angle_deg > 89.0 {
+            fail SheetMetalError { message: "Abkroepfungs-Winkel muss in [20, 89] deg liegen" }
+        }
+        ji += 1u64
+    }
+
+    let flat_x_span = part.base_width_mm - ossb_px - ossb_nx
+    if flat_x_span <= 1e-4 {
+        fail SheetMetalError { message: "Verbleibende Grundplattenbreite zwischen Biegezonen entlang X ist zu klein" }
+    }
+    let flat_z_span = part.base_depth_mm - ossb_pz - ossb_nz
+    if flat_z_span <= 1e-4 {
+        fail SheetMetalError { message: "Verbleibende Grundplattentiefe zwischen Biegezonen entlang Z ist zu klein" }
+    }
+
+    let min_x = -0.5 * part.base_width_mm + ossb_nx
+    let max_x = 0.5 * part.base_width_mm - ossb_px
+    let min_z = -0.5 * part.base_depth_mm + ossb_nz
+    let max_z = 0.5 * part.base_depth_mm - ossb_pz
+
+    if part.holes.len() > MAX_SHEET_HOLES {
+        fail SheetMetalError { message: "Zu viele Bohrungen im Blechteil (Maximum: 512)" }
+    }
+
+    let idx = 0u64
+    while idx < part.holes.len() {
+        let hole = part.holes[idx]
+        if !hole.x_mm.is_finite() || !hole.z_mm.is_finite() || !is_pos_finite(hole.diameter_mm) {
+            fail SheetMetalError { message: "Bohrung enthaelt ungueltige Koordinaten oder Durchmesser" }
+        }
+        let r = 0.5 * hole.diameter_mm
+        if hole.x_mm - r <= min_x + 1e-6
+            || hole.x_mm + r >= max_x - 1e-6
+            || hole.z_mm - r <= min_z + 1e-6
+            || hole.z_mm + r >= max_z - 1e-6
+        {
+            fail SheetMetalError { message: "Bohrung liegt ausserhalb des ebenen Grundplattenbereichs" }
+        }
+        let j = 0u64
+        while j < idx {
+            let other = part.holes[j]
+            let dist = hypot2(hole.x_mm - other.x_mm, hole.z_mm - other.z_mm)
+            let min_dist = r + 0.5 * other.diameter_mm + 0.1
+            if dist < min_dist {
+                fail SheetMetalError { message: "Bohrungen ueberlappen oder haben zu geringen Steg" }
+            }
+            j += 1u64
+        }
+        idx += 1u64
+    }
+
+    let collisions = detect_flange_collisions(part)
+    if collisions.len() > 0u64 {
+        let msg_buf = std.bytes.Bytes.new()
+        let ci = 0u64
+        while ci < collisions.len() {
+            if ci > 0u64 { msg_buf.push_str("; ") }
+            msg_buf.push_str(collisions[ci])
+            ci += 1u64
+        }
+        fail SheetMetalError { message: msg_buf.into_str_lossy() }
+    }
+}
+
+fn push_pt(mut contour: Vec<[f64; 2]>, pt: [f64; 2]) {
+    if contour.len() > 0u64 {
+        let last = contour[contour.len() - 1u64]
+        if hypot2(pt[0] - last[0], pt[1] - last[1]) <= 1e-7 {
+            return
+        }
+    }
+    contour.push(pt)
+}
+
+fn side_relief_dims(f: ResolvedFlange, perp_core_span: f64) -> [f64; 2] {
+    if f.relief_width_mm <= 1e-6 || f.relief_depth_mm <= 1e-6 {
+        return [0.0, 0.0]
+    }
+    let unfold_len = rf_unfold_from_tangent(f)
+    let rw = min_f64(min_f64(f.relief_width_mm, f.ba_mm * 0.8), unfold_len * 0.4)
+    let rd = min_f64(f.relief_depth_mm, perp_core_span * 0.2)
+    if rw > 1e-6 && rd > 1e-6 { [rw, rd] } else { [0.0, 0.0] }
+}
+
+fn corner_relief_dims(fx: ResolvedFlange, fz: ResolvedFlange, core_w: f64, core_h: f64) -> Option<[f64; 4]> {
+    let rx = min_f64(max_f64(fx.relief_depth_mm, fz.relief_depth_mm), core_w * 0.2)
+    let ry = min_f64(max_f64(fz.relief_depth_mm, fx.relief_depth_mm), core_h * 0.2)
+    let rw_base = 0.5 * max_f64(fx.relief_width_mm, fz.relief_width_mm)
+    let rw_x = min_f64(min_f64(rw_base, rf_unfold_from_tangent(fx) * 0.25), fx.ba_mm * 0.4)
+    let rw_z = min_f64(min_f64(rw_base, rf_unfold_from_tangent(fz) * 0.25), fz.ba_mm * 0.4)
+    if rx > 1e-6 && ry > 1e-6 && rw_x > 1e-6 && rw_z > 1e-6 {
+        Option.Some([rx, ry, rw_x, rw_z])
+    } else {
+        Option<[f64; 4]>.None
+    }
+}
+
+fn extra_add_for_edge(part: SheetMetalPart, edge: FlangeEdge) -> f64 {
+    let p_sm = part.params
+    match find_hem(part, edge) {
+        Option.Some(h) => hem_flat_addition_with_gap_mm(p_sm.thickness_mm, h.leg_length_mm, h.gap_mm, p_sm.k_factor),
+        Option.None => match find_jog(part, edge) {
+            Option.Some(j) => {
+                let th = to_radians(clamp_f64(j.angle_deg, 20.0, 89.0))
+                let horiz = j.offset_mm.abs() / std.f64.tan(th)
+                let jog_excess = jog_flat_addition_mm(
+                    p_sm.thickness_mm,
+                    j.offset_mm,
+                    j.angle_deg,
+                    p_sm.bend_radius_mm,
+                    p_sm.k_factor,
+                )
+                max_f64(horiz + jog_excess + j.run_mm, 0.0)
+            }
+            Option.None => 0.0,
+        },
+    }
+}
+
+fn make_flange_bend_label(rf: ResolvedFlange) -> str {
+    let kw = bend_direction_dxf_keyword(rf.direction)
+    let ang = cad_core.sha256.fmt_f64_fixed(rf.angle_deg, 1u64)
+    let r = cad_core.sha256.fmt_f64_fixed(rf.inner_radius_mm, 1u64)
+    "BIEGEN ${kw} ${ang} deg R=${r}"
+}
+
+pub fn flat_pattern_bounds(contour: [[f64; 2]]) -> [f64; 4] {
+    if contour.len() == 0u64 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let min_x = contour[0u64][0]
+    let min_y = contour[0u64][1]
+    let max_x = contour[0u64][0]
+    let max_y = contour[0u64][1]
+    let i = 1u64
+    while i < contour.len() {
+        let p = contour[i]
+        if p[0] < min_x { min_x = p[0] }
+        if p[0] > max_x { max_x = p[0] }
+        if p[1] < min_y { min_y = p[1] }
+        if p[1] > max_y { max_y = p[1] }
+        i += 1u64
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+pub fn polygon_area_mm2(contour: [[f64; 2]]) -> f64 {
+    let n = contour.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let sum = 0.0
+    let i = 0u64
+    while i < n {
+        let a = contour[i]
+        let b = contour[(i + 1u64) % n]
+        sum += a[0] * b[1] - b[0] * a[1]
+        i += 1u64
+    }
+    0.5 * sum.abs()
+}
+
+pub fn compute_flat_pattern(part: SheetMetalPart) -> FlatPattern2D fails { SheetMetalError } {
+    validate_sheet_metal_part(part)?
+
+    let hx = 0.5 * part.base_width_mm
+    let hy = 0.5 * part.base_depth_mm
+    let pos_x = find_flange(part, FlangeEdge.PosX)
+    let neg_x = find_flange(part, FlangeEdge.NegX)
+    let pos_z = find_flange(part, FlangeEdge.PosZ)
+    let neg_z = find_flange(part, FlangeEdge.NegZ)
+
+    let core_x_pos = hx - match pos_x { Option.Some(f) => f.ossb_mm, Option.None => 0.0 }
+    let core_x_neg = -hx + match neg_x { Option.Some(f) => f.ossb_mm, Option.None => 0.0 }
+    let core_y_pos = hy - match pos_z { Option.Some(f) => f.ossb_mm, Option.None => 0.0 }
+    let core_y_neg = -hy + match neg_z { Option.Some(f) => f.ossb_mm, Option.None => 0.0 }
+
+    let ext_px = extra_add_for_edge(part, FlangeEdge.PosX)
+    let ext_nx = extra_add_for_edge(part, FlangeEdge.NegX)
+    let ext_pz = extra_add_for_edge(part, FlangeEdge.PosZ)
+    let ext_nz = extra_add_for_edge(part, FlangeEdge.NegZ)
+
+    let bx_pos = core_x_pos + ext_px
+    let bx_neg = core_x_neg - ext_nx
+    let by_pos = core_y_pos + ext_pz
+    let by_neg = core_y_neg - ext_nz
+
+    let core_w = core_x_pos - core_x_neg
+    let core_h = core_y_pos - core_y_neg
+
+    let x_tip_px = match pos_x { Option.Some(f) => hx + rf_flange_flat_add(f), Option.None => bx_pos }
+    let x_tip_nx = match neg_x { Option.Some(f) => -hx - rf_flange_flat_add(f), Option.None => bx_neg }
+    let y_tip_pz = match pos_z { Option.Some(f) => hy + rf_flange_flat_add(f), Option.None => by_pos }
+    let y_tip_nz = match neg_z { Option.Some(f) => -hy - rf_flange_flat_add(f), Option.None => by_neg }
+
+    let x_bend_px = match pos_x { Option.Some(f) => core_x_pos + 0.5 * f.ba_mm, Option.None => 0.0 }
+    let x_bend_nx = match neg_x { Option.Some(f) => core_x_neg - 0.5 * f.ba_mm, Option.None => 0.0 }
+    let y_bend_pz = match pos_z { Option.Some(f) => core_y_pos + 0.5 * f.ba_mm, Option.None => 0.0 }
+    let y_bend_nz = match neg_z { Option.Some(f) => core_y_neg - 0.5 * f.ba_mm, Option.None => 0.0 }
+
+    let contour: Vec<[f64; 2]> = Vec.new()
+
+    // 1. Corner SE (+X, -Y): NegZ -> PosX
+    match pos_x {
+        Option.None => match neg_z {
+            Option.None => {
+                if ext_px > 0.0 && ext_nz > 0.0 {
+                    push_pt(mut contour, [core_x_pos, by_neg])
+                    push_pt(mut contour, [core_x_pos, core_y_neg])
+                    push_pt(mut contour, [bx_pos, core_y_neg])
+                } else {
+                    push_pt(mut contour, [bx_pos, by_neg])
+                }
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [core_x_pos, y_tip_nz])
+                let sr = side_relief_dims(fz, core_w)
+                if sr[0] > 0.0 {
+                    let y1 = if ext_px > 0.0 { min_f64(y_bend_nz + 0.5 * sr[0], core_y_neg) } else { y_bend_nz + 0.5 * sr[0] }
+                    push_pt(mut contour, [core_x_pos, y_bend_nz - 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_pos - sr[1], y_bend_nz - 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_pos - sr[1], y1])
+                    push_pt(mut contour, [core_x_pos, y1])
+                }
+                if ext_px > 0.0 {
+                    push_pt(mut contour, [core_x_pos, core_y_neg])
+                    push_pt(mut contour, [bx_pos, core_y_neg])
+                }
+            }
+        },
+        Option.Some(fx) => match neg_z {
+            Option.None => {
+                if ext_nz > 0.0 {
+                    push_pt(mut contour, [core_x_pos, by_neg])
+                    push_pt(mut contour, [core_x_pos, core_y_neg])
+                }
+                let sr = side_relief_dims(fx, core_h)
+                if sr[0] > 0.0 {
+                    let x0 = if ext_nz > 0.0 { max_f64(x_bend_px - 0.5 * sr[0], core_x_pos) } else { x_bend_px - 0.5 * sr[0] }
+                    push_pt(mut contour, [x0, core_y_neg])
+                    push_pt(mut contour, [x0, core_y_neg + sr[1]])
+                    push_pt(mut contour, [x_bend_px + 0.5 * sr[0], core_y_neg + sr[1]])
+                    push_pt(mut contour, [x_bend_px + 0.5 * sr[0], core_y_neg])
+                }
+                push_pt(mut contour, [x_tip_px, core_y_neg])
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [core_x_pos, y_tip_nz])
+                match corner_relief_dims(fx, fz, core_w, core_h) {
+                    Option.Some(cr) => {
+                        push_pt(mut contour, [core_x_pos, core_y_neg - cr[3]])
+                        push_pt(mut contour, [core_x_pos - cr[0], core_y_neg - cr[3]])
+                        push_pt(mut contour, [core_x_pos - cr[0], core_y_neg + cr[1]])
+                        push_pt(mut contour, [core_x_pos + cr[2], core_y_neg + cr[1]])
+                        push_pt(mut contour, [core_x_pos + cr[2], core_y_neg])
+                    }
+                    Option.None => push_pt(mut contour, [core_x_pos, core_y_neg]),
+                }
+                push_pt(mut contour, [x_tip_px, core_y_neg])
+            }
+        },
+    }
+
+    // 2. Corner NE (+X, +Y): PosX -> PosZ
+    match pos_x {
+        Option.None => match pos_z {
+            Option.None => {
+                if ext_px > 0.0 && ext_pz > 0.0 {
+                    push_pt(mut contour, [bx_pos, core_y_pos])
+                    push_pt(mut contour, [core_x_pos, core_y_pos])
+                    push_pt(mut contour, [core_x_pos, by_pos])
+                } else {
+                    push_pt(mut contour, [bx_pos, by_pos])
+                }
+            }
+            Option.Some(fz) => {
+                if ext_px > 0.0 {
+                    push_pt(mut contour, [bx_pos, core_y_pos])
+                    push_pt(mut contour, [core_x_pos, core_y_pos])
+                }
+                let sr = side_relief_dims(fz, core_w)
+                if sr[0] > 0.0 {
+                    let y0 = if ext_px > 0.0 { max_f64(y_bend_pz - 0.5 * sr[0], core_y_pos) } else { y_bend_pz - 0.5 * sr[0] }
+                    push_pt(mut contour, [core_x_pos, y0])
+                    push_pt(mut contour, [core_x_pos - sr[1], y0])
+                    push_pt(mut contour, [core_x_pos - sr[1], y_bend_pz + 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_pos, y_bend_pz + 0.5 * sr[0]])
+                }
+                push_pt(mut contour, [core_x_pos, y_tip_pz])
+            }
+        },
+        Option.Some(fx) => match pos_z {
+            Option.None => {
+                push_pt(mut contour, [x_tip_px, core_y_pos])
+                let sr = side_relief_dims(fx, core_h)
+                if sr[0] > 0.0 {
+                    let x0 = if ext_pz > 0.0 { max_f64(x_bend_px - 0.5 * sr[0], core_x_pos) } else { x_bend_px - 0.5 * sr[0] }
+                    push_pt(mut contour, [x_bend_px + 0.5 * sr[0], core_y_pos])
+                    push_pt(mut contour, [x_bend_px + 0.5 * sr[0], core_y_pos - sr[1]])
+                    push_pt(mut contour, [x0, core_y_pos - sr[1]])
+                    push_pt(mut contour, [x0, core_y_pos])
+                }
+                if ext_pz > 0.0 {
+                    push_pt(mut contour, [core_x_pos, core_y_pos])
+                    push_pt(mut contour, [core_x_pos, by_pos])
+                }
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [x_tip_px, core_y_pos])
+                match corner_relief_dims(fx, fz, core_w, core_h) {
+                    Option.Some(cr) => {
+                        push_pt(mut contour, [core_x_pos + cr[2], core_y_pos])
+                        push_pt(mut contour, [core_x_pos + cr[2], core_y_pos - cr[1]])
+                        push_pt(mut contour, [core_x_pos - cr[0], core_y_pos - cr[1]])
+                        push_pt(mut contour, [core_x_pos - cr[0], core_y_pos + cr[3]])
+                        push_pt(mut contour, [core_x_pos, core_y_pos + cr[3]])
+                    }
+                    Option.None => push_pt(mut contour, [core_x_pos, core_y_pos]),
+                }
+                push_pt(mut contour, [core_x_pos, y_tip_pz])
+            }
+        },
+    }
+
+    // 3. Corner NW (-X, +Y): PosZ -> NegX
+    match neg_x {
+        Option.None => match pos_z {
+            Option.None => {
+                if ext_nx > 0.0 && ext_pz > 0.0 {
+                    push_pt(mut contour, [core_x_neg, by_pos])
+                    push_pt(mut contour, [core_x_neg, core_y_pos])
+                    push_pt(mut contour, [bx_neg, core_y_pos])
+                } else {
+                    push_pt(mut contour, [bx_neg, by_pos])
+                }
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [core_x_neg, y_tip_pz])
+                let sr = side_relief_dims(fz, core_w)
+                if sr[0] > 0.0 {
+                    let y0 = if ext_nx > 0.0 { max_f64(y_bend_pz - 0.5 * sr[0], core_y_pos) } else { y_bend_pz - 0.5 * sr[0] }
+                    push_pt(mut contour, [core_x_neg, y_bend_pz + 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_neg + sr[1], y_bend_pz + 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_neg + sr[1], y0])
+                    push_pt(mut contour, [core_x_neg, y0])
+                }
+                if ext_nx > 0.0 {
+                    push_pt(mut contour, [core_x_neg, core_y_pos])
+                    push_pt(mut contour, [bx_neg, core_y_pos])
+                }
+            }
+        },
+        Option.Some(fx) => match pos_z {
+            Option.None => {
+                if ext_pz > 0.0 {
+                    push_pt(mut contour, [core_x_neg, by_pos])
+                    push_pt(mut contour, [core_x_neg, core_y_pos])
+                }
+                let sr = side_relief_dims(fx, core_h)
+                if sr[0] > 0.0 {
+                    let x1 = if ext_pz > 0.0 { min_f64(x_bend_nx + 0.5 * sr[0], core_x_neg) } else { x_bend_nx + 0.5 * sr[0] }
+                    push_pt(mut contour, [x1, core_y_pos])
+                    push_pt(mut contour, [x1, core_y_pos - sr[1]])
+                    push_pt(mut contour, [x_bend_nx - 0.5 * sr[0], core_y_pos - sr[1]])
+                    push_pt(mut contour, [x_bend_nx - 0.5 * sr[0], core_y_pos])
+                }
+                push_pt(mut contour, [x_tip_nx, core_y_pos])
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [core_x_neg, y_tip_pz])
+                match corner_relief_dims(fx, fz, core_w, core_h) {
+                    Option.Some(cr) => {
+                        push_pt(mut contour, [core_x_neg, core_y_pos + cr[3]])
+                        push_pt(mut contour, [core_x_neg + cr[0], core_y_pos + cr[3]])
+                        push_pt(mut contour, [core_x_neg + cr[0], core_y_pos - cr[1]])
+                        push_pt(mut contour, [core_x_neg - cr[2], core_y_pos - cr[1]])
+                        push_pt(mut contour, [core_x_neg - cr[2], core_y_pos])
+                    }
+                    Option.None => push_pt(mut contour, [core_x_neg, core_y_pos]),
+                }
+                push_pt(mut contour, [x_tip_nx, core_y_pos])
+            }
+        },
+    }
+
+    // 4. Corner SW (-X, -Y): NegX -> NegZ
+    match neg_x {
+        Option.None => match neg_z {
+            Option.None => {
+                if ext_nx > 0.0 && ext_nz > 0.0 {
+                    push_pt(mut contour, [bx_neg, core_y_neg])
+                    push_pt(mut contour, [core_x_neg, core_y_neg])
+                    push_pt(mut contour, [core_x_neg, by_neg])
+                } else {
+                    push_pt(mut contour, [bx_neg, by_neg])
+                }
+            }
+            Option.Some(fz) => {
+                if ext_nx > 0.0 {
+                    push_pt(mut contour, [bx_neg, core_y_neg])
+                    push_pt(mut contour, [core_x_neg, core_y_neg])
+                }
+                let sr = side_relief_dims(fz, core_w)
+                if sr[0] > 0.0 {
+                    let y1 = if ext_nx > 0.0 { min_f64(y_bend_nz + 0.5 * sr[0], core_y_neg) } else { y_bend_nz + 0.5 * sr[0] }
+                    push_pt(mut contour, [core_x_neg, y1])
+                    push_pt(mut contour, [core_x_neg + sr[1], y1])
+                    push_pt(mut contour, [core_x_neg + sr[1], y_bend_nz - 0.5 * sr[0]])
+                    push_pt(mut contour, [core_x_neg, y_bend_nz - 0.5 * sr[0]])
+                }
+                push_pt(mut contour, [core_x_neg, y_tip_nz])
+            }
+        },
+        Option.Some(fx) => match neg_z {
+            Option.None => {
+                push_pt(mut contour, [x_tip_nx, core_y_neg])
+                let sr = side_relief_dims(fx, core_h)
+                if sr[0] > 0.0 {
+                    let x1 = if ext_nz > 0.0 { min_f64(x_bend_nx + 0.5 * sr[0], core_x_neg) } else { x_bend_nx + 0.5 * sr[0] }
+                    push_pt(mut contour, [x_bend_nx - 0.5 * sr[0], core_y_neg])
+                    push_pt(mut contour, [x_bend_nx - 0.5 * sr[0], core_y_neg + sr[1]])
+                    push_pt(mut contour, [x1, core_y_neg + sr[1]])
+                    push_pt(mut contour, [x1, core_y_neg])
+                }
+                if ext_nz > 0.0 {
+                    push_pt(mut contour, [core_x_neg, core_y_neg])
+                    push_pt(mut contour, [core_x_neg, by_neg])
+                }
+            }
+            Option.Some(fz) => {
+                push_pt(mut contour, [x_tip_nx, core_y_neg])
+                match corner_relief_dims(fx, fz, core_w, core_h) {
+                    Option.Some(cr) => {
+                        push_pt(mut contour, [core_x_neg - cr[2], core_y_neg])
+                        push_pt(mut contour, [core_x_neg - cr[2], core_y_neg + cr[1]])
+                        push_pt(mut contour, [core_x_neg + cr[0], core_y_neg + cr[1]])
+                        push_pt(mut contour, [core_x_neg + cr[0], core_y_neg - cr[3]])
+                        push_pt(mut contour, [core_x_neg, core_y_neg - cr[3]])
+                    }
+                    Option.None => push_pt(mut contour, [core_x_neg, core_y_neg]),
+                }
+                push_pt(mut contour, [core_x_neg, y_tip_nz])
+            }
+        },
+    }
+
+    if contour.len() > 2u64 {
+        let first = contour[0u64]
+        let last = contour[contour.len() - 1u64]
+        if hypot2(first[0] - last[0], first[1] - last[1]) <= 1e-7 {
+            let _ = contour.pop() ?? [0.0, 0.0]
+        }
+    }
+
+    let bend_lines: Vec<BendLine2D> = Vec.new()
+    let has_pos_x = match pos_x { Option.Some(_) => true, Option.None => false }
+    let has_neg_x = match neg_x { Option.Some(_) => true, Option.None => false }
+    let has_pos_z = match pos_z { Option.Some(_) => true, Option.None => false }
+    let has_neg_z = match neg_z { Option.Some(_) => true, Option.None => false }
+
+    match pos_x {
+        Option.Some(fx) => {
+            let rd_bot = if !has_neg_z { side_relief_dims(fx, core_h)[1] } else { 0.0 }
+            let rd_top = if !has_pos_z { side_relief_dims(fx, core_h)[1] } else { 0.0 }
+            bend_lines.push(BendLine2D {
+                start: [x_bend_px, core_y_neg + rd_bot],
+                end: [x_bend_px, core_y_pos - rd_top],
+                angle_deg: fx.angle_deg,
+                inner_radius_mm: fx.inner_radius_mm,
+                direction: fx.direction,
+                bend_allowance_mm: fx.ba_mm,
+                bend_deduction_mm: fx.bd_mm,
+                label: make_flange_bend_label(fx),
+            })
+        }
+        Option.None => {}
+    }
+    match neg_x {
+        Option.Some(fx) => {
+            let rd_bot = if !has_neg_z { side_relief_dims(fx, core_h)[1] } else { 0.0 }
+            let rd_top = if !has_pos_z { side_relief_dims(fx, core_h)[1] } else { 0.0 }
+            bend_lines.push(BendLine2D {
+                start: [x_bend_nx, core_y_neg + rd_bot],
+                end: [x_bend_nx, core_y_pos - rd_top],
+                angle_deg: fx.angle_deg,
+                inner_radius_mm: fx.inner_radius_mm,
+                direction: fx.direction,
+                bend_allowance_mm: fx.ba_mm,
+                bend_deduction_mm: fx.bd_mm,
+                label: make_flange_bend_label(fx),
+            })
+        }
+        Option.None => {}
+    }
+    match pos_z {
+        Option.Some(fz) => {
+            let rd_left = if !has_neg_x { side_relief_dims(fz, core_w)[1] } else { 0.0 }
+            let rd_right = if !has_pos_x { side_relief_dims(fz, core_w)[1] } else { 0.0 }
+            bend_lines.push(BendLine2D {
+                start: [core_x_neg + rd_left, y_bend_pz],
+                end: [core_x_pos - rd_right, y_bend_pz],
+                angle_deg: fz.angle_deg,
+                inner_radius_mm: fz.inner_radius_mm,
+                direction: fz.direction,
+                bend_allowance_mm: fz.ba_mm,
+                bend_deduction_mm: fz.bd_mm,
+                label: make_flange_bend_label(fz),
+            })
+        }
+        Option.None => {}
+    }
+    match neg_z {
+        Option.Some(fz) => {
+            let rd_left = if !has_neg_x { side_relief_dims(fz, core_w)[1] } else { 0.0 }
+            let rd_right = if !has_pos_x { side_relief_dims(fz, core_w)[1] } else { 0.0 }
+            bend_lines.push(BendLine2D {
+                start: [core_x_neg + rd_left, y_bend_nz],
+                end: [core_x_pos - rd_right, y_bend_nz],
+                angle_deg: fz.angle_deg,
+                inner_radius_mm: fz.inner_radius_mm,
+                direction: fz.direction,
+                bend_allowance_mm: fz.ba_mm,
+                bend_deduction_mm: fz.bd_mm,
+                label: make_flange_bend_label(fz),
+            })
+        }
+        Option.None => {}
+    }
+
+    let p_sm = part.params
+    let hidx = 0u64
+    while hidx < part.hems.len() {
+        let hem = part.hems[hidx]
+        let r_hem = 0.5 * effective_hem_gap_mm(hem.gap_mm, p_sm.thickness_mm)
+        let ba = PI * (r_hem + p_sm.k_factor * p_sm.thickness_mm)
+        let st = match hem.edge {
+            FlangeEdge.PosX => [hx, core_y_neg],
+            FlangeEdge.NegX => [-hx, core_y_neg],
+            FlangeEdge.PosZ => [core_x_neg, hy],
+            FlangeEdge.NegZ => [core_x_neg, -hy],
+        }
+        let en = match hem.edge {
+            FlangeEdge.PosX => [hx, core_y_pos],
+            FlangeEdge.NegX => [-hx, core_y_pos],
+            FlangeEdge.PosZ => [core_x_pos, hy],
+            FlangeEdge.NegZ => [core_x_pos, -hy],
+        }
+        let kw = bend_direction_dxf_keyword(hem.direction)
+        let ll = cad_core.sha256.fmt_f64_fixed(hem.leg_length_mm, 1u64)
+        bend_lines.push(BendLine2D {
+            start: st,
+            end: en,
+            angle_deg: 180.0,
+            inner_radius_mm: r_hem,
+            direction: hem.direction,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: 0.0,
+            label: "UMSCHLAG ${kw} 180.0 deg L=${ll}",
+        })
+        hidx += 1u64
+    }
+
+    let jidx = 0u64
+    while jidx < part.jogs.len() {
+        let jog = part.jogs[jidx]
+        let ba = bend_allowance_mm(jog.angle_deg, p_sm.bend_radius_mm, p_sm.thickness_mm, p_sm.k_factor)
+        let bd = bend_deduction_mm(jog.angle_deg, p_sm.bend_radius_mm, p_sm.thickness_mm, p_sm.k_factor)
+        let slant = jog.offset_mm / to_radians(clamp_f64(jog.angle_deg, 20.0, 89.0)).sin()
+        let step_2 = max_f64(slant - bd, 0.5)
+        let opp_dir = match jog.direction {
+            BendDirection.Up => BendDirection.Down,
+            BendDirection.Down => BendDirection.Up,
+        }
+        let s1 = match jog.edge {
+            FlangeEdge.PosX => [hx, core_y_neg],
+            FlangeEdge.NegX => [-hx, core_y_neg],
+            FlangeEdge.PosZ => [core_x_neg, hy],
+            FlangeEdge.NegZ => [core_x_neg, -hy],
+        }
+        let e1 = match jog.edge {
+            FlangeEdge.PosX => [hx, core_y_pos],
+            FlangeEdge.NegX => [-hx, core_y_pos],
+            FlangeEdge.PosZ => [core_x_pos, hy],
+            FlangeEdge.NegZ => [core_x_pos, -hy],
+        }
+        let s2 = match jog.edge {
+            FlangeEdge.PosX => [hx + step_2, core_y_neg],
+            FlangeEdge.NegX => [-hx - step_2, core_y_neg],
+            FlangeEdge.PosZ => [core_x_neg, hy + step_2],
+            FlangeEdge.NegZ => [core_x_neg, -hy - step_2],
+        }
+        let e2 = match jog.edge {
+            FlangeEdge.PosX => [hx + step_2, core_y_pos],
+            FlangeEdge.NegX => [-hx - step_2, core_y_pos],
+            FlangeEdge.PosZ => [core_x_pos, hy + step_2],
+            FlangeEdge.NegZ => [core_x_pos, -hy - step_2],
+        }
+        let kw1 = bend_direction_dxf_keyword(jog.direction)
+        let kw2 = bend_direction_dxf_keyword(opp_dir)
+        let ja = cad_core.sha256.fmt_f64_fixed(jog.angle_deg, 1u64)
+        let jo = cad_core.sha256.fmt_f64_fixed(jog.offset_mm, 1u64)
+        bend_lines.push(BendLine2D {
+            start: s1,
+            end: e1,
+            angle_deg: jog.angle_deg,
+            inner_radius_mm: p_sm.bend_radius_mm,
+            direction: jog.direction,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: bd,
+            label: "KROEPFUNG 1 ${kw1} ${ja} deg H=${jo}",
+        })
+        bend_lines.push(BendLine2D {
+            start: s2,
+            end: e2,
+            angle_deg: jog.angle_deg,
+            inner_radius_mm: p_sm.bend_radius_mm,
+            direction: opp_dir,
+            bend_allowance_mm: ba,
+            bend_deduction_mm: bd,
+            label: "KROEPFUNG 2 ${kw2} ${ja} deg H=${jo}",
+        })
+        jidx += 1u64
+    }
+
+    let holes: Vec<FlatHole2D> = Vec.new()
+    let holes_area = 0.0
+    let hi2 = 0u64
+    while hi2 < part.holes.len() {
+        let h = part.holes[hi2]
+        holes.push(FlatHole2D { x_mm: h.x_mm, y_mm: h.z_mm, diameter_mm: h.diameter_mm })
+        let r = 0.5 * h.diameter_mm
+        holes_area += PI * r * r
+        hi2 += 1u64
+    }
+
+    let b = flat_pattern_bounds(contour)
+    let flat_width_mm = max_f64(b[2] - b[0], 0.0)
+    let flat_height_mm = max_f64(b[3] - b[1], 0.0)
+    let outer_area = polygon_area_mm2(contour)
+    let blank_area_mm2 = max_f64(outer_area - holes_area, 0.0)
+
+    FlatPattern2D {
+        outer_contour: contour,
+        holes: holes,
+        bend_lines: bend_lines,
+        flat_width_mm: flat_width_mm,
+        flat_height_mm: flat_height_mm,
+        blank_area_mm2: blank_area_mm2,
+    }
+}
+
+pub fn export_flat_pattern_dxf(fp: FlatPattern2D) -> str {
+    let b = flat_pattern_bounds(fp.outer_contour)
+    let min_x = b[0]
+    let min_y = b[1]
+    let width = max_f64(b[2] - min_x, 0.0)
+    let height = max_f64(b[3] - min_y, 0.0)
+    let ws = cad_core.sha256.fmt_f64_fixed(width, 3u64)
+    let hs = cad_core.sha256.fmt_f64_fixed(height, 3u64)
+
+    let dxf = std.bytes.Bytes.with_capacity(8192u64)
+    dxf.push_str("0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n9\n$$INSUNITS\n70\n4\n9\n$$EXTMIN\n10\n0.000\n20\n0.000\n30\n0.000\n9\n$$EXTMAX\n10\n${ws}\n20\n${hs}\n30\n0.000\n0\nENDSEC\n")
+    dxf.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n70\n3\n0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n0\nLTYPE\n2\nDASHED\n70\n0\n3\nDashed __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n0\nLTYPE\n2\nDASHDOT\n70\n0\n3\nDash dot __ . __\n72\n65\n73\n4\n40\n7.0\n49\n4.0\n49\n-1.2\n49\n0.6\n49\n-1.2\n0\nENDTAB\n0\nTABLE\n2\nLAYER\n70\n5\n0\nLAYER\n2\nCUT_OUTER\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nLAYER\n2\nCUT_HOLES\n70\n0\n62\n5\n6\nCONTINUOUS\n0\nLAYER\n2\nBEND_UP\n70\n0\n62\n1\n6\nDASHED\n0\nLAYER\n2\nBEND_DOWN\n70\n0\n62\n3\n6\nDASHDOT\n0\nLAYER\n2\nBEND_TEXT\n70\n0\n62\n2\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+
+    let n = fp.outer_contour.len()
+    let i = 0u64
+    while i < n {
+        let p0 = fp.outer_contour[i]
+        let p1 = fp.outer_contour[(i + 1u64) % n]
+        if hypot2(p0[0] - p1[0], p0[1] - p1[1]) > 1e-6 {
+            let x0 = cad_core.sha256.fmt_f64_fixed(p0[0] - min_x, 4u64)
+            let y0 = cad_core.sha256.fmt_f64_fixed(p0[1] - min_y, 4u64)
+            let x1 = cad_core.sha256.fmt_f64_fixed(p1[0] - min_x, 4u64)
+            let y1 = cad_core.sha256.fmt_f64_fixed(p1[1] - min_y, 4u64)
+            dxf.push_str("0\nLINE\n8\nCUT_OUTER\n6\nCONTINUOUS\n62\n7\n10\n${x0}\n20\n${y0}\n30\n0.0\n11\n${x1}\n21\n${y1}\n31\n0.0\n")
+        }
+        i += 1u64
+    }
+
+    let hi = 0u64
+    while hi < fp.holes.len() {
+        let h = fp.holes[hi]
+        let cx = cad_core.sha256.fmt_f64_fixed(h.x_mm - min_x, 4u64)
+        let cy = cad_core.sha256.fmt_f64_fixed(h.y_mm - min_y, 4u64)
+        let r = cad_core.sha256.fmt_f64_fixed(0.5 * h.diameter_mm, 4u64)
+        dxf.push_str("0\nCIRCLE\n8\nCUT_HOLES\n6\nCONTINUOUS\n62\n5\n10\n${cx}\n20\n${cy}\n30\n0.0\n40\n${r}\n")
+        hi += 1u64
+    }
+
+    let text_height = clamp_f64(min_f64(width, height) * 0.045, 2.2, 5.0)
+    let ths = cad_core.sha256.fmt_f64_fixed(text_height, 2u64)
+    let bi = 0u64
+    while bi < fp.bend_lines.len() {
+        let bend = fp.bend_lines[bi]
+        let x0f = bend.start[0] - min_x
+        let y0f = bend.start[1] - min_y
+        let x1f = bend.end[0] - min_x
+        let y1f = bend.end[1] - min_y
+        let layer = match bend.direction { BendDirection.Up => "BEND_UP", BendDirection.Down => "BEND_DOWN" }
+        let ltype = match bend.direction { BendDirection.Up => "DASHED", BendDirection.Down => "DASHDOT" }
+        let color = match bend.direction { BendDirection.Up => "1", BendDirection.Down => "3" }
+        let x0 = cad_core.sha256.fmt_f64_fixed(x0f, 4u64)
+        let y0 = cad_core.sha256.fmt_f64_fixed(y0f, 4u64)
+        let x1 = cad_core.sha256.fmt_f64_fixed(x1f, 4u64)
+        let y1 = cad_core.sha256.fmt_f64_fixed(y1f, 4u64)
+        dxf.push_str("0\nLINE\n8\n${layer}\n6\n${ltype}\n62\n${color}\n10\n${x0}\n20\n${y0}\n30\n0.0\n11\n${x1}\n21\n${y1}\n31\n0.0\n")
+
+        let mx = 0.5 * (x0f + x1f)
+        let my = 0.5 * (y0f + y1f)
+        let is_vert = (y1f - y0f).abs() > (x1f - x0f).abs()
+        let tx = if is_vert { mx + text_height * 0.8 } else { mx }
+        let ty = if is_vert { my } else { my + text_height * 0.8 }
+        let rot = if is_vert { "90.0" } else { "0.0" }
+        let txs = cad_core.sha256.fmt_f64_fixed(tx, 4u64)
+        let tys = cad_core.sha256.fmt_f64_fixed(ty, 4u64)
+        let lbl = bend.label
+        dxf.push_str("0\nTEXT\n8\nBEND_TEXT\n62\n2\n10\n${txs}\n20\n${tys}\n30\n0.0\n40\n${ths}\n50\n${rot}\n1\n${lbl}\n")
+        bi += 1u64
+    }
+
+    dxf.push_str("0\nENDSEC\n0\nEOF\n")
+    dxf.into_str_lossy()
+}
+
+pub fn export_flat_pattern_svg(fp: FlatPattern2D) -> str {
+    let b = flat_pattern_bounds(fp.outer_contour)
+    let min_x = b[0]
+    let max_y = b[3]
+    let geom_w = max_f64(b[2] - min_x, 1.0)
+    let geom_h = max_f64(max_y - b[1], 1.0)
+
+    let draw_w = 840.0 - 128.0
+    let draw_h = 560.0 - 44.0 - 56.0 - 128.0
+    let scale = min_f64(draw_w / geom_w, draw_h / geom_h)
+    let offset_x = 64.0 + 0.5 * (draw_w - geom_w * scale)
+    let offset_y = 108.0 + 0.5 * (draw_h - geom_h * scale)
+
+    let svg = std.bytes.Bytes.with_capacity(4096u64)
+    svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 840 560\" width=\"840\" height=\"560\">\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"560\" fill=\"#ffffff\" stroke=\"#cbd5e1\" stroke-width=\"1.5\"/>\n  <rect x=\"0\" y=\"0\" width=\"840\" height=\"44\" fill=\"#0f172a\"/>\n  <text x=\"18\" y=\"28\" fill=\"#f8fafc\" font-size=\"15\" font-weight=\"bold\">Hainbuch CAD - Blechabwicklung / Flat Pattern (DIN 6935)</text>\n")
+
+    if fp.outer_contour.len() >= 3u64 {
+        let pts_buf = std.bytes.Bytes.with_capacity(fp.outer_contour.len() * 16u64)
+        let i = 0u64
+        while i < fp.outer_contour.len() {
+            let p = fp.outer_contour[i]
+            let sx = cad_core.sha256.fmt_f64_fixed(offset_x + (p[0] - min_x) * scale, 2u64)
+            let sy = cad_core.sha256.fmt_f64_fixed(offset_y + (max_y - p[1]) * scale, 2u64)
+            if i > 0u64 { pts_buf.push_byte(32u8) }
+            pts_buf.push_str("${sx},${sy}")
+            i += 1u64
+        }
+        let pts_attr = pts_buf.into_str_lossy()
+        svg.push_str("  <g id=\"cut-outer\">\n    <polygon points=\"${pts_attr}\" fill=\"#f1f5f9\" stroke=\"#111111\" stroke-width=\"2.0\"/>\n  </g>\n")
+    }
+
+    if fp.holes.len() > 0u64 {
+        svg.push_str("  <g id=\"cut-holes\">\n")
+        let hi = 0u64
+        while hi < fp.holes.len() {
+            let h = fp.holes[hi]
+            let cx = cad_core.sha256.fmt_f64_fixed(offset_x + (h.x_mm - min_x) * scale, 2u64)
+            let cy = cad_core.sha256.fmt_f64_fixed(offset_y + (max_y - h.y_mm) * scale, 2u64)
+            let r_px = cad_core.sha256.fmt_f64_fixed(max_f64(0.5 * h.diameter_mm * scale, 1.5), 2u64)
+            svg.push_str("    <circle cx=\"${cx}\" cy=\"${cy}\" r=\"${r_px}\" fill=\"#ffffff\" stroke=\"#1d4ed8\" stroke-width=\"1.6\"/>\n")
+            hi += 1u64
+        }
+        svg.push_str("  </g>\n")
+    }
+
+    if fp.bend_lines.len() > 0u64 {
+        svg.push_str("  <g id=\"bend-lines\">\n")
+        let bi = 0u64
+        while bi < fp.bend_lines.len() {
+            let bend = fp.bend_lines[bi]
+            let x0f = offset_x + (bend.start[0] - min_x) * scale
+            let y0f = offset_y + (max_y - bend.start[1]) * scale
+            let x1f = offset_x + (bend.end[0] - min_x) * scale
+            let y1f = offset_y + (max_y - bend.end[1]) * scale
+            let stroke = match bend.direction { BendDirection.Up => "#dc2626", BendDirection.Down => "#15803d" }
+            let dash = match bend.direction { BendDirection.Up => "7,4", BendDirection.Down => "7,3,2,3" }
+            let x0 = cad_core.sha256.fmt_f64_fixed(x0f, 2u64)
+            let y0 = cad_core.sha256.fmt_f64_fixed(y0f, 2u64)
+            let x1 = cad_core.sha256.fmt_f64_fixed(x1f, 2u64)
+            let y1 = cad_core.sha256.fmt_f64_fixed(y1f, 2u64)
+            let esc = cad_core.export_3mf_diff.xml_escape(bend.label)
+            let mx = cad_core.sha256.fmt_f64_fixed(0.5 * (x0f + x1f), 2u64)
+            let my = cad_core.sha256.fmt_f64_fixed(0.5 * (y0f + y1f) - 6.0, 2u64)
+            svg.push_str("    <line x1=\"${x0}\" y1=\"${y0}\" x2=\"${x1}\" y2=\"${y1}\" stroke=\"${stroke}\" stroke-width=\"1.7\" stroke-dasharray=\"${dash}\"/>\n")
+            svg.push_str("    <text x=\"${mx}\" y=\"${my}\" fill=\"${stroke}\" font-size=\"10.5\" text-anchor=\"middle\">${esc}</text>\n")
+            bi += 1u64
+        }
+        svg.push_str("  </g>\n")
+    }
+
+    let fw = cad_core.sha256.fmt_f64_fixed(fp.flat_width_mm, 2u64)
+    let fh = cad_core.sha256.fmt_f64_fixed(fp.flat_height_mm, 2u64)
+    let fa = cad_core.sha256.fmt_f64_fixed(fp.blank_area_mm2, 1u64)
+    let nb = fp.bend_lines.len()
+    let nh = fp.holes.len()
+    svg.push_str("  <rect x=\"0\" y=\"504\" width=\"840\" height=\"56\" fill=\"#f8fafc\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n  <text x=\"18\" y=\"526\" fill=\"#0f172a\" font-size=\"12\" font-weight=\"bold\">Zuschnitt: ${fw} x ${fh} mm | Nettoflaeche: ${fa} mm2 | Biegungen: ${nb} | Bohrungen: ${nh}</text>\n</svg>\n")
+    svg.into_str_lossy()
+}

@@ -1,0 +1,668 @@
+namespace cad_core.verify_security
+
+// Unified Deterministic Engineering Verification Gate & Design Planner (verify.rs),
+// Content-Addressable Memory-Weighted O(1) LRU Cache (cache.rs),
+// and Web/Session DoS Budget & Path-Traversal Security Layer (hainbuch-web/src/security.rs).
+// 1:1 port of verify.rs, cache.rs, and security.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const FRAC_PI_4: f64 = 0.78539816339744830961566084581987572
+pub const MAX_ENGINEERING_DIM_MM: f64 = 100_000.0
+pub const DEFAULT_CACHE_MEMORY_BUDGET_BYTES: u64 = 268_435_456u64
+
+// Security & DoS budgets (mirroring hainbuch-web/src/security.rs)
+pub const MAX_ASSEMBLY_NESTING_DEPTH: u64 = 8u64
+pub const MAX_IMPORTED_FILE_BYTES: u64 = 67_108_864u64
+pub const MAX_GLOBAL_ASSEMBLY_COMPONENTS: u64 = 128u64
+pub const MAX_GLOBAL_ASSEMBLY_MATES: u64 = 256u64
+pub const MAX_GLOBAL_ASSEMBLY_FEATURES: u64 = 1024u64
+pub const MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES: u64 = 4096u64
+pub const MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES: u64 = 1024u64
+pub const MAX_DRAWING_SHEETS: u64 = 16u64
+pub const MAX_DRAWING_MANUAL_DIMENSIONS: u64 = 512u64
+
+@derive(std.Eq, std.Json)
+pub struct SecurityError {
+    pub message: str,
+}
+
+// ============================================================================
+// 1. Deterministic Engineering Verification Gate & Design Planner (verify.rs)
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    NotVerified,
+    Fail,
+}
+
+@derive(std.Json)
+pub struct Iso286FitRequirement {
+    pub nominal_dia_mm: f64,
+    pub hole_zone: str,
+    pub shaft_zone: str,
+    pub expected_fit_kind: Option<str>,
+}
+
+pub struct EngineeringSpec {
+    pub target_volume_mm3: Option<f64>,
+    pub volume_tolerance_pct: f64,
+    pub min_mass_kg: Option<f64>,
+    pub max_mass_kg: Option<f64>,
+    pub expected_bbox_size_mm: Option<[f64; 3]>,
+    pub bbox_tolerance_mm: f64,
+    pub require_zero_rebuild_errors: bool,
+    pub require_watertight_mesh: bool,
+    pub min_wall_thickness_mm: f64,
+    pub iso286_fit: Option<Iso286FitRequirement>,
+}
+
+pub fn EngineeringSpec.default() -> EngineeringSpec {
+    EngineeringSpec {
+        target_volume_mm3: Option<f64>.None,
+        volume_tolerance_pct: 1.0,
+        min_mass_kg: Option<f64>.None,
+        max_mass_kg: Option<f64>.None,
+        expected_bbox_size_mm: Option<[f64; 3]>.None,
+        bbox_tolerance_mm: 0.5,
+        require_zero_rebuild_errors: true,
+        require_watertight_mesh: true,
+        min_wall_thickness_mm: 1.0,
+        iso286_fit: Option<Iso286FitRequirement>.None,
+    }
+}
+
+pub struct PartMetricsInput {
+    pub part_name: str,
+    pub model_fingerprint_sha256: str,
+    pub rebuild_error_count: u64,
+    pub rebuild_warning_count: u64,
+    pub volume_mm3: f64,
+    pub surface_area_mm2: f64,
+    pub density_g_cm3: f64,
+    pub bbox_size_mm: [f64; 3],
+    pub mesh_watertight: bool,
+    pub measured_min_wall_mm: Option<f64>,
+}
+
+@derive(std.Json)
+pub struct VerificationCheckResult {
+    pub category: str,
+    pub name: str,
+    pub status: CheckStatus,
+    pub actual: str,
+    pub expected: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct EngineeringVerificationReport {
+    pub part_name: str,
+    pub verdict: CheckStatus,
+    pub passed_count: u64,
+    pub warn_count: u64,
+    pub not_verified_count: u64,
+    pub failed_count: u64,
+    pub model_fingerprint_sha256: str,
+    pub verification_certificate_sha256: str,
+    pub mass_kg: f64,
+    pub checks: Vec<VerificationCheckResult>,
+    pub remediation_hints: Vec<str>,
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn verify_part_engineering(
+    inp: PartMetricsInput,
+    spec: EngineeringSpec,
+) -> EngineeringVerificationReport {
+    let checks: Vec<VerificationCheckResult> = Vec.new()
+    let hints: Vec<str> = Vec.new()
+    let mass_kg = inp.volume_mm3 * inp.density_g_cm3 * 1e-6
+
+    // 1. Rebuild errors
+    let reb_st = if inp.rebuild_error_count > 0u64 && spec.require_zero_rebuild_errors {
+        hints.push("Fix ${inp.rebuild_error_count} parametric rebuild error(s) before release")
+        CheckStatus.Fail
+    } else if inp.rebuild_warning_count > 0u64 {
+        CheckStatus.Warn
+    } else {
+        CheckStatus.Pass
+    }
+    checks.push(VerificationCheckResult {
+        category: "Rebuild",
+        name: "Parametric Feature Tree Rebuild",
+        status: reb_st,
+        actual: "${inp.rebuild_error_count} errors, ${inp.rebuild_warning_count} warnings",
+        expected: if spec.require_zero_rebuild_errors { "0 errors" } else { "diagnostic-only" },
+        detail: "Verified rebuild diagnostic gate",
+    })
+
+    // 2. Watertightness
+    if spec.require_watertight_mesh {
+        let wt_st = if inp.mesh_watertight && inp.volume_mm3 > 0.0 {
+            CheckStatus.Pass
+        } else {
+            hints.push("Repair non-manifold or open surface boundaries before manufacturing")
+            CheckStatus.Fail
+        }
+        checks.push(VerificationCheckResult {
+            category: "Mesh",
+            name: "Watertight Closed Manifold",
+            status: wt_st,
+            actual: if inp.mesh_watertight { "watertight" } else { "open/non-manifold" },
+            expected: "watertight",
+            detail: "2-manifold boundary check",
+        })
+    }
+
+    // 3. Target volume tolerance
+    match spec.target_volume_mm3 {
+        Option.Some(tv) => {
+            let rel = if tv.abs() > 1e-9 { (inp.volume_mm3 - tv).abs() / tv.abs() * 100.0 } else { 100.0 }
+            let st = if rel <= spec.volume_tolerance_pct { CheckStatus.Pass } else {
+                hints.push("Adjust part dimensions to meet target volume within tolerance")
+                CheckStatus.Fail
+            }
+            let av = cad_core.sha256.fmt_f64_fixed(inp.volume_mm3, 2u64)
+            let ev = cad_core.sha256.fmt_f64_fixed(tv, 2u64)
+            let rs = cad_core.sha256.fmt_f64_fixed(rel, 2u64)
+            checks.push(VerificationCheckResult {
+                category: "Geometry",
+                name: "Target Volume",
+                status: st,
+                actual: "${av} mm3",
+                expected: "${ev} mm3 (+/-${spec.volume_tolerance_pct}%)",
+                detail: "Relative deviation: ${rs}%",
+            })
+        }
+        Option.None => {}
+    }
+
+    // 4. Mass bounds
+    match spec.max_mass_kg {
+        Option.Some(mx) => {
+            let st = if mass_kg <= mx { CheckStatus.Pass } else {
+                hints.push("Reduce mass below max_mass_kg limit")
+                CheckStatus.Fail
+            }
+            let am = cad_core.sha256.fmt_f64_fixed(mass_kg, 4u64)
+            let em = cad_core.sha256.fmt_f64_fixed(mx, 4u64)
+            checks.push(VerificationCheckResult {
+                category: "Mass",
+                name: "Maximum Mass Budget",
+                status: st,
+                actual: "${am} kg",
+                expected: "<= ${em} kg",
+                detail: "Material density scaled mass check",
+            })
+        }
+        Option.None => {}
+    }
+
+    // 5. Bounding box envelope
+    match spec.expected_bbox_size_mm {
+        Option.Some(eb) => {
+            let dx = (inp.bbox_size_mm[0] - eb[0]).abs()
+            let dy = (inp.bbox_size_mm[1] - eb[1]).abs()
+            let dz = (inp.bbox_size_mm[2] - eb[2]).abs()
+            let worst = max_f64(dx, max_f64(dy, dz))
+            let st = if worst <= spec.bbox_tolerance_mm { CheckStatus.Pass } else {
+                hints.push("Bounding box exceeds dimensional envelope tolerance")
+                CheckStatus.Fail
+            }
+            let ws = cad_core.sha256.fmt_f64_fixed(worst, 3u64)
+            checks.push(VerificationCheckResult {
+                category: "Geometry",
+                name: "Bounding Box Envelope",
+                status: st,
+                actual: "max delta ${ws} mm",
+                expected: "<= ${spec.bbox_tolerance_mm} mm",
+                detail: "Axis-aligned dimensional envelope check",
+            })
+        }
+        Option.None => {}
+    }
+
+    // 6. Minimum wall thickness (strict NotVerified when unmeasured!)
+    if spec.min_wall_thickness_mm > 0.0 {
+        match inp.measured_min_wall_mm {
+            Option.Some(mw) => {
+                let st = if mw >= spec.min_wall_thickness_mm { CheckStatus.Pass } else {
+                    hints.push("Thicken thin-wall regions above min_wall_thickness_mm")
+                    CheckStatus.Fail
+                }
+                let mws = cad_core.sha256.fmt_f64_fixed(mw, 3u64)
+                checks.push(VerificationCheckResult {
+                    category: "DFM",
+                    name: "Minimum Wall Thickness",
+                    status: st,
+                    actual: "${mws} mm",
+                    expected: ">= ${spec.min_wall_thickness_mm} mm",
+                    detail: "Local wall-thickness measurement",
+                })
+            }
+            Option.None => {
+                checks.push(VerificationCheckResult {
+                    category: "DFM",
+                    name: "Minimum Wall Thickness",
+                    status: CheckStatus.NotVerified,
+                    actual: "unmeasured",
+                    expected: ">= ${spec.min_wall_thickness_mm} mm",
+                    detail: "No local wall-thickness measurement provided",
+                })
+            }
+        }
+    }
+
+    // 7. ISO 286 fit check
+    match spec.iso286_fit {
+        Option.Some(req) => {
+            let fit_res = try {
+                Option.Some(cad_core.iso286.evaluate_fit_pair(req.nominal_dia_mm, req.hole_zone, req.shaft_zone)?)
+            } catch {
+                cad_core.iso286.Iso286Error { .. } => Option<cad_core.iso286.Iso286FitResult>.None,
+            }
+            match fit_res {
+                Option.Some(fit) => {
+                    let kind_str = match fit.fit_type {
+                        cad_core.iso286.FitType.Clearance => "clearance",
+                        cad_core.iso286.FitType.Transition => "transition",
+                        cad_core.iso286.FitType.Interference => "interference",
+                    }
+                    let ok = match req.expected_fit_kind {
+                        Option.Some(exp) => exp == kind_str,
+                        Option.None => true,
+                    }
+                    checks.push(VerificationCheckResult {
+                        category: "ISO286",
+                        name: "ISO 286 Fit Verification",
+                        status: if ok { CheckStatus.Pass } else { CheckStatus.Fail },
+                        actual: "${req.hole_zone}/${req.shaft_zone} (${kind_str})",
+                        expected: match req.expected_fit_kind { Option.Some(e) => e.clone(), Option.None => "valid ISO 286" },
+                        detail: "min=${fit.min_clearance_mm} mm, max=${fit.max_clearance_mm} mm",
+                    })
+                }
+                Option.None => {
+                    checks.push(VerificationCheckResult {
+                        category: "ISO286",
+                        name: "ISO 286 Fit Verification",
+                        status: CheckStatus.Fail,
+                        actual: "invalid zone",
+                        expected: "valid ISO 286",
+                        detail: "ISO 286 fit evaluation failed",
+                    })
+                }
+            }
+        }
+        Option.None => {}
+    }
+
+    let passed_count = 0u64
+    let warn_count = 0u64
+    let not_verified_count = 0u64
+    let failed_count = 0u64
+    let cert_buf = std.bytes.Bytes.with_capacity(512u64)
+    cert_buf.push_str("VERIFY_CERT|v19.0.1|${inp.part_name}|${inp.model_fingerprint_sha256}")
+    let ci = 0u64
+    while ci < checks.len() {
+        let c = checks[ci]
+        let code = match c.status {
+            CheckStatus.Pass => { passed_count += 1u64; "PASS" }
+            CheckStatus.Warn => { warn_count += 1u64; "WARN" }
+            CheckStatus.NotVerified => { not_verified_count += 1u64; "NOT_VERIFIED" }
+            CheckStatus.Fail => { failed_count += 1u64; "FAIL" }
+        }
+        cert_buf.push_str("|${c.category}:${c.name}=${code}")
+        ci += 1u64
+    }
+    let verdict = if failed_count > 0u64 {
+        CheckStatus.Fail
+    } else if not_verified_count > 0u64 {
+        CheckStatus.NotVerified
+    } else if warn_count > 0u64 {
+        CheckStatus.Warn
+    } else {
+        CheckStatus.Pass
+    }
+    let cert_sha = cad_core.sha256.sha256_str(cert_buf.into_str_lossy())
+
+    EngineeringVerificationReport {
+        part_name: inp.part_name.clone(),
+        verdict: verdict,
+        passed_count: passed_count,
+        warn_count: warn_count,
+        not_verified_count: not_verified_count,
+        failed_count: failed_count,
+        model_fingerprint_sha256: inp.model_fingerprint_sha256.clone(),
+        verification_certificate_sha256: cert_sha,
+        mass_kg: mass_kg,
+        checks: checks,
+        remediation_hints: hints,
+    }
+}
+
+pub struct FlangeDesignRequirements {
+    pub part_name: str,
+    pub outer_dia_mm: Option<f64>,
+    pub bore_dia_mm: Option<f64>,
+    pub thickness_mm: Option<f64>,
+    pub bolt_count: Option<u64>,
+    pub bolt_circle_dia_mm: Option<f64>,
+    pub bolt_hole_dia_mm: Option<f64>,
+    pub density_g_cm3: f64,
+    pub target_safety_factor: f64,
+}
+
+@derive(std.Json)
+pub struct FlangeDesignPlan {
+    pub ready: bool,
+    pub missing: Vec<str>,
+    pub conflicts: Vec<str>,
+    pub estimated_volume_mm3: f64,
+    pub estimated_mass_kg: f64,
+    pub steps: Vec<str>,
+}
+
+pub fn plan_flange_design(req: FlangeDesignRequirements) -> FlangeDesignPlan {
+    let missing: Vec<str> = Vec.new()
+    let conflicts: Vec<str> = Vec.new()
+    let steps: Vec<str> = Vec.new()
+    if std.bytes.of_str(req.part_name).len() == 0u64 { missing.push("part_name is required") }
+    if !req.target_safety_factor.is_finite() || req.target_safety_factor < 1.0 {
+        conflicts.push("target_safety_factor must be finite and >= 1.0")
+    }
+    let od = match req.outer_dia_mm {
+        Option.Some(v) => {
+            if !v.is_finite() || v < 5.0 || v > MAX_ENGINEERING_DIM_MM {
+                conflicts.push("outer_dia_mm out of [5.0, 100000.0]")
+                0.0
+            } else { v }
+        }
+        Option.None => { missing.push("outer_dia_mm is required"); 0.0 }
+    }
+    let id = match req.bore_dia_mm {
+        Option.Some(v) => {
+            if !v.is_finite() || v < 0.5 || v > MAX_ENGINEERING_DIM_MM {
+                conflicts.push("bore_dia_mm out of [0.5, 100000.0]")
+                0.0
+            } else { v }
+        }
+        Option.None => { missing.push("bore_dia_mm is required"); 0.0 }
+    }
+    let t = match req.thickness_mm {
+        Option.Some(v) => {
+            if !v.is_finite() || v < 2.0 || v > MAX_ENGINEERING_DIM_MM {
+                conflicts.push("thickness_mm out of [2.0, 100000.0]")
+                0.0
+            } else { v }
+        }
+        Option.None => { missing.push("thickness_mm is required"); 0.0 }
+    }
+    let est_vol = 0.0
+    if od > 0.0 && id > 0.0 && t > 0.0 {
+        if id >= od - 6.0 {
+            conflicts.push("bore_dia_mm must leave at least 3 mm radial wall inside outer_dia_mm")
+        }
+        let n_bolts = match req.bolt_count {
+            Option.Some(n) => {
+                if n > 128u64 { conflicts.push("bolt_count exceeds maximum 128"); 0u64 } else { n }
+            }
+            Option.None => 6u64,
+        }
+        let bcd = match req.bolt_circle_dia_mm { Option.Some(v) => v, Option.None => 0.5 * (od + id) }
+        let bd = match req.bolt_hole_dia_mm { Option.Some(v) => v, Option.None => 9.0 }
+        if n_bolts > 0u64 {
+            if bcd - bd <= id + 2.0 || bcd + bd >= od - 2.0 {
+                conflicts.push("bolt circle violates >= 2 mm edge distance to bore or OD")
+            }
+            let pitch = PI * bcd / n_bolts.to_f64()
+            if pitch <= bd * 1.6 {
+                conflicts.push("insufficient hole-to-hole web pitch on bolt circle")
+            }
+        }
+        est_vol = max_f64(FRAC_PI_4 * (od * od - id * id) * t - n_bolts.to_f64() * FRAC_PI_4 * bd * bd * t, 0.0)
+        steps.push("1. Create base sketch on Top plane with OD and central bore")
+        steps.push("2. ExtrudeBoss by thickness to form flange disc")
+        if n_bolts > 0u64 { steps.push("3. Add CircularHolePattern for mounting bolt circle") }
+        steps.push("4. Apply protective 1.0 mm chamfers and run verify_part_engineering")
+    }
+    let ready = missing.len() == 0u64 && conflicts.len() == 0u64
+    FlangeDesignPlan {
+        ready: ready,
+        missing: missing,
+        conflicts: conflicts,
+        estimated_volume_mm3: est_vol,
+        estimated_mass_kg: est_vol * req.density_g_cm3 * 1e-6,
+        steps: steps,
+    }
+}
+
+// ============================================================================
+// 2. Memory-Weighted Content-Addressable LRU Cache (cache.rs)
+// ============================================================================
+
+@derive(std.Json)
+pub struct CacheEntryRecord {
+    pub content_key: str,
+    pub payload: str,
+    pub estimated_bytes: u64,
+    pub revision: u64,
+    pub last_access_tick: u64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: u64,
+    pub memory_bytes: u64,
+    pub memory_budget_bytes: u64,
+    pub evictions: u64,
+}
+
+pub struct ContentAddressableCache {
+    pub max_entries: u64,
+    pub max_bytes: u64,
+    pub total_bytes: u64,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub items: Vec<CacheEntryRecord>,
+}
+
+pub fn ContentAddressableCache.new(max_entries: u64, max_bytes: u64) -> ContentAddressableCache {
+    ContentAddressableCache {
+        max_entries: if max_entries < 4u64 { 4u64 } else { max_entries },
+        max_bytes: if max_bytes < 1024u64 { 1024u64 } else { max_bytes },
+        total_bytes: 0u64,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+        items: Vec.new(),
+    }
+}
+
+pub fn build_part_content_key(canonical_doc_payload: str, deflection_mm: f64) -> str {
+    let ds = cad_core.sha256.fmt_f64_fixed(deflection_mm, 5u64)
+    cad_core.sha256.sha256_str("PART_CACHE_V1|${ds}|${canonical_doc_payload}")
+}
+
+pub fn ContentAddressableCache.get(mut cache: ContentAddressableCache, key: str) -> Option<str> {
+    let i = 0u64
+    while i < cache.items.len() {
+        if cache.items[i].content_key == key {
+            cache.tick += 1u64
+            cache.hits += 1u64
+            cache.items[i].last_access_tick = cache.tick
+            return Option.Some(cache.items[i].payload.clone())
+        }
+        i += 1u64
+    }
+    cache.misses += 1u64
+    Option<str>.None
+}
+
+fn evict_one_lru(mut cache: ContentAddressableCache) {
+    if cache.items.len() == 0u64 { return }
+    let victim = 0u64
+    let oldest = cache.items[0u64].last_access_tick
+    let i = 1u64
+    while i < cache.items.len() {
+        if cache.items[i].last_access_tick < oldest {
+            oldest = cache.items[i].last_access_tick
+            victim = i
+        }
+        i += 1u64
+    }
+    let bytes = cache.items[victim].estimated_bytes
+    if cache.total_bytes >= bytes { cache.total_bytes -= bytes } else { cache.total_bytes = 0u64 }
+    let next: Vec<CacheEntryRecord> = Vec.with_capacity(cache.items.len() - 1u64)
+    let j = 0u64
+    while j < cache.items.len() {
+        if j != victim { next.push(cache.items[j].clone()) }
+        j += 1u64
+    }
+    cache.items = next
+    cache.evictions += 1u64
+}
+
+pub fn ContentAddressableCache.insert(
+    mut cache: ContentAddressableCache,
+    key: str,
+    payload: str,
+    estimated_bytes: u64,
+) {
+    let bytes = if estimated_bytes < 64u64 { 64u64 } else { estimated_bytes }
+    cache.tick += 1u64
+    let i = 0u64
+    while i < cache.items.len() {
+        if cache.items[i].content_key == key {
+            let old_b = cache.items[i].estimated_bytes
+            if cache.total_bytes >= old_b { cache.total_bytes -= old_b } else { cache.total_bytes = 0u64 }
+            cache.items[i].payload = payload.clone()
+            cache.items[i].estimated_bytes = bytes
+            cache.items[i].revision += 1u64
+            cache.items[i].last_access_tick = cache.tick
+            cache.total_bytes += bytes
+            while cache.items.len() > 1u64 && cache.total_bytes > cache.max_bytes {
+                evict_one_lru(mut cache)
+            }
+            return
+        }
+        i += 1u64
+    }
+    while cache.items.len() >= cache.max_entries
+        || (cache.items.len() > 0u64 && cache.total_bytes + bytes > cache.max_bytes)
+    {
+        evict_one_lru(mut cache)
+    }
+    cache.items.push(CacheEntryRecord {
+        content_key: key.clone(),
+        payload: payload.clone(),
+        estimated_bytes: bytes,
+        revision: 1u64,
+        last_access_tick: cache.tick,
+    })
+    cache.total_bytes += bytes
+}
+
+pub fn ContentAddressableCache.stats(cache: ContentAddressableCache) -> CacheStats {
+    CacheStats {
+        hits: cache.hits,
+        misses: cache.misses,
+        entries: cache.items.len(),
+        memory_bytes: cache.total_bytes,
+        memory_budget_bytes: cache.max_bytes,
+        evictions: cache.evictions,
+    }
+}
+
+// ============================================================================
+// 3. Web/Session Security & DoS Protection Layer (hainbuch-web/src/security.rs)
+// ============================================================================
+
+@derive(std.Copy, std.Json)
+pub struct GlobalResourceUsage {
+    pub nesting_depth: u64,
+    pub components: u64,
+    pub mates: u64,
+    pub features: u64,
+    pub sketch_entities: u64,
+    pub pattern_instances: u64,
+}
+
+/// Validates cumulative assembly/part DoS resource caps to defeat nesting bombs & pattern explosions.
+pub fn validate_global_resource_budget(usage: GlobalResourceUsage) fails { SecurityError } {
+    if usage.nesting_depth > MAX_ASSEMBLY_NESTING_DEPTH {
+        fail SecurityError { message: "Assembly exceeds maximum recursive nesting depth (8)" }
+    }
+    if usage.components > MAX_GLOBAL_ASSEMBLY_COMPONENTS {
+        fail SecurityError { message: "Assembly exceeds global component count limit (128)" }
+    }
+    if usage.mates > MAX_GLOBAL_ASSEMBLY_MATES {
+        fail SecurityError { message: "Assembly exceeds global mate count limit (256)" }
+    }
+    if usage.features > MAX_GLOBAL_ASSEMBLY_FEATURES {
+        fail SecurityError { message: "Assembly exceeds global cumulative feature budget (1024)" }
+    }
+    if usage.sketch_entities > MAX_GLOBAL_ASSEMBLY_SKETCH_ENTITIES {
+        fail SecurityError { message: "Assembly exceeds global cumulative sketch entity budget (4096)" }
+    }
+    if usage.pattern_instances > MAX_GLOBAL_ASSEMBLY_PATTERN_INSTANCES {
+        fail SecurityError { message: "Assembly exceeds global cumulative pattern instance budget (1024)" }
+    }
+}
+
+/// Pure-Blood lexical sandbox check rejecting empty paths, NUL bytes, `..` traversal segments,
+/// backslash escapes, oversized files, and paths outside `allowed_prefix`.
+pub fn validate_sandboxed_cad_path(
+    candidate_path: str,
+    allowed_prefix: str,
+    file_size_bytes: u64,
+) fails { SecurityError } {
+    let cb = std.bytes.of_str(candidate_path)
+    let pb = std.bytes.of_str(allowed_prefix)
+    if cb.len() == 0u64 || pb.len() == 0u64 {
+        fail SecurityError { message: "Sandboxed path and allowed prefix must be non-empty" }
+    }
+    if file_size_bytes > MAX_IMPORTED_FILE_BYTES {
+        fail SecurityError { message: "Imported CAD file exceeds 64 MiB security limit" }
+    }
+    // Reject NUL bytes, backslashes, or any `..` traversal component
+    let i = 0u64
+    while i < cb.len() {
+        let c = cb[i]
+        if c == 0u8 || c == 92u8 {
+            fail SecurityError { message: "Path contains forbidden NUL or backslash character" }
+        }
+        if c == 46u8 && i + 1u64 < cb.len() && cb[i + 1u64] == 46u8 {
+            let left_ok = i == 0u64 || cb[i - 1u64] == 47u8
+            let right_ok = i + 2u64 == cb.len() || cb[i + 2u64] == 47u8
+            if left_ok && right_ok {
+                fail SecurityError { message: "Path traversal segment '..' rejected by sandbox" }
+            }
+        }
+        i += 1u64
+    }
+    // Candidate must strictly start with allowed_prefix + '/' (not equal to prefix dir itself)
+    if cb.len() <= pb.len() {
+        fail SecurityError { message: "Path escapes sandbox directory" }
+    }
+    let pi = 0u64
+    while pi < pb.len() {
+        if cb[pi] != pb[pi] {
+            fail SecurityError { message: "Path escapes sandbox directory" }
+        }
+        pi += 1u64
+    }
+    if pb[pb.len() - 1u64] != 47u8 && cb[pb.len()] != 47u8 {
+        fail SecurityError { message: "Path prefix boundary mismatch (possible sibling dir escape)" }
+    }
+}

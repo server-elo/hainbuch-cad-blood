@@ -1,0 +1,389 @@
+namespace cad_core.batch4c_tests
+
+// Parity test suite for Batch 4C:
+// 1. CAM tool library, swept-cylinder fixture collision, Fanuc/Siemens 840D/Heidenhain postprocessors & syntax validation
+// 2. Drawing STEP AP242 strict PMI binding verification, ISO-8601 leap-year dates & tamper-evident approval hash chain
+// 3. Optimizer ISO 1940-1 balance-hole sizing, uncertainty-aware Pareto frontier & golden-section tradeoff solver
+// 4. Verification gate + certificate SHA-256, flange planner, content-addressable LRU cache & security sandbox/DoS caps
+
+test "cam_postprocessors_fixture_collision_and_dialect_guards" {
+    let tools = cad_core.cam.default_tool_library(cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    assert tools.len() == 5u64
+    assert tools[0u64].rpm >= 400u32 && tools[0u64].feed_mm_min > 500.0
+
+    let moves: Vec<cad_core.cam.CamMove3D> = Vec.new()
+    moves.push(cad_core.cam.CamMove3D { from_mm: [0.0, 0.0, 50.0], to_mm: [10.0, 10.0, 50.0], rapid: true, tool_number: 2u32 })
+    moves.push(cad_core.cam.CamMove3D { from_mm: [10.0, 10.0, 50.0], to_mm: [40.0, 10.0, 10.0], rapid: false, tool_number: 2u32 })
+
+    // Verify all 3 postprocessor dialects pass clean dialect + syntax checks
+    let g_fanuc = cad_core.cam.postprocess_moves_to_nc("CHUCK1", cad_core.cam.PostProcessor.IsoFanuc, tools[1u64], moves, [-50.0, -50.0, -20.0], [50.0, 50.0, 20.0])
+    let no_fixtures: Vec<cad_core.cam.FixtureBox> = Vec.new()
+    let r_fanuc = cad_core.cam.validate_cam_program_safety(g_fanuc, cad_core.cam.PostProcessor.IsoFanuc, moves, tools, cad_core.cam.MachineEnvelope.default(), no_fixtures)
+    assert r_fanuc.envelope_checks_passed
+    assert r_fanuc.nc_syntax_verified_blocks == 2u64
+
+    let g_siem = cad_core.cam.postprocess_moves_to_nc("CHUCK1", cad_core.cam.PostProcessor.Siemens840D, tools[1u64], moves, [-50.0, -50.0, -20.0], [50.0, 50.0, 20.0])
+    let w_siem = cad_core.cam.validate_postprocessor_output(g_siem, cad_core.cam.PostProcessor.Siemens840D)
+    assert w_siem.len() == 0u64
+
+    let g_hh = cad_core.cam.postprocess_moves_to_nc("CHUCK1", cad_core.cam.PostProcessor.HeidenhainTnc, tools[1u64], moves, [-50.0, -50.0, -20.0], [50.0, 50.0, 20.0])
+    let w_hh = cad_core.cam.validate_postprocessor_output(g_hh, cad_core.cam.PostProcessor.HeidenhainTnc)
+    assert w_hh.len() == 0u64
+
+    // Cross-dialect leakage caught: Fanuc G83 inside Siemens 840D
+    let bad_siem = "; NICHT MASCHINENGEPRUEFT\nG54\nG83 Z-10 R2 Q3 F100\nM30\n"
+    let bad_w = cad_core.cam.validate_postprocessor_output(bad_siem, cad_core.cam.PostProcessor.Siemens840D)
+    assert bad_w.len() == 1u64
+
+    // Swept-cylinder fixture collision detection catches clamping jaw directly in tool path
+    let fixtures: Vec<cad_core.cam.FixtureBox> = Vec.new()
+    fixtures.push(cad_core.cam.FixtureBox { name: "Spannbacke_1", min_cad: [20.0, 5.0, 15.0], max_cad: [30.0, 20.0, 35.0] })
+    let r_coll = cad_core.cam.validate_cam_program_safety(g_fanuc, cad_core.cam.PostProcessor.IsoFanuc, moves, tools, cad_core.cam.MachineEnvelope.default(), fixtures)
+    assert !r_coll.envelope_checks_passed
+    assert r_coll.fixture_collisions.len() >= 1u64
+}
+
+test "drawing_step_pmi_strict_verification_and_approval_chain" {
+    assert cad_core.drawing_pmi.is_valid_iso_date("2024-02-29")
+    assert !cad_core.drawing_pmi.is_valid_iso_date("2025-02-29")
+    assert !cad_core.drawing_pmi.is_valid_iso_date("2026-13-01")
+
+    // Build 2 faces: F#1 planar top face, F#2 cylindrical bore
+    let faces: Vec<cad_core.drawing_pmi.PmiFaceInfo> = Vec.new()
+    faces.push(cad_core.drawing_pmi.PmiFaceInfo {
+        id: 1u32,
+        surface_kind: cad_core.drawing_pmi.SurfaceKind.Plane,
+        is_planar: true,
+        is_cylindrical: false,
+        is_internal: false,
+        radius_mm: 0.0,
+        area_mm2: 2000.0,
+        centroid: [0.0, 50.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    })
+    faces.push(cad_core.drawing_pmi.PmiFaceInfo {
+        id: 2u32,
+        surface_kind: cad_core.drawing_pmi.SurfaceKind.Cylinder,
+        is_planar: false,
+        is_cylindrical: true,
+        is_internal: true,
+        radius_mm: 20.0,
+        area_mm2: 3141.59,
+        centroid: [0.0, 25.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    })
+
+    // Strict mode MUST reject bare numeric face_id without TNP/signature AND incompatible Flatness on Cylinder!
+    let sig_plane = cad_core.export_3mf_diff.FaceGeoSignature {
+        is_planar: true,
+        is_cylindrical: false,
+        radius_mm: 0.0,
+        surface_type: Option.Some(cad_core.tnp.SurfaceKind.Plane),
+        area_mm2: Option.Some(2000.0),
+        is_internal: Option.Some(false),
+        centroid: [0.0, 50.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        adjacency_hash: 0u64,
+    }
+    let sig_cyl = cad_core.export_3mf_diff.FaceGeoSignature {
+        is_planar: false,
+        is_cylindrical: true,
+        radius_mm: 20.0,
+        surface_type: Option.Some(cad_core.tnp.SurfaceKind.Cylinder),
+        area_mm2: Option.Some(3141.59),
+        is_internal: Option.Some(true),
+        centroid: [0.0, 25.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        adjacency_hash: 0u64,
+    }
+    let datums: Vec<cad_core.drawing_pmi.DatumTagSpec> = Vec.new()
+    datums.push(cad_core.drawing_pmi.DatumTagSpec {
+        letter: "A",
+        tnp_face_key: Option<cad_core.tnp.TnpFaceKey>.None,
+        target_face_id: Option.Some(1u32),
+        target_face_signature: Option.Some(sig_plane),
+    })
+    let gdts: Vec<cad_core.drawing_pmi.GdtCalloutSpec> = Vec.new()
+    gdts.push(cad_core.drawing_pmi.GdtCalloutSpec {
+        symbol: cad_core.drawing_pmi.GdtSymbol.Cylindricity,
+        tolerance_mm: 0.005,
+        datum: "A",
+        note: "Spannbohrung",
+        tnp_face_key: Option<cad_core.tnp.TnpFaceKey>.None,
+        target_face_id: Option.Some(2u32),
+        target_face_signature: Option.Some(sig_cyl.clone()),
+    })
+    let ok_rep = cad_core.drawing_pmi.verify_step_ap242_pmi_bindings(
+        faces, datums, gdts, Option<cad_core.tnp.TnpRegistry>.None, 100.0, true,
+    )
+    assert ok_rep.passed
+    assert ok_rep.bound_datum_count == 1u64
+    assert ok_rep.bound_gdt_count == 1u64
+    assert ok_rep.unbound_count == 0u64
+
+    // Now add an illegal Flatness callout on cylindrical face F#2 -> strict mode MUST fail!
+    gdts.push(cad_core.drawing_pmi.GdtCalloutSpec {
+        symbol: cad_core.drawing_pmi.GdtSymbol.Flatness,
+        tolerance_mm: 0.01,
+        datum: "",
+        note: "BadFlatOnCyl",
+        tnp_face_key: Option<cad_core.tnp.TnpFaceKey>.None,
+        target_face_id: Option.Some(2u32),
+        target_face_signature: Option.Some(sig_cyl.clone()),
+    })
+    let bad_rep = cad_core.drawing_pmi.verify_step_ap242_pmi_bindings(
+        faces, datums, gdts, Option<cad_core.tnp.TnpRegistry>.None, 100.0, true,
+    )
+    assert !bad_rep.passed
+    assert bad_rep.unbound_count == 1u64
+
+    // Manufacturing approval & tamper-evident SHA-256 hash chain
+    let rec = cad_core.drawing_pmi.DrawingApprovalRecord {
+        title: "TOPlus Mini 65 Grundkoerper",
+        part_number: "HB-65-100",
+        revision: "A",
+        general_tolerance: "ISO 2768-mK",
+        surface_finish: "Ra 1.6",
+        sheet_size: cad_core.drawing_pmi.SheetSize.A3,
+        orientation: cad_core.drawing_pmi.SheetOrientation.Landscape,
+        approval: Option<cad_core.drawing_pmi.DrawingSignOff>.None,
+        revision_history: Vec.new(),
+    }
+    let model_fp = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    let approved_ok = try {
+        cad_core.drawing_pmi.approve_for_manufacturing(
+            mut rec,
+            cad_core.drawing_pmi.ApprovalRequest {
+                approver: "M. Mueller",
+                date_iso: "2026-12-23",
+                note: "Erste Serienfreigabe",
+                model_fingerprint: model_fp.clone(),
+                checklist: cad_core.drawing_pmi.DrawingApprovalChecklist {
+                    dimensions_verified: true,
+                    tolerances_verified: true,
+                    material_verified: true,
+                },
+            },
+        )?
+        true
+    } catch {
+        cad_core.drawing_pmi.DrawingApprovalError { .. } => false,
+    }
+    assert approved_ok
+    assert cad_core.drawing_pmi.verify_revision_history_chain(rec)
+    let inv_none = cad_core.drawing_pmi.approval_invalidation_reason(rec, model_fp)
+    assert match inv_none { Option.None => true, Option.Some(_) => false }
+    // Mutating model fingerprint MUST invalidate approval!
+    let inv_some = cad_core.drawing_pmi.approval_invalidation_reason(rec, "ffffffffffffffff0000000000000000")
+    assert match inv_some { Option.Some(_) => true, Option.None => false }
+}
+
+test "optimizer_iso1940_pareto_and_verify_cache_security" {
+    // 1. ISO 1940-1 balance hole sizing reduces G_stat below G2.5 at 6000 rpm
+    let sol = try {
+        Option.Some(cad_core.optimizer.solve_iso1940_balance_hole(
+            3200.0,
+            7.85,
+            60.0,
+            80.0,
+            0.035,
+            0.015,
+            cad_core.optimizer.AutoBalanceConfig.default(),
+        )?)
+    } catch {
+        cad_core.optimizer.OptimizerError { .. } => Option<cad_core.optimizer.BalanceHoleSolution>.None,
+    }
+    let hole = match sol { Option.Some(v) => v, Option.None => { assert false; return } }
+    assert hole.meets_target
+    assert hole.residual_g_mm_s <= 2.5 + 1e-6
+    assert hole.diameter_mm >= 2.0 && hole.depth_mm >= 1.0
+
+    // 2. Uncertainty-aware Pareto frontier & Golden-Section optimization
+    let cands: Vec<cad_core.optimizer.DesignCandidate> = Vec.new()
+    cands.push(cad_core.optimizer.DesignCandidate {
+        id: "A_best", mass_kg: 2.0, mass_sigma_kg: 0.02, max_stress_mpa: 120.0, stress_sigma_mpa: 2.0,
+        runout_um: 1.5, runout_sigma_um: 0.1, windage_loss_w: 30.0, feasible: true,
+    })
+    cands.push(cad_core.optimizer.DesignCandidate {
+        id: "B_dominated", mass_kg: 2.5, mass_sigma_kg: 0.02, max_stress_mpa: 180.0, stress_sigma_mpa: 2.0,
+        runout_um: 3.0, runout_sigma_um: 0.1, windage_loss_w: 50.0, feasible: true,
+    })
+    cands.push(cad_core.optimizer.DesignCandidate {
+        id: "C_light_tradeoff", mass_kg: 1.4, mass_sigma_kg: 0.02, max_stress_mpa: 210.0, stress_sigma_mpa: 2.0,
+        runout_um: 2.2, runout_sigma_um: 0.1, windage_loss_w: 25.0, feasible: true,
+    })
+    let front = cad_core.optimizer.select_pareto_frontier(cands, 1.96)
+    assert front.len() == 2u64
+    assert front[0u64].id == "A_best" && front[1u64].id == "C_light_tradeoff"
+
+    // Minimize f(x) = x + 16/x on [1, 10] -> exact optimum at x = 4.0, f = 8.0
+    let gs = cad_core.optimizer.golden_section_minimize_tradeoff(1.0, 10.0, 1.0, 16.0, 0.0, 0.0, 1e-7)
+    assert (gs.x_opt - 4.0).abs() < 1e-5
+    assert (gs.f_opt - 8.0).abs() < 1e-5
+
+    // 3. Engineering verification gate + Flange Planner + LRU Cache + Security Sandbox
+    let spec = cad_core.verify_security.EngineeringSpec.default()
+    spec.max_mass_kg = Option.Some(5.0)
+    spec.iso286_fit = Option.Some(cad_core.verify_security.Iso286FitRequirement {
+        nominal_dia_mm: 50.0,
+        hole_zone: "H7",
+        shaft_zone: "g6",
+        expected_fit_kind: Option.Some("clearance"),
+    })
+    let vrep = cad_core.verify_security.verify_part_engineering(
+        cad_core.verify_security.PartMetricsInput {
+            part_name: "Spannkopf_65",
+            model_fingerprint_sha256: "0123456789abcdef0123456789abcdef",
+            rebuild_error_count: 0u64,
+            rebuild_warning_count: 0u64,
+            volume_mm3: 400_000.0,
+            surface_area_mm2: 32_000.0,
+            density_g_cm3: 7.85,
+            bbox_size_mm: [110.0, 80.0, 110.0],
+            mesh_watertight: true,
+            measured_min_wall_mm: Option.Some(4.5),
+        },
+        spec,
+    )
+    assert vrep.verdict == cad_core.verify_security.CheckStatus.Pass
+    assert std.bytes.of_str(vrep.verification_certificate_sha256).len() == 64u64
+
+    let plan = cad_core.verify_security.plan_flange_design(cad_core.verify_security.FlangeDesignRequirements {
+        part_name: "Adapterflansch",
+        outer_dia_mm: Option.Some(120.0),
+        bore_dia_mm: Option.Some(40.0),
+        thickness_mm: Option.Some(20.0),
+        bolt_count: Option.Some(6u64),
+        bolt_circle_dia_mm: Option.Some(80.0),
+        bolt_hole_dia_mm: Option.Some(9.0),
+        density_g_cm3: 7.85,
+        target_safety_factor: 2.0,
+    })
+    assert plan.ready && plan.estimated_mass_kg > 1.4 && plan.estimated_mass_kg < 1.6
+
+    // Content-addressable LRU cache eviction under byte budget
+    let cache = cad_core.verify_security.ContentAddressableCache.new(4u64, 1024u64)
+    let k1 = cad_core.verify_security.build_part_content_key("doc1", 0.1)
+    let k2 = cad_core.verify_security.build_part_content_key("doc2", 0.1)
+    cad_core.verify_security.ContentAddressableCache.insert(mut cache, k1, "mesh1", 600u64)
+    cad_core.verify_security.ContentAddressableCache.insert(mut cache, k2, "mesh2", 600u64)
+    let st = cad_core.verify_security.ContentAddressableCache.stats(cache)
+    assert st.evictions == 1u64 && st.entries == 1u64
+
+    // Security sandbox blocks `..` traversal & sibling-prefix escapes
+    let trav_blocked = try {
+        cad_core.verify_security.validate_sandboxed_cad_path("/tmp/import/../etc/passwd", "/tmp/import", 1024u64)?
+        false
+    } catch {
+        cad_core.verify_security.SecurityError { .. } => true,
+    }
+    assert trav_blocked
+    let sibling_blocked = try {
+        cad_core.verify_security.validate_sandboxed_cad_path("/tmp/import2/part.step", "/tmp/import", 1024u64)?
+        false
+    } catch {
+        cad_core.verify_security.SecurityError { .. } => true,
+    }
+    assert sibling_blocked
+    let valid_ok = try {
+        cad_core.verify_security.validate_sandboxed_cad_path("/tmp/import/part.step", "/tmp/import", 1024u64)?
+        true
+    } catch {
+        cad_core.verify_security.SecurityError { .. } => false,
+    }
+    assert valid_ok
+}
+
+test "document_certified_remedy_cycle_guard_and_featureworks" {
+    // 1. PartDocument certified one-click remedy rejects stale hash & enforces FitBound
+    let doc = cad_core.document_featureworks.PartDocument.new("Spannkopf", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let f1 = cad_core.document_featureworks.PartDocument.add_feature(
+        mut doc, "BaseBoss", Vec.new(),
+        cad_core.document_featureworks.FeatureKind.ExtrudeBoss { depth_mm: 40.0, midplane: false },
+    )
+    let p_fl: Vec<u32> = Vec.new()
+    p_fl.push(f1)
+    let edges: Vec<u32> = Vec.new()
+    edges.push(3u32)
+    let f2 = cad_core.document_featureworks.PartDocument.add_feature(
+        mut doc, "EdgeFillet", p_fl,
+        cad_core.document_featureworks.FeatureKind.Fillet { radius_mm: 5.0, radius_end_mm: Option<f64>.None, edge_ids: edges },
+    )
+    let h_before = cad_core.document_featureworks.PartDocument.content_hash(doc)
+    let fit = cad_core.failure.GeometryFit.closed(
+        0.0008,
+        cad_core.failure.FitMeasure.Radius,
+        cad_core.failure.FitBound.AtMost,
+        Option.Some(3u32),
+    )
+    let prov = cad_core.failure.RepairProvenance {
+        doc_hash: h_before,
+        feature_id: f2.to_u64(),
+        parameter_name: "radius_mm",
+        original_value: 5.0,
+        tnp_ref_keys: Vec.new(),
+    }
+    let repaired_ok = try {
+        let _msg = cad_core.document_featureworks.PartDocument.apply_certified_remedy(mut doc, prov, fit)?
+        true
+    } catch {
+        cad_core.document_featureworks.DocumentError { .. } => false,
+    }
+    assert repaired_ok
+    // Re-applying with the OLD provenance hash MUST fail cleanly!
+    let stale_rejected = try {
+        let _msg = cad_core.document_featureworks.PartDocument.apply_certified_remedy(mut doc, prov, fit)?
+        false
+    } catch {
+        cad_core.document_featureworks.DocumentError { .. } => true,
+    }
+    assert stale_rejected
+
+    // 2. Cycle-blocking DAG rebuild preflight catches cyclic features
+    let cdoc = cad_core.document_featureworks.PartDocument.new("Cyclic", cad_core.materials.MaterialKind.Aluminum6061)
+    let p_a: Vec<u32> = Vec.new()
+    p_a.push(2u32)
+    let p_b: Vec<u32> = Vec.new()
+    p_b.push(1u32)
+    let _a = cad_core.document_featureworks.PartDocument.add_feature(
+        mut cdoc, "A", p_a, cad_core.document_featureworks.FeatureKind.ExtrudeBoss { depth_mm: 10.0, midplane: false },
+    )
+    let _b = cad_core.document_featureworks.PartDocument.add_feature(
+        mut cdoc, "B", p_b, cad_core.document_featureworks.FeatureKind.ExtrudeCut { depth_mm: 5.0, through_all: false },
+    )
+    let guard = cad_core.document_featureworks.PartDocument.preflight_rebuild_guard(mut cdoc)
+    assert guard.blocked && guard.stale_geometry_kept && guard.diagnostics.len() >= 1u64
+
+    // 3. FeatureWorks B-Rep recognition detects cylindrical bore & conical bevel chamfer
+    let fw_faces: Vec<cad_core.export_3mf_diff.LiveFaceDescriptor> = Vec.new()
+    fw_faces.push(cad_core.export_3mf_diff.LiveFaceDescriptor {
+        id: 1u32,
+        surface_type: cad_core.tnp.SurfaceKind.Cylinder,
+        is_planar: false,
+        is_cylindrical: true,
+        is_internal: true,
+        radius_mm: 10.0,
+        area_mm2: 1884.955,
+        centroid: [0.0, 15.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        adjacency_hash: 0u64,
+    })
+    fw_faces.push(cad_core.export_3mf_diff.LiveFaceDescriptor {
+        id: 2u32,
+        surface_type: cad_core.tnp.SurfaceKind.Cone,
+        is_planar: false,
+        is_cylindrical: false,
+        is_internal: false,
+        radius_mm: 10.0,
+        area_mm2: 90.0,
+        centroid: [0.0, 30.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+        adjacency_hash: 0u64,
+    })
+    let fw = cad_core.document_featureworks.recognize_brep_features(fw_faces)
+    assert fw.holes.len() == 1u64 && (fw.holes[0u64].diameter_mm - 20.0).abs() < 1e-6
+    assert fw.chamfers.len() == 1u64
+
+    let env = cad_core.document_featureworks.build_live_sync_envelope(1u64, doc, "blood-cli", Option.Some(f2))
+    assert std.bytes.of_str(env.document_hash).len() == 64u64
+}

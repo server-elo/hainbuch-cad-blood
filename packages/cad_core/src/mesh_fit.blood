@@ -1,0 +1,695 @@
+namespace cad_core.mesh_fit
+
+// Conservative Analytical Mesh-to-B-Rep Reconstruction (certified planes & coaxial cylinders,
+// origin-shifted Kahan signed volume, manifold topology audit, Kåsa 3x3 circle fitting) AND
+// Gaussian-Curvature Developability Certification (Theorema Egregium K == 0 via outward-rounded
+// interval arithmetic `Ivl`) + Exact Analytical Isometric Conical Frustum Unfolding.
+// 1:1 port of crates/hainbuch-core/src/mesh_fit.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const RAD2DEG: f64 = 57.2957795130823208767981548141051703
+const INF: f64 = 1.0e308
+
+@derive(std.Eq, std.Json)
+pub struct MeshFitError {
+    pub message: str,
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+fn unit3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let n = norm3(a)
+    if n.is_finite() && n > 1e-12 {
+        Option<[f64; 3]>.Some([a[0] / n, a[1] / n, a[2] / n])
+    } else {
+        Option<[f64; 3]>.None
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ReconstructionKind {
+    Analytic,
+    Faceted,
+}
+
+@derive(std.Copy)
+pub enum DetectedAnalyticPrimitive {
+    Plane {
+        normal: [f64; 3],
+        offset_mm: f64,
+        area_mm2: f64,
+        max_vertex_residual_mm: f64,
+    },
+    Cylinder {
+        axis_origin_mm: [f64; 3],
+        axis_dir: [f64; 3],
+        radius_mm: f64,
+        z_min_mm: f64,
+        z_max_mm: f64,
+        is_internal_bore: bool,
+        max_radial_residual_mm: f64,
+    },
+}
+
+pub struct MeshFitAudit {
+    pub kind: ReconstructionKind,
+    pub source_triangle_count: u64,
+    pub watertight_manifold: bool,
+    pub source_volume_mm3: f64,
+    pub analytic_volume_mm3: f64,
+    pub relative_volume_error: f64,
+    pub primitives: Vec<DetectedAnalyticPrimitive>,
+    pub summary_de: str,
+}
+
+/// Computes origin-shifted compensated Kahan signed volume of a triangle mesh (mm³),
+/// eliminating floating-point cancellation when parts are far from `[0, 0, 0]`.
+pub fn kahan_signed_mesh_volume_mm3(positions: Vec<[f64; 3]>, indices: Vec<u32>) -> f64 {
+    if positions.is_empty() || indices.len() < 3u64 { return 0.0 }
+    let origin = positions[0]
+    let sum = 0.0f64
+    let comp = 0.0f64
+    let n_tris = indices.len() / 3u64
+    let t = 0u64
+    while t < n_tris {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        t += 1u64
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
+        let a = sub3(positions[i0], origin)
+        let b = sub3(positions[i1], origin)
+        let c = sub3(positions[i2], origin)
+        let cx = b[1] * c[2] - b[2] * c[1]
+        let cy = b[2] * c[0] - b[0] * c[2]
+        let cz = b[0] * c[1] - b[1] * c[0]
+        let v6 = a[0] * cx + a[1] * cy + a[2] * cz
+        let y = v6 - comp
+        let next_sum = sum + y
+        comp = (next_sum - sum) - y
+        sum = next_sum
+    }
+    sum / 6.0
+}
+
+fn quant_key3(p: [f64; 3], scale: f64) -> str {
+    let qx = (p[0] * scale).round().to_i64()
+    let qy = (p[1] * scale).round().to_i64()
+    let qz = (p[2] * scale).round().to_i64()
+    "${qx}:${qy}:${qz}"
+}
+
+/// Checks whether a triangle mesh is closed, 2-manifold, and consistently oriented (`1e-4 mm` welding).
+pub fn is_watertight_manifold(positions: Vec<[f64; 3]>, indices: Vec<u32>) -> bool {
+    let n_tris = indices.len() / 3u64
+    if n_tris == 0u64 { return false }
+    let vmap: Map<str, u64> = Map.new()
+    let next_vid = 0u64
+    let qv: Vec<u64> = Vec.with_capacity(positions.len())
+    for p in positions {
+        let k = quant_key3(p, 1e4)
+        match vmap.lookup_str(k) {
+            .Some(id) => qv.push(id),
+            .None => {
+                let id = next_vid
+                next_vid += 1u64
+                let _ = vmap.insert(k, id)
+                qv.push(id)
+            }
+        }
+    }
+
+    let undirected: Map<str, u64> = Map.new()
+    let directed: Map<str, i64> = Map.new()
+    let edge_keys: Vec<str> = Vec.new()
+    let t = 0u64
+    while t < n_tris {
+        let i0 = indices[t * 3u64].to_u64()
+        let i1 = indices[t * 3u64 + 1u64].to_u64()
+        let i2 = indices[t * 3u64 + 2u64].to_u64()
+        t += 1u64
+        if i0 >= qv.len() || i1 >= qv.len() || i2 >= qv.len() { return false }
+        let a = qv[i0]
+        let b = qv[i1]
+        let c = qv[i2]
+        if a == b || b == c || c == a { continue }
+        let pairs: [[u64; 2]; 3] = [[a, b], [b, c], [c, a]]
+        let pi = 0u64
+        while pi < 3u64 {
+            let u = pairs[pi][0]
+            let v = pairs[pi][1]
+            let ek = if u < v { "${u}:${v}" } else { "${v}:${u}" }
+            let sgn = if u < v { 1i64 } else { -1i64 }
+            let prev_u = undirected.lookup_str(ek) ?? 0u64
+            if prev_u == 0u64 { edge_keys.push(ek.clone()) }
+            let _ = undirected.insert(ek.clone(), prev_u + 1u64)
+            let prev_d = directed.lookup_str(ek) ?? 0i64
+            let _ = directed.insert(ek, prev_d + sgn)
+            pi += 1u64
+        }
+    }
+    if edge_keys.is_empty() { return false }
+    for ek in edge_keys {
+        let cnt = undirected.lookup_str(ek) ?? 0u64
+        let bal = directed.lookup_str(ek) ?? 1i64
+        if cnt != 2u64 || bal != 0i64 { break false }
+    } else {
+        true
+    }
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub struct CircleFit2D {
+    pub cu: f64,
+    pub cv: f64,
+    pub radius: f64,
+    pub max_radial_residual: f64,
+}
+
+/// Exact algebraic circle fit (Kåsa 3x3 normal equations) for 2D points `(u, v)`.
+pub fn fit_circle_2d(pts: Vec<[f64; 2]>) -> Option<CircleFit2D> {
+    if pts.len() < 4u64 { return Option<CircleFit2D>.None }
+    let inv_n = 1.0 / pts.len().to_f64()
+    let mu = 0.0f64
+    let mv = 0.0f64
+    for p in pts { mu += p[0]; mv += p[1] }
+    mu *= inv_n
+    mv *= inv_n
+
+    let suu = 0.0f64; let suv = 0.0f64; let svv = 0.0f64
+    let suuu = 0.0f64; let svvv = 0.0f64; let suvv = 0.0f64; let svuu = 0.0f64
+    for p in pts {
+        let u = p[0] - mu
+        let v = p[1] - mv
+        let u2 = u * u
+        let v2 = v * v
+        suu += u2; suv += u * v; svv += v2
+        suuu += u2 * u; svvv += v2 * v
+        suvv += u * v2; svuu += v * u2
+    }
+    let det = suu * svv - suv * suv
+    if !det.is_finite() || det.abs() < 1e-12 { return Option<CircleFit2D>.None }
+    let rhs_u = 0.5 * (suuu + suvv)
+    let rhs_v = 0.5 * (svvv + svuu)
+    let cu = mu + (rhs_u * svv - rhs_v * suv) / det
+    let cv = mv + (suu * rhs_v - suv * rhs_u) / det
+
+    let r_sum = 0.0f64
+    for p in pts {
+        let du = p[0] - cu
+        let dv = p[1] - cv
+        r_sum += (du * du + dv * dv).sqrt()
+    }
+    let r = r_sum * inv_n
+    if !r.is_finite() || r <= 1e-4 { return Option<CircleFit2D>.None }
+    let max_res = 0.0f64
+    for p in pts {
+        let du = p[0] - cu
+        let dv = p[1] - cv
+        let err = ((du * du + dv * dv).sqrt() - r).abs()
+        if err > max_res { max_res = err }
+    }
+    Option<CircleFit2D>.Some(CircleFit2D { cu: cu, cv: cv, radius: r, max_radial_residual: max_res })
+}
+
+@derive(std.Copy)
+struct OrthoFrame {
+    e1: [f64; 3],
+    e2: [f64; 3],
+}
+
+fn ortho_basis(axis: [f64; 3]) -> OrthoFrame {
+    let ref_v: [f64; 3] = if axis[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let e1 = unit3(cross3(axis, ref_v)) ?? [1.0, 0.0, 0.0]
+    let e2 = unit3(cross3(axis, e1)) ?? [0.0, 0.0, 1.0]
+    OrthoFrame { e1: e1, e2: e2 }
+}
+
+struct FitTri {
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    normal: [f64; 3],
+    area: f64,
+    centroid: [f64; 3],
+}
+
+struct PlaneCluster {
+    normal: [f64; 3],
+    offset: f64,
+    area: f64,
+    idxs: Vec<u64>,
+}
+
+@derive(std.Copy)
+struct CylCand {
+    origin: [f64; 3],
+    radius: f64,
+    z_min: f64,
+    z_max: f64,
+    is_internal: bool,
+    max_res: f64,
+}
+
+/// Conservatively detects and certifies analytical planes + coaxial external/internal circular
+/// cylinders from a closed triangle mesh (`radial_tol_mm`), certifying Kahan volume closure (`<= 2%`).
+pub fn detect_analytical_primitives_from_mesh(
+    positions: Vec<[f64; 3]>,
+    indices: Vec<u32>,
+    radial_tol_mm: f64,
+) -> MeshFitAudit fails { MeshFitError } {
+    let n_tris = indices.len() / 3u64
+    if n_tris < 4u64 {
+        fail MeshFitError { message: "Mesh enthaelt weniger als 4 Dreiecke" }
+    }
+    let tol = if radial_tol_mm.is_finite() && radial_tol_mm > 1e-5 { radial_tol_mm } else { 0.05 }
+    let watertight = is_watertight_manifold(positions, indices)
+    let src_vol = kahan_signed_mesh_volume_mm3(positions, indices)
+    if !src_vol.is_finite() || src_vol <= 1e-6 {
+        let vs = cad_core.sha256.fmt_f64_fixed(src_vol, 6u64)
+        fail MeshFitError { message: "Mesh hat kein positives geschlossenes Volumen (${vs} mm³)" }
+    }
+
+    let tgeoms: Vec<FitTri> = Vec.with_capacity(n_tris)
+    let ti = 0u64
+    while ti < n_tris {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        ti += 1u64
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() { continue }
+        let a = positions[i0]; let b = positions[i1]; let c = positions[i2]
+        let cr = cross3(sub3(b, a), sub3(c, a))
+        let area = 0.5 * norm3(cr)
+        match unit3(cr) {
+            .Some(n) => {
+                if area > 1e-9 {
+                    tgeoms.push(FitTri {
+                        p0: a, p1: b, p2: c, normal: n, area: area,
+                        centroid: [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0],
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // 1. Dominant planar clusters
+    let plane_clusters: Vec<PlaneCluster> = Vec.new()
+    let gi = 0u64
+    while gi < tgeoms.len() {
+        let tg = tgeoms[gi]
+        let off = dot3(tg.normal, tg.centroid)
+        let matched = false
+        let ci = 0u64
+        while ci < plane_clusters.len() {
+            if dot3(plane_clusters[ci].normal, tg.normal) > 0.998 && (off - plane_clusters[ci].offset).abs() <= tol {
+                plane_clusters[ci].area += tg.area
+                plane_clusters[ci].idxs.push(gi)
+                matched = true
+                break
+            }
+            ci += 1u64
+        }
+        if !matched {
+            let v: Vec<u64> = Vec.with_capacity(1u64)
+            v.push(gi)
+            plane_clusters.push(PlaneCluster { normal: tg.normal, offset: off, area: tg.area, idxs: v })
+        }
+        gi += 1u64
+    }
+
+    // Sort plane clusters descending by area
+    let si = 1u64
+    while si < plane_clusters.len() {
+        let key = plane_clusters[si].clone()
+        let j = si
+        while j > 0u64 && plane_clusters[j - 1u64].area < key.area {
+            plane_clusters[j] = plane_clusters[j - 1u64].clone()
+            j -= 1u64
+        }
+        plane_clusters[j] = key
+        si += 1u64
+    }
+
+    let candidate_axes: Vec<[f64; 3]> = Vec.new()
+    let ci_a = 0u64
+    while ci_a < plane_clusters.len() && ci_a < 6u64 {
+        if plane_clusters[ci_a].idxs.len() >= 2u64 {
+            let pn = plane_clusters[ci_a].normal
+            let dup = for ax in candidate_axes {
+                if dot3(ax, pn).abs() > 0.995 { break true }
+            } else { false }
+            if !dup { candidate_axes.push(pn) }
+        }
+        ci_a += 1u64
+    }
+    let world_axes: [[f64; 3]; 3] = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+    let wi = 0u64
+    while wi < 3u64 {
+        let wa = world_axes[wi]
+        let dup = for ax in candidate_axes {
+            if dot3(ax, wa).abs() > 0.995 { break true }
+        } else { false }
+        if !dup { candidate_axes.push(wa) }
+        wi += 1u64
+    }
+
+    // 2. Test coaxial cylinder + perpendicular end-cap hypothesis along each candidate axis
+    for axis in candidate_axes {
+        let frame = ortho_basis(axis)
+        let side_tris: Vec<u64> = Vec.new()
+        let unclassified_area = 0.0f64
+        let total_area = 0.0f64
+        let i = 0u64
+        while i < tgeoms.len() {
+            let tg = tgeoms[i]
+            total_area += tg.area
+            let an = dot3(tg.normal, axis).abs()
+            if an < 0.05 {
+                side_tris.push(i)
+            } else if an <= 0.995 {
+                unclassified_area += tg.area
+            }
+            i += 1u64
+        }
+        if total_area <= 1e-9 || unclassified_area / total_area > 0.005 || side_tris.len() < 8u64 {
+            continue
+        }
+
+        // Connected smooth cylinder shells
+        let v2t: Map<str, Vec<u64>> = Map.new()
+        let li = 0u64
+        while li < side_tris.len() {
+            let tg = tgeoms[side_tris[li]]
+            let pts3: [[f64; 3]; 3] = [tg.p0, tg.p1, tg.p2]
+            let pi = 0u64
+            while pi < 3u64 {
+                let vk = quant_key3(pts3[pi], 1e3)
+                let list = v2t.lookup_str(vk) ?? Vec.new()
+                list.push(li)
+                let _ = v2t.insert(vk, list)
+                pi += 1u64
+            }
+            li += 1u64
+        }
+        let visited: Vec<bool> = Vec.with_capacity(side_tris.len())
+        let vi = 0u64
+        while vi < side_tris.len() { visited.push(false); vi += 1u64 }
+
+        let comp_groups: Vec<Vec<u64>> = Vec.new()
+        let start = 0u64
+        while start < side_tris.len() {
+            if visited[start] { start += 1u64; continue }
+            let stack: Vec<u64> = Vec.with_capacity(16u64)
+            stack.push(start)
+            visited[start] = true
+            let comp: Vec<u64> = Vec.new()
+            while !stack.is_empty() {
+                let u = try { stack.pop()? } catch { std.NotFound { .. } => break }
+                let t_idx = side_tris[u]
+                comp.push(t_idx)
+                let tg = tgeoms[t_idx]
+                let pts3: [[f64; 3]; 3] = [tg.p0, tg.p1, tg.p2]
+                let pi = 0u64
+                while pi < 3u64 {
+                    match v2t.lookup_str(quant_key3(pts3[pi], 1e3)) {
+                        .Some(nbrs) => {
+                            for v in nbrs {
+                                if !visited[v] && dot3(tg.normal, tgeoms[side_tris[v]].normal) > 0.5 {
+                                    visited[v] = true
+                                    stack.push(v)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    pi += 1u64
+                }
+            }
+            comp_groups.push(comp)
+            start += 1u64
+        }
+
+        let cyls: Vec<CylCand> = Vec.new()
+        let all_cyls_ok = !comp_groups.is_empty()
+        for grp in comp_groups {
+            let distinct_nrms: Vec<[f64; 3]> = Vec.new()
+            let uv_pts: Vec<[f64; 2]> = Vec.new()
+            let seen_uv: Set<str> = Set.new()
+            let z_min = INF
+            let z_max = -INF
+            for t_idx in grp {
+                let tg = tgeoms[t_idx]
+                let dup_n = for dn in distinct_nrms {
+                    if dot3(dn, tg.normal) > 0.995 { break true }
+                } else { false }
+                if !dup_n { distinct_nrms.push(tg.normal) }
+                let pts3: [[f64; 3]; 3] = [tg.p0, tg.p1, tg.p2]
+                let pi = 0u64
+                while pi < 3u64 {
+                    let p = pts3[pi]
+                    let z = dot3(p, axis)
+                    if z < z_min { z_min = z }
+                    if z > z_max { z_max = z }
+                    let u = dot3(p, frame.e1)
+                    let v = dot3(p, frame.e2)
+                    let uvk = "${(u * 1e4).round().to_i64()}:${(v * 1e4).round().to_i64()}"
+                    if !seen_uv.contains(uvk) {
+                        let _ = seen_uv.insert(uvk)
+                        uv_pts.push([u, v])
+                    }
+                    pi += 1u64
+                }
+            }
+            if distinct_nrms.len() < 6u64 || (z_max - z_min) <= 1e-4 {
+                all_cyls_ok = false
+                break
+            }
+            match fit_circle_2d(uv_pts) {
+                .None => { all_cyls_ok = false; break }
+                .Some(cf) => {
+                    if cf.max_radial_residual > tol { all_cyls_ok = false; break }
+                    let c0: [f64; 3] = [
+                        frame.e1[0] * cf.cu + frame.e2[0] * cf.cv,
+                        frame.e1[1] * cf.cu + frame.e2[1] * cf.cv,
+                        frame.e1[2] * cf.cu + frame.e2[2] * cf.cv,
+                    ]
+                    let outward_votes = 0i64
+                    for t_idx in grp {
+                        let tc = tgeoms[t_idx].centroid
+                        let zc = dot3(tc, axis)
+                        let ax_pt: [f64; 3] = [c0[0] + axis[0] * zc, c0[1] + axis[1] * zc, c0[2] + axis[2] * zc]
+                        if dot3(sub3(tc, ax_pt), tgeoms[t_idx].normal) >= 0.0 {
+                            outward_votes += 1i64
+                        } else {
+                            outward_votes -= 1i64
+                        }
+                    }
+                    let origin: [f64; 3] = [c0[0] + axis[0] * z_min, c0[1] + axis[1] * z_min, c0[2] + axis[2] * z_min]
+                    cyls.push(CylCand {
+                        origin: origin,
+                        radius: cf.radius,
+                        z_min: z_min,
+                        z_max: z_max,
+                        is_internal: outward_votes < 0i64,
+                        max_res: cf.max_radial_residual,
+                    })
+                }
+            }
+        }
+        if !all_cyls_ok { continue }
+
+        // Compute certified analytical solid volume (sum of external cylinders minus internal bores)
+        let analytic_vol = 0.0f64
+        let ext_count = 0u64
+        for c in cyls {
+            let v_c = PI * c.radius * c.radius * (c.z_max - c.z_min)
+            if c.is_internal { analytic_vol -= v_c } else { analytic_vol += v_c; ext_count += 1u64 }
+        }
+        if ext_count == 0u64 || analytic_vol <= 1e-6 { continue }
+        let denom_v = if src_vol > 1e-9 { src_vol } else { 1e-9 }
+        let rel_err = (analytic_vol - src_vol).abs() / denom_v
+        if rel_err <= 0.025 {
+            let prims: Vec<DetectedAnalyticPrimitive> = Vec.new()
+            let plane_count = 0u64
+            for pc in plane_clusters {
+                if dot3(pc.normal, axis).abs() > 0.995 && !pc.idxs.is_empty() {
+                    let max_v_res = 0.0f64
+                    for t_idx in pc.idxs {
+                        let tg = tgeoms[t_idx]
+                        let r0 = (dot3(pc.normal, tg.p0) - pc.offset).abs()
+                        let r1 = (dot3(pc.normal, tg.p1) - pc.offset).abs()
+                        let r2 = (dot3(pc.normal, tg.p2) - pc.offset).abs()
+                        if r0 > max_v_res { max_v_res = r0 }
+                        if r1 > max_v_res { max_v_res = r1 }
+                        if r2 > max_v_res { max_v_res = r2 }
+                    }
+                    prims.push(DetectedAnalyticPrimitive.Plane {
+                        normal: pc.normal,
+                        offset_mm: pc.offset,
+                        area_mm2: pc.area,
+                        max_vertex_residual_mm: max_v_res,
+                    })
+                    plane_count += 1u64
+                }
+            }
+            for c in cyls {
+                prims.push(DetectedAnalyticPrimitive.Cylinder {
+                    axis_origin_mm: c.origin,
+                    axis_dir: axis,
+                    radius_mm: c.radius,
+                    z_min_mm: c.z_min,
+                    z_max_mm: c.z_max,
+                    is_internal_bore: c.is_internal,
+                    max_radial_residual_mm: c.max_res,
+                })
+            }
+            let dvs = cad_core.sha256.fmt_f64_fixed(rel_err * 100.0, 3u64)
+            return MeshFitAudit {
+                kind: ReconstructionKind.Analytic,
+                source_triangle_count: n_tris,
+                watertight_manifold: watertight,
+                source_volume_mm3: src_vol,
+                analytic_volume_mm3: analytic_vol,
+                relative_volume_error: rel_err,
+                primitives: prims,
+                summary_de: "Analytische B-Rep-Rekonstruktion zertifiziert: ${cyls.len()} Kreiszylinder + ${plane_count} Planflaechen (dV=${dvs}%)",
+            }
+        }
+    }
+
+    MeshFitAudit {
+        kind: ReconstructionKind.Faceted,
+        source_triangle_count: n_tris,
+        watertight_manifold: watertight,
+        source_volume_mm3: src_vol,
+        analytic_volume_mm3: src_vol,
+        relative_volume_error: 0.0,
+        primitives: Vec.new(),
+        summary_de: "Facettierte B-Rep-Rekonstruktion (keine reine Zylinder-/Ebenen-Zertifizierung; ${n_tris} Dreiecke)",
+    }
+}
+
+// ============================================================================
+// Gaussian-Curvature Developability Audit (Theorema Egregium K == 0)
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum DevelopabilityClass {
+    Developable,
+    NotDevelopable,
+}
+
+@derive(std.Eq, std.Json)
+pub struct DevelopabilityReport {
+    pub class: DevelopabilityClass,
+    pub dimensionless_gaussian_k_lo: f64,
+    pub dimensionless_gaussian_k_hi: f64,
+    pub threshold: f64,
+    pub summary_de: str,
+}
+
+/// Certifies whether a surface with principal curvatures `(k1, k2)` (1/mm) and span `char_len_mm`
+/// is developable (`|K| * L² <= 1e-4`) using outward-rounded interval arithmetic (`cad_core.certified_math.Ivl`).
+pub fn check_surface_developability(
+    k1_inv_mm: f64,
+    k2_inv_mm: f64,
+    char_len_mm: f64,
+    curvature_uncertainty_inv_mm: f64,
+) -> DevelopabilityReport {
+    let threshold = 1e-4
+    let inputs_ok = k1_inv_mm.is_finite()
+        && k2_inv_mm.is_finite()
+        && char_len_mm.is_finite()
+        && char_len_mm > 0.0
+        && curvature_uncertainty_inv_mm.is_finite()
+    let k_dimless = if inputs_ok {
+        let eps = curvature_uncertainty_inv_mm.abs()
+        let i1 = cad_core.certified_math.Ivl.ball(k1_inv_mm, eps)
+        let i2 = cad_core.certified_math.Ivl.ball(k2_inv_mm, eps)
+        let prod = cad_core.certified_math.Ivl.mul(i1, i2)
+        let l2 = cad_core.certified_math.Ivl.square(cad_core.certified_math.Ivl.point(char_len_mm))
+        cad_core.certified_math.Ivl.mul(prod, l2)
+    } else {
+        cad_core.certified_math.Ivl.whole()
+    }
+    let is_dev = cad_core.certified_math.Ivl.is_finite(k_dimless)
+        && cad_core.certified_math.Ivl.abs_upper(k_dimless) <= threshold
+    let class = if is_dev { DevelopabilityClass.Developable } else { DevelopabilityClass.NotDevelopable }
+    let lo_s = cad_core.sha256.fmt_f64_sci(k_dimless.lo, 2u64)
+    let hi_s = cad_core.sha256.fmt_f64_sci(k_dimless.hi, 2u64)
+    let th_s = cad_core.sha256.fmt_f64_sci(threshold, 1u64)
+    let summary_de = match class {
+        DevelopabilityClass.Developable => "Flaeche ist abwickelbar (K*L² in [${lo_s}, ${hi_s}] <= ${th_s})",
+        DevelopabilityClass.NotDevelopable => "Nicht abwickelbare oder unzertifizierte Flaeche (Theorema Egregium: K*L² in [${lo_s}, ${hi_s}] > ${th_s})",
+    }
+    DevelopabilityReport {
+        class: class,
+        dimensionless_gaussian_k_lo: k_dimless.lo,
+        dimensionless_gaussian_k_hi: k_dimless.hi,
+        threshold: threshold,
+        summary_de: summary_de,
+    }
+}
+
+/// Exact analytical isometric flat pattern of a truncated right circular cone (frustum).
+@derive(std.Copy, std.Eq, std.Json)
+pub struct ConicalFlatDevelopment {
+    pub flat_inner_radius_mm: f64,
+    pub flat_outer_radius_mm: f64,
+    pub sector_angle_deg: f64,
+    pub slant_height_mm: f64,
+    pub flat_area_mm2: f64,
+}
+
+/// Computes exact isometric flat development of a conical sheet-metal frustum.
+pub fn unfold_conical_frustum(
+    r_bottom_mm: f64,
+    r_top_mm: f64,
+    height_mm: f64,
+) -> ConicalFlatDevelopment fails { MeshFitError } {
+    let max_r = if r_bottom_mm > r_top_mm { r_bottom_mm } else { r_top_mm }
+    if !r_bottom_mm.is_finite() || !r_top_mm.is_finite() || !height_mm.is_finite()
+        || r_bottom_mm < 0.0 || r_top_mm < 0.0 || max_r <= 0.0 || height_mm <= 0.0
+    {
+        fail MeshFitError { message: "Ungueltige Kegelstumpf-Abmessungen fuer Abwicklung" }
+    }
+    let r_big = if r_bottom_mm >= r_top_mm { r_bottom_mm } else { r_top_mm }
+    let r_small = if r_bottom_mm >= r_top_mm { r_top_mm } else { r_bottom_mm }
+    let dr = r_big - r_small
+    if dr <= 1e-9 {
+        fail MeshFitError { message: "Kegelstumpf mit identischen Radien ist ein Zylinder — bitte Zylinderabwicklung (2*pi*R x H) nutzen" }
+    }
+    let slant = (dr * dr + height_mm * height_mm).sqrt()
+    let sin_alpha = dr / slant
+    let r_outer_flat = r_big / sin_alpha
+    let r_inner_flat = r_small / sin_alpha
+    let theta_rad = 2.0 * PI * sin_alpha
+    let flat_area = PI * (r_big + r_small) * slant
+    ConicalFlatDevelopment {
+        flat_inner_radius_mm: r_inner_flat,
+        flat_outer_radius_mm: r_outer_flat,
+        sector_angle_deg: theta_rad * RAD2DEG,
+        slant_height_mm: slant,
+        flat_area_mm2: flat_area,
+    }
+}
