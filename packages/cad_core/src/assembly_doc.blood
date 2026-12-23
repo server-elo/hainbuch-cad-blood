@@ -1,0 +1,1023 @@
+namespace cad_core.assembly_doc
+
+// ============================================================================
+// Complete Assembly Document, Patterns (Linear/Circular/Mirror),
+// Configurations, In-Context Links, Rigid-Group Compression, Face-Pick Mate
+// Inference, Kinematic Motion Study with BVH Collision Sweep, Exploded View,
+// Parallel-Axis Steiner Mass/Inertia Rollup & ROS/MuJoCo URDF XML Exporter
+// (1:1 Pure-Blood Port of crates/hainbuch-core/src/assembly.rs)
+// ============================================================================
+
+const DEG_TO_RAD: f64 = 0.01745329251994329577
+
+pub struct AssemblyDocError {
+    pub message: str,
+}
+
+pub enum AssemblyPattern {
+    Linear {
+        id: u32,
+        name: str,
+        source_component_id: u32,
+        dir_1: [f64; 3],
+        step_1_mm: f64,
+        count_1: u64,
+        dir_2: [f64; 3],
+        step_2_mm: f64,
+        count_2: u64,
+    },
+    Circular {
+        id: u32,
+        name: str,
+        source_component_id: u32,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        count: u64,
+        total_angle_deg: f64,
+    },
+    Mirror {
+        id: u32,
+        name: str,
+        source_component_id: u32,
+        plane_origin: [f64; 3],
+        plane_normal: [f64; 3],
+    },
+}
+
+pub fn AssemblyPattern.id(p: AssemblyPattern) -> u32 {
+    match p {
+        AssemblyPattern.Linear { id, .. } => id,
+        AssemblyPattern.Circular { id, .. } => id,
+        AssemblyPattern.Mirror { id, .. } => id,
+    }
+}
+
+pub fn AssemblyPattern.source_id(p: AssemblyPattern) -> u32 {
+    match p {
+        AssemblyPattern.Linear { source_component_id, .. } => source_component_id,
+        AssemblyPattern.Circular { source_component_id, .. } => source_component_id,
+        AssemblyPattern.Mirror { source_component_id, .. } => source_component_id,
+    }
+}
+
+pub struct InContextLink {
+    pub id: u32,
+    pub source_comp_id: u32,
+    pub source_param: str,
+    pub target_comp_id: u32,
+    pub target_param: str,
+    pub scale: f64,
+    pub offset_mm: f64,
+}
+
+@derive(std.Copy)
+pub struct AssemblyConfigOverride {
+    pub comp_id: u32,
+    pub suppressed: bool,
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+}
+
+pub struct AssemblyConfiguration {
+    pub name: str,
+    pub description: str,
+    pub overrides: Vec<AssemblyConfigOverride>,
+    pub suppressed_mate_ids: Vec<u32>,
+}
+
+pub struct ComponentPhysicsSpec {
+    pub comp_id: u32,
+    pub part_number: str,
+    pub material_label: str,
+    pub volume_mm3: f64,
+    pub density_g_cm3: f64,
+    pub local_aabb: cad_core.assembly.Aabb3D,
+    pub color_rgb: [f32; 3],
+}
+
+pub struct AssemblyDocument {
+    pub schema_version: u32,
+    pub name: str,
+    pub components: Vec<cad_core.assembly.AssemblyComponent>,
+    pub physics: Vec<ComponentPhysicsSpec>,
+    pub mates: Vec<cad_core.assembly.AssemblyMate>,
+    pub patterns: Vec<AssemblyPattern>,
+    pub in_context_links: Vec<InContextLink>,
+    pub configurations: Vec<AssemblyConfiguration>,
+    pub active_configuration: Option<str>,
+    pub exploded_factor: f64,
+    pub next_id: u32,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MotionKind {
+    RotateDeg,
+    TranslateMm,
+}
+
+@derive(std.Json)
+pub struct MotionFrameResult {
+    pub step_index: u64,
+    pub value: f64,
+    pub has_collision: bool,
+    pub collision_count: u64,
+    pub min_clearance_mm: Option<f64>,
+    pub colliding_pairs: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct MotionStudyReport {
+    pub component_id: u32,
+    pub component_name: str,
+    pub kind: MotionKind,
+    pub start_val: f64,
+    pub end_val: f64,
+    pub steps: u64,
+    pub frames: Vec<MotionFrameResult>,
+    pub any_collision: bool,
+    pub first_collision_value: Option<f64>,
+    pub overall_min_clearance_mm: Option<f64>,
+    pub warnings: Vec<str>,
+}
+
+pub struct InferredMateResult {
+    pub kind: cad_core.assembly.MateKind,
+    pub anchor_a: cad_core.assembly.MateAnchor,
+    pub anchor_b: cad_core.assembly.MateAnchor,
+    pub label: str,
+}
+
+pub struct PickedFaceGeom {
+    pub face_id: u32,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub axis_origin: [f64; 3],
+    pub radius_mm: f64,
+    pub is_planar: bool,
+    pub is_cylindrical: bool,
+}
+
+pub struct RigidGroupReport {
+    pub group_count: u64,
+    pub comp_to_group: Map<u32, u64>,
+    pub compressed_dof_count: u64,
+}
+
+pub struct AssemblyMassSummary {
+    pub total_mass_kg: f64,
+    pub total_volume_cm3: f64,
+    pub world_com_mm: [f64; 3],
+    pub inertia_kg_mm2: [[f64; 3]; 3],
+    pub bom: Vec<cad_core.assembly.BomItem>,
+}
+
+pub struct UrdfExportOutput {
+    pub robot_name: str,
+    pub link_count: u64,
+    pub joint_count: u64,
+    pub total_mass_kg: f64,
+    pub xml: str,
+}
+
+pub struct PatternInstancePose {
+    pub pattern_id: u32,
+    pub source_comp_id: u32,
+    pub instance_index: u64,
+    pub translation_mm: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub mirrored: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Vector & 3D Transform Helpers
+// ---------------------------------------------------------------------------
+
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn v3_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = std.f64.sqrt(v3_dot(a, a))
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+}
+
+pub fn reflect_point(p: [f64; 3], plane_origin: [f64; 3], plane_normal: [f64; 3]) -> [f64; 3] {
+    let n = v3_norm(plane_normal)
+    let d = v3_dot(v3_sub(p, plane_origin), n)
+    v3_sub(p, v3_scale(n, 2.0 * d))
+}
+
+pub fn transform_aabb(aabb: cad_core.assembly.Aabb3D, t: [f64; 3], rot_deg: [f64; 3]) -> cad_core.assembly.Aabb3D {
+    let q = cad_core.assembly.Quat.from_euler_xyz_deg(rot_deg)
+    let xs: [f64; 2] = [aabb.min[0], aabb.max[0]]
+    let ys: [f64; 2] = [aabb.min[1], aabb.max[1]]
+    let zs: [f64; 2] = [aabb.min[2], aabb.max[2]]
+    let bmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let bmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let wp = v3_add(cad_core.assembly.Quat.rot_vec(q, [xs[ix], ys[iy], zs[iz]]), t)
+                for k in 0..3 {
+                    bmin[k] = std.num.min(bmin[k], wp[k])
+                    bmax[k] = std.num.max(bmax[k], wp[k])
+                }
+            }
+        }
+    }
+    cad_core.assembly.Aabb3D { min: bmin, max: bmax }
+}
+
+// ---------------------------------------------------------------------------
+// 2. AssemblyDocument Lifecycle, Configurations, Validation & Sample Chuck
+// ---------------------------------------------------------------------------
+
+pub fn AssemblyDocument.empty(name: str) -> AssemblyDocument {
+    AssemblyDocument {
+        schema_version: 2u32
+        name: name.clone()
+        components: []
+        physics: []
+        mates: []
+        patterns: []
+        in_context_links: []
+        configurations: []
+        active_configuration: Option.None
+        exploded_factor: 0.0
+        next_id: 1u32
+    }
+}
+
+fn alloc_asm_id(mut doc: AssemblyDocument) -> u32 {
+    let id = if doc.next_id > 0u32 { doc.next_id } else { 1u32 }
+    doc.next_id = id + 1u32
+    id
+}
+
+pub fn AssemblyDocument.add_component(
+    mut doc: AssemblyDocument,
+    name: str,
+    translation_mm: [f64; 3],
+    rotation_deg: [f64; 3],
+    fixed: bool,
+    phys: ComponentPhysicsSpec,
+) -> u32 {
+    let id = alloc_asm_id(mut doc)
+    doc.components.push(cad_core.assembly.AssemblyComponent {
+        id, name: name.clone(), translation_mm, rotation_deg, fixed, suppressed: false
+    })
+    let p2 = ComponentPhysicsSpec {
+        comp_id: id
+        part_number: phys.part_number.clone()
+        material_label: phys.material_label.clone()
+        volume_mm3: phys.volume_mm3
+        density_g_cm3: phys.density_g_cm3
+        local_aabb: phys.local_aabb
+        color_rgb: phys.color_rgb
+    }
+    doc.physics.push(p2)
+    id
+}
+
+pub fn AssemblyDocument.add_mate(
+    mut doc: AssemblyDocument,
+    name: str,
+    comp_a: u32,
+    comp_b: u32,
+    kind: cad_core.assembly.MateKind,
+    anchor_a: Option<cad_core.assembly.MateAnchor>,
+    anchor_b: Option<cad_core.assembly.MateAnchor>,
+) -> u32 {
+    let id = alloc_asm_id(mut doc)
+    doc.mates.push(cad_core.assembly.AssemblyMate {
+        id, name: name.clone(), comp_a, comp_b, kind, anchor_a, anchor_b, suppressed: false
+    })
+    id
+}
+
+/// Flips the alignment direction of `anchor_b` on mate `mate_id` (toggles face-to-face vs back-to-back).
+pub fn AssemblyDocument.flip_mate_alignment(mut doc: AssemblyDocument, mate_id: u32) -> bool {
+    let changed = false
+    let updated = Vec.with_capacity<cad_core.assembly.AssemblyMate>(doc.mates.len())
+    for i in 0..doc.mates.len() {
+        let m = doc.mates[i].clone()
+        if m.id == mate_id {
+            changed = true
+            let nb: Option<cad_core.assembly.MateAnchor> = match m.anchor_b {
+                Option.Some(ab) => Option.Some(cad_core.assembly.MateAnchor {
+                    origin_mm: ab.origin_mm
+                    axis: [-ab.axis[0], -ab.axis[1], -ab.axis[2]]
+                }),
+                Option.None => Option.None,
+            }
+            updated.push(cad_core.assembly.AssemblyMate {
+                id: m.id, name: m.name, comp_a: m.comp_a, comp_b: m.comp_b,
+                kind: m.kind, anchor_a: m.anchor_a, anchor_b: nb, suppressed: m.suppressed
+            })
+        } else {
+            updated.push(m)
+        }
+    }
+    doc.mates = updated
+    changed
+}
+
+pub fn AssemblyDocument.save_configuration(mut doc: AssemblyDocument, name: str, description: str) {
+    let ovs = Vec.with_capacity<AssemblyConfigOverride>(doc.components.len())
+    for i in 0..doc.components.len() {
+        let c = doc.components[i].clone()
+        ovs.push(AssemblyConfigOverride {
+            comp_id: c.id, suppressed: c.suppressed,
+            translation_mm: c.translation_mm, rotation_deg: c.rotation_deg
+        })
+    }
+    let sup_mates = Vec.new<u32>()
+    for i in 0..doc.mates.len() {
+        if doc.mates[i].suppressed { sup_mates.push(doc.mates[i].id) }
+    }
+    let cfg = AssemblyConfiguration { name: name.clone(), description: description.clone(), overrides: ovs, suppressed_mate_ids: sup_mates }
+    let next = Vec.with_capacity<AssemblyConfiguration>(doc.configurations.len() + 1u64)
+    let replaced = false
+    for i in 0..doc.configurations.len() {
+        let existing = doc.configurations[i].clone()
+        if existing.name == name {
+            next.push(cfg.clone())
+            replaced = true
+        } else {
+            next.push(existing)
+        }
+    }
+    if !replaced { next.push(cfg) }
+    doc.configurations = next
+    doc.active_configuration = Option.Some(name.clone())
+}
+
+pub fn AssemblyDocument.activate_configuration(mut doc: AssemblyDocument, name: str) fails { AssemblyDocError } {
+    let found_opt: Option<AssemblyConfiguration> = Option.None
+    for i in 0..doc.configurations.len() {
+        if doc.configurations[i].name == name {
+            found_opt = Option.Some(doc.configurations[i].clone())
+        }
+    }
+    let cfg = match found_opt {
+        Option.Some(c) => c,
+        Option.None => { fail AssemblyDocError { message: "Konfiguration '${name}' nicht gefunden." } }
+    }
+    let new_comps = Vec.with_capacity<cad_core.assembly.AssemblyComponent>(doc.components.len())
+    for i in 0..doc.components.len() {
+        let c = doc.components[i].clone()
+        let ov_sup = c.suppressed
+        let ov_t = c.translation_mm
+        let ov_r = c.rotation_deg
+        for j in 0..cfg.overrides.len() {
+            if cfg.overrides[j].comp_id == c.id {
+                ov_sup = cfg.overrides[j].suppressed
+                ov_t = cfg.overrides[j].translation_mm
+                ov_r = cfg.overrides[j].rotation_deg
+            }
+        }
+        new_comps.push(cad_core.assembly.AssemblyComponent {
+            id: c.id, name: c.name, translation_mm: ov_t, rotation_deg: ov_r, fixed: c.fixed, suppressed: ov_sup
+        })
+    }
+    let new_mates = Vec.with_capacity<cad_core.assembly.AssemblyMate>(doc.mates.len())
+    for i in 0..doc.mates.len() {
+        let m = doc.mates[i].clone()
+        let is_sup = cfg.suppressed_mate_ids.contains(m.id)
+        new_mates.push(cad_core.assembly.AssemblyMate {
+            id: m.id, name: m.name, comp_a: m.comp_a, comp_b: m.comp_b,
+            kind: m.kind, anchor_a: m.anchor_a, anchor_b: m.anchor_b, suppressed: is_sup
+        })
+    }
+    doc.components = new_comps
+    doc.mates = new_mates
+    doc.active_configuration = Option.Some(name.clone())
+}
+
+/// Validates component/mate ID uniqueness, non-zero IDs, finite poses, and valid mate references.
+pub fn AssemblyDocument.validate(doc: AssemblyDocument) fails { AssemblyDocError } {
+    let comp_ids = Set.new<u32>()
+    for i in 0..doc.components.len() {
+        let c = doc.components[i].clone()
+        if c.id == 0u32 { fail AssemblyDocError { message: "Komponente '${c.name}' hat ungueltige ID 0." } }
+        if !comp_ids.insert(c.id) { fail AssemblyDocError { message: "Doppelte Komponenten-ID #${c.id}." } }
+        for k in 0..3 {
+            if !std.f64.is_finite(c.translation_mm[k]) || !std.f64.is_finite(c.rotation_deg[k]) {
+                fail AssemblyDocError { message: "Komponente #${c.id} hat nicht-endliche Pose." }
+            }
+        }
+    }
+    let mate_ids = Set.new<u32>()
+    for i in 0..doc.mates.len() {
+        let m = doc.mates[i].clone()
+        if m.id == 0u32 { fail AssemblyDocError { message: "Verknuepfung '${m.name}' hat ungueltige ID 0." } }
+        if !mate_ids.insert(m.id) { fail AssemblyDocError { message: "Doppelte Verknuepfungs-ID #${m.id}." } }
+        if m.comp_a == m.comp_b { fail AssemblyDocError { message: "Verknuepfung '${m.name}' referenziert dieselbe Komponente." } }
+        if !comp_ids.contains(m.comp_a) || !comp_ids.contains(m.comp_b) {
+            fail AssemblyDocError { message: "Verknuepfung '${m.name}' referenziert unbekannte Komponente." }
+        }
+    }
+}
+
+/// Builds a realistic 4-component Hainbuch TOPlus precision chuck assembly (Body + Drawtube + Collet + Workpiece).
+pub fn AssemblyDocument.sample_hainbuch_chuck_assembly() -> AssemblyDocument {
+    let doc = AssemblyDocument.empty("Hainbuch_TOPlus_Mini_65")
+    let body = AssemblyDocument.add_component(
+        mut doc, "Spannfutterkoerper", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], true,
+        ComponentPhysicsSpec {
+            comp_id: 0u32, part_number: "HB-TOPLUS-65-BODY", material_label: "42CrMo4"
+            volume_mm3: 320000.0, density_g_cm3: 7.85
+            local_aabb: cad_core.assembly.Aabb3D { min: [-60.0, 0.0, -60.0], max: [60.0, 85.0, 60.0] }
+            color_rgb: [0.35f32, 0.38f32, 0.42f32]
+        }
+    )
+    let drawtube = AssemblyDocument.add_component(
+        mut doc, "Zugrohradapter", [0.0, -45.0, 0.0], [0.0, 0.0, 0.0], false,
+        ComponentPhysicsSpec {
+            comp_id: 0u32, part_number: "HB-TOPLUS-65-DRAW", material_label: "42CrMo4"
+            volume_mm3: 68000.0, density_g_cm3: 7.85
+            local_aabb: cad_core.assembly.Aabb3D { min: [-28.0, -40.0, -28.0], max: [28.0, 0.0, 28.0] }
+            color_rgb: [0.55f32, 0.58f32, 0.62f32]
+        }
+    )
+    let collet = AssemblyDocument.add_component(
+        mut doc, "Spannkopf_SK65", [0.0, 86.0, 0.0], [0.0, 0.0, 0.0], false,
+        ComponentPhysicsSpec {
+            comp_id: 0u32, part_number: "HB-SK65-D40", material_label: "42CrMo4"
+            volume_mm3: 94000.0, density_g_cm3: 7.85
+            local_aabb: cad_core.assembly.Aabb3D { min: [-36.0, 0.0, -36.0], max: [36.0, 48.0, 36.0] }
+            color_rgb: [0.78f32, 0.56f32, 0.16f32]
+        }
+    )
+    let wp = AssemblyDocument.add_component(
+        mut doc, "Werkstueck_D40", [0.0, 140.0, 0.0], [0.0, 0.0, 0.0], false,
+        ComponentPhysicsSpec {
+            comp_id: 0u32, part_number: "WP-D40x90", material_label: "1.4301"
+            volume_mm3: 113097.0, density_g_cm3: 7.90
+            local_aabb: cad_core.assembly.Aabb3D { min: [-20.0, 0.0, -20.0], max: [20.0, 90.0, 20.0] }
+            color_rgb: [0.72f32, 0.76f32, 0.80f32]
+        }
+    )
+    let _ = AssemblyDocument.add_mate(mut doc, "Zugrohr_Slider", body, drawtube,
+        cad_core.assembly.MateKind.Slider { axis: cad_core.assembly.MateAxis.Y, angle_deg: 0.0 }, Option.None, Option.None)
+    let _ = AssemblyDocument.add_mate(mut doc, "Zugrohr_Hub", body, drawtube,
+        cad_core.assembly.MateKind.Distance { axis: cad_core.assembly.MateAxis.Y, distance_mm: -45.0 }, Option.None, Option.None)
+    let _ = AssemblyDocument.add_mate(mut doc, "Spannkopf_Konzentrisch", body, collet,
+        cad_core.assembly.MateKind.Concentric { axis: cad_core.assembly.MateAxis.Y }, Option.None, Option.None)
+    let _ = AssemblyDocument.add_mate(mut doc, "Spannkopf_Anlage", body, collet,
+        cad_core.assembly.MateKind.Coincident { axis: cad_core.assembly.MateAxis.Y, offset_mm: 86.0 }, Option.None, Option.None)
+    let _ = AssemblyDocument.add_mate(mut doc, "Werkstueck_Revolute", collet, wp,
+        cad_core.assembly.MateKind.Revolute { axis: cad_core.assembly.MateAxis.Y, axial_offset_mm: 54.0 }, Option.None, Option.None)
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pattern Expansion, Face-Pick Mate Inference & Rigid-Group Compression
+// ---------------------------------------------------------------------------
+
+pub fn expand_assembly_patterns(doc: AssemblyDocument) -> Vec<PatternInstancePose> {
+    let out = Vec.new<PatternInstancePose>()
+    for pi in 0..doc.patterns.len() {
+        let pat = doc.patterns[pi].clone()
+        let src_id = AssemblyPattern.source_id(pat)
+        let src_opt: Option<cad_core.assembly.AssemblyComponent> = Option.None
+        for ci in 0..doc.components.len() {
+            if doc.components[ci].id == src_id {
+                src_opt = Option.Some(doc.components[ci].clone())
+            }
+        }
+        let src = match src_opt {
+            Option.Some(c) => c,
+            Option.None => continue,
+        }
+        match pat {
+            AssemblyPattern.Linear { id, dir_1, step_1_mm, count_1, dir_2, step_2_mm, count_2, .. } => {
+                let d1 = v3_norm(dir_1)
+                let d2 = v3_norm(dir_2)
+                let c1 = std.num.max(count_1, 1u64)
+                let c2 = std.num.max(count_2, 1u64)
+                let inst = 0u64
+                for i2 in 0..c2 {
+                    for i1 in 0..c1 {
+                        if i1 == 0u64 && i2 == 0u64 { continue }
+                        inst = inst + 1u64
+                        let off = v3_add(v3_scale(d1, i1.to_f64() * step_1_mm), v3_scale(d2, i2.to_f64() * step_2_mm))
+                        out.push(PatternInstancePose {
+                            pattern_id: id, source_comp_id: src_id, instance_index: inst
+                            translation_mm: v3_add(src.translation_mm, off)
+                            rotation_deg: src.rotation_deg, mirrored: false
+                        })
+                    }
+                }
+            }
+            AssemblyPattern.Circular { id, axis_origin, axis_dir, count, total_angle_deg, .. } => {
+                let n = std.num.max(count, 1u64)
+                let ax = v3_norm(axis_dir)
+                let step_rad = (total_angle_deg * DEG_TO_RAD) / n.to_f64()
+                let q_src = cad_core.assembly.Quat.from_euler_xyz_deg(src.rotation_deg)
+                for k in 1..n {
+                    let ang = k.to_f64() * step_rad
+                    let q_rot = cad_core.assembly.Quat.from_rotvec(v3_scale(ax, ang))
+                    let rel = v3_sub(src.translation_mm, axis_origin)
+                    let nt = v3_add(axis_origin, cad_core.assembly.Quat.rot_vec(q_rot, rel))
+                    let nq = cad_core.assembly.Quat.mul(q_rot, q_src)
+                    out.push(PatternInstancePose {
+                        pattern_id: id, source_comp_id: src_id, instance_index: k
+                        translation_mm: nt
+                        rotation_deg: cad_core.assembly.Quat.to_euler_xyz_deg(nq)
+                        mirrored: false
+                    })
+                }
+            }
+            AssemblyPattern.Mirror { id, plane_origin, plane_normal, .. } => {
+                let nt = reflect_point(src.translation_mm, plane_origin, plane_normal)
+                out.push(PatternInstancePose {
+                    pattern_id: id, source_comp_id: src_id, instance_index: 1u64
+                    translation_mm: nt, rotation_deg: src.rotation_deg, mirrored: true
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Infers exact geometric `MateKind` and local-frame `MateAnchor`s from two picked 3D B-Rep faces.
+/// Uses `axis_origin` for cylinders and negates `face_b.normal` on planar-planar mates to prevent
+/// solid-into-solid 180-deg inversion (1:1 port of `infer_mate_from_picked_faces`).
+pub fn infer_mate_from_picked_faces(
+    comp_a: cad_core.assembly.AssemblyComponent,
+    fa: PickedFaceGeom,
+    comp_b: cad_core.assembly.AssemblyComponent,
+    fb: PickedFaceGeom,
+) -> InferredMateResult fails { AssemblyDocError } {
+    if comp_a.id == 0u32 || comp_b.id == 0u32 {
+        fail AssemblyDocError { message: "Ungueltige Komponenten-ID 0 bei 3D-Flaechenauswahl." }
+    }
+    if comp_a.id == comp_b.id {
+        fail AssemblyDocError { message: "Bitte zwei unterschiedliche Komponenten fuer eine Verknuepfung waehlen." }
+    }
+    let pt_a = if fa.is_cylindrical { fa.axis_origin } else { fa.centroid }
+    let pt_b = if fb.is_cylindrical { fb.axis_origin } else { fb.centroid }
+    let qa_inv = cad_core.assembly.Quat.conjugate(cad_core.assembly.Quat.from_euler_xyz_deg(comp_a.rotation_deg))
+    let qb_inv = cad_core.assembly.Quat.conjugate(cad_core.assembly.Quat.from_euler_xyz_deg(comp_b.rotation_deg))
+
+    let anchor_a = cad_core.assembly.MateAnchor.new(
+        cad_core.assembly.Quat.rot_vec(qa_inv, v3_sub(pt_a, comp_a.translation_mm)),
+        cad_core.assembly.Quat.rot_vec(qa_inv, fa.normal)
+    )
+    let dir_b: [f64; 3] = if fa.is_planar && fb.is_planar {
+        [-fb.normal[0], -fb.normal[1], -fb.normal[2]]
+    } else { fb.normal }
+    let anchor_b = cad_core.assembly.MateAnchor.new(
+        cad_core.assembly.Quat.rot_vec(qb_inv, v3_sub(pt_b, comp_b.translation_mm)),
+        cad_core.assembly.Quat.rot_vec(qb_inv, dir_b)
+    )
+
+    let ax = std.f64.abs(fa.normal[0])
+    let ay = std.f64.abs(fa.normal[1])
+    let az = std.f64.abs(fa.normal[2])
+    let axis = if ax >= ay && ax >= az {
+        cad_core.assembly.MateAxis.X
+    } else if ay >= az {
+        cad_core.assembly.MateAxis.Y
+    } else {
+        cad_core.assembly.MateAxis.Z
+    }
+
+    if fa.is_cylindrical && fb.is_cylindrical {
+        InferredMateResult { kind: cad_core.assembly.MateKind.Concentric { axis }, anchor_a, anchor_b, label: "Konzentrisch F${fa.face_id}-F${fb.face_id}" }
+    } else if fa.is_planar && fb.is_planar {
+        InferredMateResult { kind: cad_core.assembly.MateKind.Coincident { axis, offset_mm: 0.0 }, anchor_a, anchor_b, label: "Deckungsgleich F${fa.face_id}-F${fb.face_id}" }
+    } else if (fa.is_cylindrical && fb.is_planar) || (fa.is_planar && fb.is_cylindrical) {
+        InferredMateResult { kind: cad_core.assembly.MateKind.Parallel { axis }, anchor_a, anchor_b, label: "Senkrecht F${fa.face_id}-F${fb.face_id}" }
+    } else {
+        InferredMateResult { kind: cad_core.assembly.MateKind.Coincident { axis, offset_mm: 0.0 }, anchor_a, anchor_b, label: "Verknuepfung F${fa.face_id}-F${fb.face_id}" }
+    }
+}
+
+/// Union-Find Rigid-Group compression: merges components coupled by active `MateKind.Rigid` mates
+/// into shared rigid super-bodies (reducing assembly solver DOFs from 6*N to 6*G).
+pub fn detect_rigid_groups(doc: AssemblyDocument) -> RigidGroupReport {
+    let n = doc.components.len()
+    let id_to_idx = Map.new<u32, u64>()
+    let parent = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        id_to_idx.insert(doc.components[i].id, i)
+        parent.push(i)
+    }
+    for mi in 0..doc.mates.len() {
+        let m = doc.mates[mi].clone()
+        if m.suppressed { continue }
+        let is_rigid = match m.kind {
+            cad_core.assembly.MateKind.Rigid { .. } => true,
+            _ => false,
+        }
+        if !is_rigid { continue }
+        match (id_to_idx.lookup(m.comp_a), id_to_idx.lookup(m.comp_b)) {
+            (Option.Some(ia), Option.Some(ib)) => {
+                let ra = ia
+                while parent[ra] != ra { ra = parent[ra] }
+                let rb = ib
+                while parent[rb] != rb { rb = parent[rb] }
+                if ra != rb { parent[rb] = ra }
+            }
+            _ => ()
+        }
+    }
+    let root_to_gid = Map.new<u64, u64>()
+    let comp_to_group = Map.new<u32, u64>()
+    let group_fixed = Vec.new<bool>()
+    let next_g = 0u64
+    for i in 0..n {
+        let r = i
+        while parent[r] != r { r = parent[r] }
+        let gid = match root_to_gid.lookup(r) {
+            Option.Some(g) => g,
+            Option.None => {
+                let g = next_g
+                next_g = next_g + 1u64
+                root_to_gid.insert(r, g)
+                group_fixed.push(false)
+                g
+            }
+        }
+        if doc.components[i].fixed || doc.components[i].suppressed {
+            group_fixed[gid] = true
+        }
+        comp_to_group.insert(doc.components[i].id, gid)
+    }
+    let free_groups = 0u64
+    for g in 0..group_fixed.len() {
+        if !group_fixed[g] { free_groups = free_groups + 1u64 }
+    }
+    RigidGroupReport { group_count: next_g, comp_to_group, compressed_dof_count: free_groups * 6u64 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Kinematic Motion Study with 3D AABB BVH Collision & Clearance Sweep
+// ---------------------------------------------------------------------------
+
+fn find_physics_for(doc: AssemblyDocument, comp_id: u32) -> Option<ComponentPhysicsSpec> {
+    for i in 0..doc.physics.len() {
+        if doc.physics[i].comp_id == comp_id {
+            return Option.Some(doc.physics[i].clone())
+        }
+    }
+    Option.None
+}
+
+/// Runs a multi-step kinematic sweep on `driven_comp_id` along `axis`, solving assembly mates
+/// and auditing BVH broadphase + exact AABB clearances/collisions at every frame.
+pub fn run_motion_study(
+    doc: AssemblyDocument,
+    driven_comp_id: u32,
+    kind: MotionKind,
+    axis: cad_core.assembly.MateAxis,
+    start_val: f64,
+    end_val: f64,
+    steps: u64,
+) -> MotionStudyReport {
+    let n_steps = std.num.clamp(steps, 2u64, 180u64)
+    let warnings = Vec.new<str>()
+    let comp_name = "Component_${driven_comp_id}"
+    let found_idx: Option<u64> = Option.None
+    for i in 0..doc.components.len() {
+        if doc.components[i].id == driven_comp_id {
+            found_idx = Option.Some(i)
+            comp_name = doc.components[i].name.clone()
+        }
+    }
+    if found_idx.is_none() {
+        warnings.push("Angetriebene Komponente #${driven_comp_id} nicht gefunden.")
+        return MotionStudyReport {
+            component_id: driven_comp_id, component_name: comp_name, kind, start_val, end_val, steps: 0u64
+            frames: [], any_collision: false, first_collision_value: Option.None
+            overall_min_clearance_mm: Option.None, warnings
+        }
+    }
+
+    let frames = Vec.with_capacity<MotionFrameResult>(n_steps)
+    let any_collision = false
+    let first_col: Option<f64> = Option.None
+    let overall_min_clr: Option<f64> = Option.None
+    let ax_v = cad_core.assembly.MateAxis.unit_vec(axis)
+
+    for s in 0..n_steps {
+        let frac = s.to_f64() / (n_steps - 1u64).to_f64()
+        let val = start_val + (end_val - start_val) * frac
+        let step_comps = Vec.with_capacity<cad_core.assembly.AssemblyComponent>(doc.components.len())
+        for i in 0..doc.components.len() {
+            let c = doc.components[i].clone()
+            if c.id == driven_comp_id {
+                let nt = match kind {
+                    MotionKind.TranslateMm => v3_add(c.translation_mm, v3_scale(ax_v, val)),
+                    MotionKind.RotateDeg => c.translation_mm,
+                }
+                let nr = match kind {
+                    MotionKind.RotateDeg => v3_add(c.rotation_deg, v3_scale(ax_v, val)),
+                    MotionKind.TranslateMm => c.rotation_deg,
+                }
+                step_comps.push(cad_core.assembly.AssemblyComponent {
+                    id: c.id, name: c.name, translation_mm: nt, rotation_deg: nr, fixed: true, suppressed: c.suppressed
+                })
+            } else {
+                step_comps.push(c)
+            }
+        }
+        let solved = cad_core.assembly.solve_assembly_kinematics(step_comps, doc.mates, 50.0)
+
+        // Build world-space AABBs from solved poses and run BVH broadphase collision/clearance check
+        let aabbs = Vec.new<cad_core.assembly.Aabb3D>()
+        let active_names = Vec.new<str>()
+        for i in 0..solved.poses.len() {
+            let sp = solved.poses[i]
+            match find_physics_for(doc, sp.component_id) {
+                Option.Some(ph) => {
+                    aabbs.push(transform_aabb(ph.local_aabb, sp.translation_mm, sp.rotation_deg))
+                    let nm = "C${sp.component_id}"
+                    for ci in 0..doc.components.len() {
+                        if doc.components[ci].id == sp.component_id { nm = doc.components[ci].name.clone() }
+                    }
+                    active_names.push(nm)
+                }
+                Option.None => ()
+            }
+        }
+        let pairs = cad_core.assembly.query_assembly_broadphase_pairs(aabbs, 500.0)
+        let col_cnt = 0u64
+        let col_pairs = Vec.new<str>()
+        let frame_min_clr: Option<f64> = Option.None
+        for pi in 0..pairs.len() {
+            let pr = pairs[pi]
+            let cl = cad_core.assembly.aabb_closest_points(aabbs[pr.i], aabbs[pr.j])
+            if cl.dist_mm <= 1e-6 {
+                col_cnt = col_cnt + 1u64
+                col_pairs.push("${active_names[pr.i]} <-> ${active_names[pr.j]}")
+            }
+            frame_min_clr = match frame_min_clr {
+                Option.Some(cur) => Option.Some(std.num.min(cur, cl.dist_mm)),
+                Option.None => Option.Some(cl.dist_mm),
+            }
+        }
+        let has_col = col_cnt > 0u64
+        if has_col {
+            any_collision = true
+            if first_col.is_none() { first_col = Option.Some(val) }
+        }
+        match frame_min_clr {
+            Option.Some(mc) => {
+                overall_min_clr = match overall_min_clr {
+                    Option.Some(cur) => Option.Some(std.num.min(cur, mc)),
+                    Option.None => Option.Some(mc),
+                }
+            }
+            Option.None => ()
+        }
+        frames.push(MotionFrameResult {
+            step_index: s, value: val, has_collision: has_col
+            collision_count: col_cnt, min_clearance_mm: frame_min_clr, colliding_pairs: col_pairs
+        })
+    }
+
+    MotionStudyReport {
+        component_id: driven_comp_id, component_name: comp_name, kind
+        start_val, end_val, steps: n_steps, frames, any_collision
+        first_collision_value: first_col, overall_min_clearance_mm: overall_min_clr, warnings
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exploded View, Parallel-Axis Steiner Mass/Inertia & ROS/MuJoCo URDF XML
+// ---------------------------------------------------------------------------
+
+pub fn compute_exploded_translations(doc: AssemblyDocument, factor: f64) -> Vec<[f64; 3]> {
+    let n = doc.components.len()
+    let out = Vec.with_capacity<[f64; 3]>(n)
+    if n == 0u64 { return out }
+    let cx = 0.0; let cy = 0.0; let cz = 0.0
+    for i in 0..n {
+        cx = cx + doc.components[i].translation_mm[0]
+        cy = cy + doc.components[i].translation_mm[1]
+        cz = cz + doc.components[i].translation_mm[2]
+    }
+    let inv = 1.0 / n.to_f64()
+    let center: [f64; 3] = [cx * inv, cy * inv, cz * inv]
+    for i in 0..n {
+        let p = doc.components[i].translation_mm
+        let d = v3_sub(p, center)
+        out.push(v3_add(p, v3_scale(d, factor)))
+    }
+    out
+}
+
+/// Computes assembly total mass, world COM, parallel-axis Steiner combined 3x3 inertia tensor,
+/// and grouped Bill of Materials (`BomItem`).
+pub fn compute_assembly_mass_and_inertia(doc: AssemblyDocument) -> AssemblyMassSummary {
+    let total_mass = 0.0
+    let total_vol_cm3 = 0.0
+    let com_acc: [f64; 3] = [0.0, 0.0, 0.0]
+    let comp_masses = Vec.new<f64>()
+    let comp_coms = Vec.new<[f64; 3]>()
+    let comp_boxes = Vec.new<[f64; 3]>()
+    let bom = Vec.new<cad_core.assembly.BomItem>()
+    let item_no = 0u64
+
+    for i in 0..doc.components.len() {
+        let c = doc.components[i].clone()
+        if c.suppressed { continue }
+        match find_physics_for(doc, c.id) {
+            Option.Some(ph) => {
+                let m_kg = ph.volume_mm3 * ph.density_g_cm3 * 1e-6
+                let vol_cm3 = ph.volume_mm3 * 1e-3
+                let local_c: [f64; 3] = [
+                    0.5 * (ph.local_aabb.min[0] + ph.local_aabb.max[0]),
+                    0.5 * (ph.local_aabb.min[1] + ph.local_aabb.max[1]),
+                    0.5 * (ph.local_aabb.min[2] + ph.local_aabb.max[2]),
+                ]
+                let q = cad_core.assembly.Quat.from_euler_xyz_deg(c.rotation_deg)
+                let wc = v3_add(cad_core.assembly.Quat.rot_vec(q, local_c), c.translation_mm)
+                total_mass = total_mass + m_kg
+                total_vol_cm3 = total_vol_cm3 + vol_cm3
+                com_acc = v3_add(com_acc, v3_scale(wc, m_kg))
+                comp_masses.push(m_kg)
+                comp_coms.push(wc)
+                comp_boxes.push([
+                    std.f64.abs(ph.local_aabb.max[0] - ph.local_aabb.min[0]),
+                    std.f64.abs(ph.local_aabb.max[1] - ph.local_aabb.min[1]),
+                    std.f64.abs(ph.local_aabb.max[2] - ph.local_aabb.min[2]),
+                ])
+                item_no = item_no + 1u64
+                bom.push(cad_core.assembly.BomItem {
+                    item_no, part_number: ph.part_number, name: c.name
+                    material: ph.material_label, quantity: 1u64
+                    unit_mass_grams: m_kg * 1000.0, total_mass_grams: m_kg * 1000.0
+                    volume_cm3: vol_cm3
+                })
+            }
+            Option.None => ()
+        }
+    }
+
+    let world_com: [f64; 3] = if total_mass > 1e-12 {
+        v3_scale(com_acc, 1.0 / total_mass)
+    } else { [0.0, 0.0, 0.0] }
+
+    let inert: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0..comp_masses.len() {
+        let m = comp_masses[i]
+        let b = comp_boxes[i]
+        let ixx_l = m * (b[1] * b[1] + b[2] * b[2]) / 12.0
+        let iyy_l = m * (b[0] * b[0] + b[2] * b[2]) / 12.0
+        let izz_l = m * (b[0] * b[0] + b[1] * b[1]) / 12.0
+        let r = v3_sub(comp_coms[i], world_com)
+        let r2 = v3_dot(r, r)
+        inert[0][0] = inert[0][0] + ixx_l + m * (r2 - r[0] * r[0])
+        inert[1][1] = inert[1][1] + iyy_l + m * (r2 - r[1] * r[1])
+        inert[2][2] = inert[2][2] + izz_l + m * (r2 - r[2] * r[2])
+        inert[0][1] = inert[0][1] - m * r[0] * r[1]
+        inert[1][0] = inert[0][1]
+        inert[0][2] = inert[0][2] - m * r[0] * r[2]
+        inert[2][0] = inert[0][2]
+        inert[1][2] = inert[1][2] - m * r[1] * r[2]
+        inert[2][1] = inert[1][2]
+    }
+    AssemblyMassSummary { total_mass_kg: total_mass, total_volume_cm3: total_vol_cm3, world_com_mm: world_com, inertia_kg_mm2: inert, bom }
+}
+
+pub fn sanitize_urdf_ident(raw: str, fallback: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4u64)
+    let prev_us = true
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 {
+            out.push_byte(c)
+            prev_us = c == 95u8
+        } else if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+            prev_us = false
+        } else if !prev_us && (c == 45u8 || c == 32u8 || c == 46u8 || c == 47u8) {
+            out.push_byte(95u8)
+            prev_us = true
+        }
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { return fallback.clone() }
+    let sb = std.bytes.of_str(s)
+    if sb[0] >= 48u8 && sb[0] <= 57u8 { "l_${s}" } else { s }
+}
+
+/// Generates a ROS / MuJoCo / Isaac-compatible URDF XML description (SI meters & kg)
+/// translating components into `<link>` elements and kinematic mates into a cycle-free `<joint>` tree.
+pub fn export_urdf_xml(doc: AssemblyDocument) -> UrdfExportOutput fails { AssemblyDocError } {
+    if doc.components.is_empty() {
+        fail AssemblyDocError { message: "Cannot export URDF: assembly has no components." }
+    }
+    let robot_name = sanitize_urdf_ident(doc.name, "hainbuch_robot")
+    let id_to_name = Map.new<u32, str>()
+    let id_to_pose = Map.new<u32, [f64; 3]>()
+    let used = Set.new<str>()
+    let total_mass = 0.0
+
+    let xml = std.bytes.Bytes.with_capacity(4096u64)
+    xml.push_str("<?xml version=\"1.0\"?>\n")
+    xml.push_str("<robot name=\"${robot_name}\">\n")
+
+    let link_cnt = 0u64
+    let root_id = doc.components[0].id
+    for i in 0..doc.components.len() {
+        let c = doc.components[i].clone()
+        if c.suppressed { continue }
+        if c.fixed { root_id = c.id }
+        let base = sanitize_urdf_ident(c.name, "link_${c.id}")
+        let cand = base.clone()
+        let suf = 2u64
+        while !used.insert(cand.clone()) {
+            cand = "${base}_${suf}"
+            suf = suf + 1u64
+        }
+        id_to_name.insert(c.id, cand.clone())
+        id_to_pose.insert(c.id, c.translation_mm)
+        link_cnt = link_cnt + 1u64
+
+        let m_kg = 0.1
+        let ix = 1e-4; let iy = 1e-4; let iz = 1e-4
+        match find_physics_for(doc, c.id) {
+            Option.Some(ph) => {
+                m_kg = std.num.max(ph.volume_mm3 * ph.density_g_cm3 * 1e-6, 1e-4)
+                let sx = std.f64.abs(ph.local_aabb.max[0] - ph.local_aabb.min[0]) * 1e-3
+                let sy = std.f64.abs(ph.local_aabb.max[1] - ph.local_aabb.min[1]) * 1e-3
+                let sz = std.f64.abs(ph.local_aabb.max[2] - ph.local_aabb.min[2]) * 1e-3
+                ix = std.num.max(m_kg * (sy * sy + sz * sz) / 12.0, 1e-6)
+                iy = std.num.max(m_kg * (sx * sx + sz * sz) / 12.0, 1e-6)
+                iz = std.num.max(m_kg * (sx * sx + sy * sy) / 12.0, 1e-6)
+            }
+            Option.None => ()
+        }
+        total_mass = total_mass + m_kg
+        xml.push_str("  <link name=\"${cand}\">\n")
+        xml.push_str("    <inertial>\n      <mass value=\"${m_kg}\"/>\n")
+        xml.push_str("      <inertia ixx=\"${ix}\" ixy=\"0\" ixz=\"0\" iyy=\"${iy}\" iyz=\"0\" izz=\"${iz}\"/>\n")
+        xml.push_str("    </inertial>\n")
+        xml.push_str("    <visual><geometry><mesh filename=\"${robot_name}_meshes/${cand}.stl\" scale=\"0.001 0.001 0.001\"/></geometry></visual>\n")
+        xml.push_str("  </link>\n")
+    }
+
+    // BFS spanning tree of mates from root_id so joints form a strictly cycle-free URDF tree
+    let connected = Set.new<u32>()
+    let _ = connected.insert(root_id)
+    let joint_cnt = 0u64
+    let progress = true
+    while progress {
+        progress = false
+        for mi in 0..doc.mates.len() {
+            let m = doc.mates[mi].clone()
+            if m.suppressed { continue }
+            let ca_in = connected.contains(m.comp_a)
+            let cb_in = connected.contains(m.comp_b)
+            if ca_in == cb_in { continue }
+            let par_id = if ca_in { m.comp_a } else { m.comp_b }
+            let ch_id = if ca_in { m.comp_b } else { m.comp_a }
+            match (id_to_name.lookup(par_id), id_to_name.lookup(ch_id)) {
+                (Option.Some(par_n), Option.Some(ch_n)) => {
+                    let _ = connected.insert(ch_id)
+                    progress = true
+                    joint_cnt = joint_cnt + 1u64
+                    let jname = sanitize_urdf_ident(m.name, "joint_${joint_cnt}")
+                    let jtype = match m.kind {
+                        cad_core.assembly.MateKind.Revolute { .. } => "revolute",
+                        cad_core.assembly.MateKind.Slider { .. } => "prismatic",
+                        cad_core.assembly.MateKind.LimitDistance { .. } => "prismatic",
+                        _ => "fixed",
+                    }
+                    let ax: [f64; 3] = match m.kind {
+                        cad_core.assembly.MateKind.Revolute { axis, .. } => cad_core.assembly.MateAxis.unit_vec(axis),
+                        cad_core.assembly.MateKind.Slider { axis, .. } => cad_core.assembly.MateAxis.unit_vec(axis),
+                        cad_core.assembly.MateKind.LimitDistance { axis, .. } => cad_core.assembly.MateAxis.unit_vec(axis),
+                        _ => [0.0, 1.0, 0.0],
+                    }
+                    let tp = id_to_pose.lookup(par_id) ?? [0.0, 0.0, 0.0]
+                    let tc = id_to_pose.lookup(ch_id) ?? [0.0, 0.0, 0.0]
+                    let ox = (tc[0] - tp[0]) * 1e-3
+                    let oy = (tc[1] - tp[1]) * 1e-3
+                    let oz = (tc[2] - tp[2]) * 1e-3
+                    xml.push_str("  <joint name=\"${jname}\" type=\"${jtype}\">\n")
+                    xml.push_str("    <parent link=\"${par_n}\"/>\n")
+                    xml.push_str("    <child link=\"${ch_n}\"/>\n")
+                    xml.push_str("    <origin xyz=\"${ox} ${oy} ${oz}\" rpy=\"0 0 0\"/>\n")
+                    if jtype != "fixed" {
+                        xml.push_str("    <axis xyz=\"${ax[0]} ${ax[1]} ${ax[2]}\"/>\n")
+                        xml.push_str("    <limit lower=\"-3.14159\" upper=\"3.14159\" effort=\"1000\" velocity=\"10\"/>\n")
+                    }
+                    xml.push_str("  </joint>\n")
+                }
+                _ => ()
+            }
+        }
+    }
+    xml.push_str("</robot>\n")
+    UrdfExportOutput { robot_name, link_count: link_cnt, joint_count: joint_cnt, total_mass_kg: total_mass, xml: xml.into_str_lossy() }
+}

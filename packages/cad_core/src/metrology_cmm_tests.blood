@@ -1,0 +1,76 @@
+namespace cad_core.metrology_cmm_tests
+
+test "cmm_csv_parser_bvh_icp_and_three_state_gdt_metrology" {
+    // 1. Parse CSV/XYZ with header & comment lines
+    let csv = "# CMM scan\nX,Y,Z\n0.0,0.0,0.0\n10.0;0.0;0.0\n10.0 10.0 0.0\n"
+    let pts = cad_core.metrology_cmm.parse_cmm_xyz_csv(csv)?
+    assert(pts.len() == 3u64 && std.f64.abs(pts[1][0] - 10.0) < 1e-9)
+
+    // 2. BVH CMM inspection on a 20x20x20 cube with well-conditioned 3D points (all 6 faces sampled -> rank 6!)
+    let cube = cad_core.metrology_cmm.CmmReferenceMesh {
+        positions: [
+            [0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0],
+            [0.0, 0.0, 20.0], [20.0, 0.0, 20.0], [20.0, 20.0, 20.0], [0.0, 20.0, 20.0],
+        ]
+        indices: [
+            0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+            4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+            0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+            1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+            2u32, 3u32, 7u32, 2u32, 7u32, 6u32,
+            3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+        ]
+        chordal_deflection_mm: 0.001
+    }
+    // Sample points on all 6 faces shifted slightly by +0.002 mm (within 0.05 mm tolerance!)
+    let scan: Vec<[f64; 3]> = [
+        [5.0, 5.0, -0.002], [15.0, 5.0, -0.002], [10.0, 15.0, -0.002],
+        [5.0, 5.0, 20.002], [15.0, 15.0, 20.002], [10.0, 5.0, 20.002],
+        [5.0, -0.002, 5.0], [15.0, -0.002, 15.0], [10.0, -0.002, 10.0],
+        [5.0, 20.002, 5.0], [15.0, 20.002, 15.0], [10.0, 20.002, 10.0],
+        [-0.002, 5.0, 5.0], [-0.002, 15.0, 15.0], [-0.002, 10.0, 10.0],
+        [20.002, 5.0, 5.0], [20.002, 15.0, 15.0], [20.002, 10.0, 10.0],
+    ]
+    let opts = cad_core.metrology_cmm.CmmInspectionOptions.default()
+    opts.tolerance_mm = 0.050
+    let rep = cad_core.metrology_cmm.inspect_cmm_point_cloud(scan, cube, opts)
+    assert(rep.point_count == 18u64 && rep.registration_verified)
+    assert(rep.rms_deviation_um < 5.0)
+    assert(rep.verdict == cad_core.metrology_cmm.GdtVerdict.Pass)
+
+    // 3. Strict 3-state B-Rep GD&T metrology: missing face MUST be NotVerified (NEVER Pass!),
+    //    unsupported Position without full 3D datum frame MUST be NotVerified, flat face MUST Pass!
+    let faces = [
+        cad_core.metrology_cmm.MetrologyFaceInput {
+            id: 1u32, surface_kind: cad_core.tnp.SurfaceKind.Cylinder, area_mm2: 3141.6
+            centroid: [25.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0], axis_origin: [0.0, 0.0, 0.0]
+            radius_mm: 25.0, max_perp_chord_mm: 0.5
+            vertices: [[25.0, 0.0, 0.0], [0.0, 20.0, 25.0], [-25.0, 40.0, 0.0], [0.0, 10.0, -25.0]]
+        },
+        cad_core.metrology_cmm.MetrologyFaceInput {
+            id: 2u32, surface_kind: cad_core.tnp.SurfaceKind.Plane, area_mm2: 1963.5
+            centroid: [0.0, 40.0, 0.0], normal: [0.0, 1.0, 0.0], axis_origin: [0.0, 40.0, 0.0]
+            radius_mm: 0.0, max_perp_chord_mm: 0.0
+            vertices: [[10.0, 40.0, 0.0], [-10.0, 40.001, 0.0], [0.0, 40.0, 10.0]]
+        },
+    ]
+    let callouts = [
+        cad_core.metrology_cmm.GdtCalloutSpec {
+            symbol: cad_core.metrology_cmm.GdtSymbol.Flatness, tolerance_mm: 0.010
+            target_face_id: Option.Some(2u32), datum_primary: Option.None, datum_secondary: Option.None, label: "Flatness F2"
+        },
+        cad_core.metrology_cmm.GdtCalloutSpec {
+            symbol: cad_core.metrology_cmm.GdtSymbol.Cylindricity, tolerance_mm: 0.010
+            target_face_id: Option.Some(99u32), datum_primary: Option.None, datum_secondary: Option.None, label: "Missing F99"
+        },
+        cad_core.metrology_cmm.GdtCalloutSpec {
+            symbol: cad_core.metrology_cmm.GdtSymbol.Position, tolerance_mm: 0.050
+            target_face_id: Option.Some(1u32), datum_primary: Option.Some("A"), datum_secondary: Option.None, label: "Position F1"
+        },
+    ]
+    let mrep = cad_core.metrology_cmm.inspect_brep_metrology(faces, callouts, Option.Some(1u32))
+    assert(mrep.passed_count == 1u64 && mrep.failed_count == 0u64 && mrep.not_verified_count == 2u64)
+    assert(mrep.gdt_results[0].verdict == cad_core.metrology_cmm.GdtVerdict.Pass)
+    assert(mrep.gdt_results[1].verdict == cad_core.metrology_cmm.GdtVerdict.NotVerified)
+    assert(mrep.gdt_results[2].verdict == cad_core.metrology_cmm.GdtVerdict.NotVerified)
+}

@@ -1,0 +1,825 @@
+namespace cad_core.metrology_cmm
+
+// ============================================================================
+// BVH-Accelerated CMM Point-Cloud Inspection (ICP Point-to-Plane + Kabsch +
+// GLS Spatial Registration Covariance) & Strict 3-State ISO 1101 B-Rep GD&T
+// Metrology with 3-Source Per-Feature Measurement Uncertainty
+// (1:1 Pure-Blood Port of crates/hainbuch-core/src/metrology.rs)
+// ============================================================================
+
+const F32_EPSILON: f64 = 1.1920928955078125e-7
+const RAD_TO_DEG: f64 = 57.2957795130823208768
+
+pub struct CmmError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum GdtVerdict {
+    Pass,
+    Fail,
+    NotVerified,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum GdtSymbol {
+    Flatness,
+    Straightness,
+    Circularity,
+    Cylindricity,
+    Parallelism,
+    Perpendicularity,
+    Angularity,
+    Concentricity,
+    Position,
+    CircularRunout,
+    TotalRunout,
+    ProfileSurface,
+}
+
+pub struct GdtCalloutSpec {
+    pub symbol: GdtSymbol,
+    pub tolerance_mm: f64,
+    pub target_face_id: Option<u32>,
+    pub datum_primary: Option<str>,
+    pub datum_secondary: Option<str>,
+    pub label: str,
+}
+
+pub struct MetrologyFaceInput {
+    pub id: u32,
+    pub surface_kind: cad_core.tnp.SurfaceKind,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub normal: [f64; 3],
+    pub axis_origin: [f64; 3],
+    pub radius_mm: f64,
+    pub vertices: Vec<[f64; 3]>,
+    pub max_perp_chord_mm: f64,
+}
+
+@derive(std.Json)
+pub struct FaceMetrologyEntry {
+    pub face_id: u32,
+    pub area_mm2: f64,
+    pub radius_mm: Option<f64>,
+    pub axis_eccentricity_um: Option<f64>,
+    pub axis_tilt_deg: Option<f64>,
+    pub circularity_um: Option<f64>,
+    pub cylindricity_um: Option<f64>,
+    pub total_runout_um: Option<f64>,
+    pub concentricity_um: Option<f64>,
+    pub flatness_um: Option<f64>,
+    pub perpendicularity_um: Option<f64>,
+    pub parallelism_um: Option<f64>,
+    pub tessellation_sag_um: f64,
+    pub uncertainty_um: f64,
+}
+
+@derive(std.Json)
+pub struct GdtAuditResult {
+    pub label: str,
+    pub symbol: GdtSymbol,
+    pub face_id: Option<u32>,
+    pub tolerance_mm: f64,
+    pub measured_mm: Option<f64>,
+    pub uncertainty_um: f64,
+    pub verdict: GdtVerdict,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct BrepMetrologyReport {
+    pub datum_axis_face_id: Option<u32>,
+    pub datum_plane_face_id: Option<u32>,
+    pub max_radial_runout_um: f64,
+    pub max_axial_runout_um: f64,
+    pub max_flatness_um: f64,
+    pub max_concentricity_um: f64,
+    pub passed_count: u64,
+    pub failed_count: u64,
+    pub not_verified_count: u64,
+    pub entries: Vec<FaceMetrologyEntry>,
+    pub gdt_results: Vec<GdtAuditResult>,
+}
+
+pub struct CmmReferenceMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub chordal_deflection_mm: f64,
+}
+
+@derive(std.Copy, std.Json)
+pub struct CmmInspectionOptions {
+    pub tolerance_mm: f64,
+    pub max_icp_iterations: u64,
+    pub probe_uncertainty_um: f64,
+    pub spatial_corr_len_mm: f64,
+    pub align_icp: bool,
+}
+
+pub fn CmmInspectionOptions.default() -> CmmInspectionOptions {
+    CmmInspectionOptions {
+        tolerance_mm: 0.025,
+        max_icp_iterations: 20u64,
+        probe_uncertainty_um: 1.5,
+        spatial_corr_len_mm: 10.0,
+        align_icp: true,
+    }
+}
+
+@derive(std.Json)
+pub struct CmmInspectionReport {
+    pub verdict: GdtVerdict,
+    pub point_count: u64,
+    pub icp_iterations: u64,
+    pub registration_verified: bool,
+    pub rms_deviation_um: f64,
+    pub max_abs_deviation_um: f64,
+    pub p95_abs_deviation_um: f64,
+    pub mean_signed_deviation_um: f64,
+    pub combined_uncertainty_um: f64,
+    pub tolerance_um: f64,
+    pub in_tolerance_count: u64,
+    pub out_of_tolerance_count: u64,
+    pub signed_deviations_um: Vec<f64>,
+    pub warnings: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. Vector Helpers & CMM CSV / XYZ Parser (1:1 Port)
+// ---------------------------------------------------------------------------
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+fn scale3(a: [f64; 3], s: f64) -> [f64; 3] { [a[0] * s, a[1] * s, a[2] * s] }
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn norm3(a: [f64; 3]) -> f64 { std.f64.sqrt(dot3(a, a)) }
+fn unit3_opt(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = norm3(a)
+    if std.f64.is_finite(l) && l > 1e-12 { Option.Some([a[0] / l, a[1] / l, a[2] / l]) } else { Option.None }
+}
+
+fn tokenize_cmm_line(line: str) -> Vec<str> {
+    let norm = line.replace(",", " ").replace(";", " ").replace("\t", " ")
+    let raw = norm.split(" ")
+    let out = Vec.new<str>()
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Parses ASCII XYZ, CSV, semicolon-CSV, or whitespace-delimited CMM inspection points (mm).
+pub fn parse_cmm_xyz_csv(text: str) -> Vec<[f64; 3]> fails { CmmError } {
+    let pts = Vec.new<[f64; 3]>()
+    let lines = text.lines()
+    let seen_non_comment = false
+    for line_idx in 0..lines.len() {
+        let line = lines[line_idx].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("//") { continue }
+        let is_first_content = !seen_non_comment
+        seen_non_comment = true
+        let toks = tokenize_cmm_line(line)
+        if toks.len() < 3u64 { continue }
+        match (parse_f64_opt(toks[0]), parse_f64_opt(toks[1]), parse_f64_opt(toks[2])) {
+            (Option.Some(x), Option.Some(y), Option.Some(z)) => {
+                if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) {
+                    pts.push([x, y, z])
+                } else {
+                    fail CmmError { message: "Nicht-endliche CMM-Koordinaten in Zeile ${line_idx + 1u64}" }
+                }
+            }
+            _ => {
+                if is_first_content && pts.is_empty() { continue }
+                fail CmmError { message: "Ungueltige CMM-Koordinatenzeile ${line_idx + 1u64}: '${line}'" }
+            }
+        }
+    }
+    if pts.is_empty() {
+        fail CmmError { message: "Keine gueltigen 3D-Messpunkte in CMM-Daten gefunden." }
+    }
+    pts
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact Closest Point on Triangle (Ericson §5.1.5) & 3D Triangle BVH
+// ---------------------------------------------------------------------------
+
+pub fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub3(b, a)
+    let ac = sub3(c, a)
+    let ap = sub3(p, a)
+    let d1 = dot3(ab, ap)
+    let d2 = dot3(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+
+    let bp = sub3(p, b)
+    let d3 = dot3(ab, bp)
+    let d4 = dot3(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return add3(a, scale3(ab, v))
+    }
+
+    let cp = sub3(p, c)
+    let d5 = dot3(ab, cp)
+    let d6 = dot3(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return add3(a, scale3(ac, w))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return add3(b, scale3(sub3(c, b), w))
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    add3(a, add3(scale3(ab, v), scale3(ac, w)))
+}
+
+struct TriPrim {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+    pub c: [f64; 3],
+    pub normal: [f64; 3],
+    pub bmin: [f64; 3],
+    pub bmax: [f64; 3],
+    pub center: [f64; 3],
+}
+
+struct TriBvhNode {
+    pub bmin: [f64; 3],
+    pub bmax: [f64; 3],
+    pub left: u64,
+    pub right: u64,
+    pub start: u64,
+    pub count: u64,
+}
+
+struct TriBvh {
+    pub tris: Vec<TriPrim>,
+    pub order: Vec<u64>,
+    pub nodes: Vec<TriBvhNode>,
+}
+
+fn point_aabb_dist_sq(p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> f64 {
+    let s = 0.0
+    for k in 0..3 {
+        if p[k] < bmin[k] { let d = bmin[k] - p[k]; s = s + d * d }
+        else if p[k] > bmax[k] { let d = p[k] - bmax[k]; s = s + d * d }
+    }
+    s
+}
+
+fn build_tri_bvh_rec(
+    tris: [TriPrim],
+    mut order: Vec<u64>,
+    mut nodes: Vec<TriBvhNode>,
+    start: u64,
+    count: u64,
+) -> u64 {
+    let bmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let bmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    let cmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let cmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    for i in start..(start + count) {
+        let tr = tris[order[i]]
+        for k in 0..3 {
+            bmin[k] = std.num.min(bmin[k], tr.bmin[k])
+            bmax[k] = std.num.max(bmax[k], tr.bmax[k])
+            cmin[k] = std.num.min(cmin[k], tr.center[k])
+            cmax[k] = std.num.max(cmax[k], tr.center[k])
+        }
+    }
+    let idx = nodes.len()
+    let sentinel = 18446744073709551615u64
+    nodes.push(TriBvhNode { bmin, bmax, left: sentinel, right: sentinel, start, count })
+    if count <= 8u64 { return idx }
+
+    let ex = cmax[0] - cmin[0]
+    let ey = cmax[1] - cmin[1]
+    let ez = cmax[2] - cmin[2]
+    let axis = if ex >= ey && ex >= ez { 0u64 } else if ey >= ez { 1u64 } else { 2u64 }
+    let span = cmax[axis] - cmin[axis]
+    if span <= 1e-12 { return idx }
+    let pivot = 0.5 * (cmin[axis] + cmax[axis])
+
+    let mid = start
+    for i in start..(start + count) {
+        if tris[order[i]].center[axis] < pivot {
+            let tmp = order[mid]
+            order[mid] = order[i]
+            order[i] = tmp
+            mid = mid + 1u64
+        }
+    }
+    if mid == start || mid == start + count {
+        mid = start + count / 2u64
+    }
+    let left_id = build_tri_bvh_rec(tris, mut order, mut nodes, start, mid - start)
+    let right_id = build_tri_bvh_rec(tris, mut order, mut nodes, mid, start + count - mid)
+    nodes[idx].left = left_id
+    nodes[idx].right = right_id
+    nodes[idx].count = 0u64
+    idx
+}
+
+fn build_tri_bvh(mesh: CmmReferenceMesh) -> TriBvh {
+    let n_tri = mesh.indices.len() / 3u64
+    let n_pos = mesh.positions.len()
+    let tris = Vec.with_capacity<TriPrim>(n_tri)
+    let order = Vec.with_capacity<u64>(n_tri)
+    for t in 0..n_tri {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+        let a = mesh.positions[i0]
+        let b = mesh.positions[i1]
+        let c = mesh.positions[i2]
+        let cr = cross3(sub3(b, a), sub3(c, a))
+        let nrm: [f64; 3] = match unit3_opt(cr) { Option.Some(u) => u, Option.None => [0.0, 0.0, 1.0] }
+        let bmin: [f64; 3] = [
+            std.num.min(a[0], std.num.min(b[0], c[0])),
+            std.num.min(a[1], std.num.min(b[1], c[1])),
+            std.num.min(a[2], std.num.min(b[2], c[2])),
+        ]
+        let bmax: [f64; 3] = [
+            std.num.max(a[0], std.num.max(b[0], c[0])),
+            std.num.max(a[1], std.num.max(b[1], c[1])),
+            std.num.max(a[2], std.num.max(b[2], c[2])),
+        ]
+        let center: [f64; 3] = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0]
+        order.push(tris.len())
+        tris.push(TriPrim { a, b, c, normal: nrm, bmin, bmax, center })
+    }
+    let nodes = Vec.with_capacity<TriBvhNode>(tris.len() * 2u64 + 1u64)
+    if !tris.is_empty() {
+        let _ = build_tri_bvh_rec(tris, mut order, mut nodes, 0u64, tris.len())
+    }
+    TriBvh { tris, order, nodes }
+}
+
+@derive(std.Copy)
+struct ClosestTriHit {
+    pub closest: [f64; 3],
+    pub normal: [f64; 3],
+    pub signed_dist_mm: f64,
+    pub dist_sq: f64,
+}
+
+fn query_tri_bvh(bvh: TriBvh, p: [f64; 3]) -> ClosestTriHit {
+    let sentinel = 18446744073709551615u64
+    let best = ClosestTriHit { closest: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], signed_dist_mm: 0.0, dist_sq: 1e300 }
+    if bvh.nodes.is_empty() { return best }
+    let stack = Vec.with_capacity<u64>(64u64)
+    stack.push(0u64)
+    while !stack.is_empty() {
+        let nid = stack.pop() ?? 0u64
+        let nd = bvh.nodes[nid]
+        if point_aabb_dist_sq(p, nd.bmin, nd.bmax) > best.dist_sq { continue }
+        if nd.left == sentinel {
+            for i in nd.start..(nd.start + nd.count) {
+                let tr = bvh.tris[bvh.order[i]]
+                let q = closest_point_on_triangle(p, tr.a, tr.b, tr.c)
+                let diff = sub3(p, q)
+                let d2 = dot3(diff, diff)
+                if d2 < best.dist_sq {
+                    let sgn = if dot3(diff, tr.normal) >= 0.0 { 1.0 } else { -1.0 }
+                    best = ClosestTriHit { closest: q, normal: tr.normal, signed_dist_mm: sgn * std.f64.sqrt(d2), dist_sq: d2 }
+                }
+            }
+        } else {
+            let dl = point_aabb_dist_sq(p, bvh.nodes[nd.left].bmin, bvh.nodes[nd.left].bmax)
+            let dr = point_aabb_dist_sq(p, bvh.nodes[nd.right].bmin, bvh.nodes[nd.right].bmax)
+            if dl < dr {
+                if dr <= best.dist_sq { stack.push(nd.right) }
+                if dl <= best.dist_sq { stack.push(nd.left) }
+            } else {
+                if dl <= best.dist_sq { stack.push(nd.left) }
+                if dr <= best.dist_sq { stack.push(nd.right) }
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full CMM Point-Cloud Inspector (BVH + Point-to-Plane ICP + GLS Covariance)
+// ---------------------------------------------------------------------------
+
+pub fn inspect_cmm_point_cloud(
+    raw_points: [[f64; 3]],
+    ref_mesh: CmmReferenceMesh,
+    opts: CmmInspectionOptions,
+) -> CmmInspectionReport {
+    let n = raw_points.len()
+    let tol_um = opts.tolerance_mm * 1000.0
+    let warnings = Vec.new<str>()
+    if n < 3u64 || ref_mesh.indices.len() < 3u64 {
+        warnings.push("Zu wenige Messpunkte oder leeres Referenznetz.")
+        return CmmInspectionReport {
+            verdict: GdtVerdict.NotVerified, point_count: n, icp_iterations: 0u64
+            registration_verified: false, rms_deviation_um: 0.0, max_abs_deviation_um: 0.0
+            p95_abs_deviation_um: 0.0, mean_signed_deviation_um: 0.0
+            combined_uncertainty_um: 0.0, tolerance_um: tol_um
+            in_tolerance_count: 0u64, out_of_tolerance_count: 0u64
+            signed_deviations_um: [], warnings
+        }
+    }
+
+    let bvh = build_tri_bvh(ref_mesh)
+    let pts = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0..n { pts.push(raw_points[i]) }
+
+    let icp_iters = 0u64
+    if opts.align_icp {
+        for it in 0..opts.max_icp_iterations {
+            let p_vecs = Vec.with_capacity<cad_core.materials.Vec3>(n)
+            let q_vecs = Vec.with_capacity<cad_core.materials.Vec3>(n)
+            let n_vecs = Vec.with_capacity<cad_core.materials.Vec3>(n)
+            for i in 0..n {
+                let hit = query_tri_bvh(bvh, pts[i])
+                p_vecs.push(cad_core.materials.Vec3 { x: pts[i][0], y: pts[i][1], z: pts[i][2] })
+                q_vecs.push(cad_core.materials.Vec3 { x: hit.closest[0], y: hit.closest[1], z: hit.closest[2] })
+                n_vecs.push(cad_core.materials.Vec3 { x: hit.normal[0], y: hit.normal[1], z: hit.normal[2] })
+            }
+            let step_opt = cad_core.metrology.point_to_plane_step(p_vecs, q_vecs, n_vecs, 1e-6)
+            icp_iters = it + 1u64
+            match step_opt {
+                Option.Some(rt) => {
+                    let r_step = rt.0
+                    let t_step = rt.1
+                    let max_move = 0.0
+                    for i in 0..n {
+                        let pv = cad_core.materials.Vec3 { x: pts[i][0], y: pts[i][1], z: pts[i][2] }
+                        let rv = cad_core.metrology.Mat3.mul_vec(r_step, pv)
+                        let np: [f64; 3] = [rv.x + t_step.x, rv.y + t_step.y, rv.z + t_step.z]
+                        let mv = norm3(sub3(np, pts[i]))
+                        if mv > max_move { max_move = mv }
+                        pts[i] = np
+                    }
+                    if max_move < 1e-6 { break }
+                }
+                Option.None => break,
+            }
+        }
+    }
+
+    // Final signed deviations, GLS registration covariance & 3-source uncertainty
+    let devs_mm = Vec.with_capacity<f64>(n)
+    let devs_um = Vec.with_capacity<f64>(n)
+    let abs_devs_um = Vec.with_capacity<f64>(n)
+    let q_final = Vec.with_capacity<cad_core.materials.Vec3>(n)
+    let n_final = Vec.with_capacity<cad_core.materials.Vec3>(n)
+    let sq_sum = 0.0
+    let sum_signed = 0.0
+    let max_abs = 0.0
+    let in_tol = 0u64
+    let out_tol = 0u64
+
+    for i in 0..n {
+        let hit = query_tri_bvh(bvh, pts[i])
+        let d_mm = hit.signed_dist_mm
+        let d_um = d_mm * 1000.0
+        let ad = std.f64.abs(d_um)
+        devs_mm.push(d_mm)
+        devs_um.push(d_um)
+        abs_devs_um.push(ad)
+        q_final.push(cad_core.materials.Vec3 { x: hit.closest[0], y: hit.closest[1], z: hit.closest[2] })
+        n_final.push(cad_core.materials.Vec3 { x: hit.normal[0], y: hit.normal[1], z: hit.normal[2] })
+        sq_sum = sq_sum + d_um * d_um
+        sum_signed = sum_signed + d_um
+        if ad > max_abs { max_abs = ad }
+        if ad <= tol_um + 1e-6 { in_tol = in_tol + 1u64 } else { out_tol = out_tol + 1u64 }
+    }
+    let rms_um = std.f64.sqrt(sq_sum / n.to_f64())
+    let mean_signed = sum_signed / n.to_f64()
+
+    // Insertion sort abs_devs_um for exact P95
+    for i in 1..abs_devs_um.len() {
+        let key = abs_devs_um[i]
+        let j = i
+        while j > 0u64 && abs_devs_um[j - 1u64] > key {
+            abs_devs_um[j] = abs_devs_um[j - 1u64]
+            j = j - 1u64
+        }
+        abs_devs_um[j] = key
+    }
+    let p95_idx = std.num.min(((n.to_f64() * 0.95).to_u64()), n - 1u64)
+    let p95_um = abs_devs_um[p95_idx]
+
+    let cov = cad_core.metrology.compute_icp_registration_covariance(q_final, n_final, devs_mm)
+    let reg_verified = cad_core.metrology.CovarianceResult.is_verified(cov)
+    let u_reg_um = match cov {
+        cad_core.metrology.CovarianceResult.Verified(rc) => rc.max_point_u_reg_um,
+        _ => {
+            warnings.push("ICP-Registrierungskovarianz rangdefizient oder nicht verifiziert — Ergebnis auf NOT_VERIFIED gesetzt.")
+            0.0
+        }
+    }
+    let u_tess_um = std.num.max(ref_mesh.chordal_deflection_mm, 0.0) * 1000.0
+    let u_comb_um = std.f64.sqrt(
+        opts.probe_uncertainty_um * opts.probe_uncertainty_um
+        + u_tess_um * u_tess_um
+        + u_reg_um * u_reg_um
+    )
+
+    let verdict = if !reg_verified {
+        GdtVerdict.NotVerified
+    } else if out_tol > 0u64 {
+        GdtVerdict.Fail
+    } else if max_abs + u_comb_um <= tol_um + 1e-6 {
+        GdtVerdict.Pass
+    } else {
+        warnings.push("Messunsicherheit (${u_comb_um} um) ueberlappt Toleranzgrenze — ISO 14253-1 Entscheidungsregel -> NOT_VERIFIED.")
+        GdtVerdict.NotVerified
+    }
+
+    CmmInspectionReport {
+        verdict, point_count: n, icp_iterations: icp_iters
+        registration_verified: reg_verified
+        rms_deviation_um: rms_um, max_abs_deviation_um: max_abs
+        p95_abs_deviation_um: p95_um, mean_signed_deviation_um: mean_signed
+        combined_uncertainty_um: u_comb_um, tolerance_um: tol_um
+        in_tolerance_count: in_tol, out_of_tolerance_count: out_tol
+        signed_deviations_um: devs_um, warnings
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Strict 3-State B-Rep GD&T Metrology Inspector (1:1 Port)
+// ---------------------------------------------------------------------------
+
+/// Measures per-face geometric form/orientation/runout errors with actual tessellation chordal sag
+/// and audits every ISO 1101 `GdtCalloutSpec` using strict 3-state `Pass / Fail / NotVerified`
+/// (unmeasurable or missing faces NEVER silently pass).
+pub fn inspect_brep_metrology(
+    faces: [MetrologyFaceInput],
+    callouts: [GdtCalloutSpec],
+    datum_axis_face_id: Option<u32>,
+) -> BrepMetrologyReport {
+    let max_coord = 1.0
+    for fi in 0..faces.len() {
+        for vi in 0..faces[fi].vertices.len() {
+            let p = faces[fi].vertices[vi]
+            max_coord = std.num.max(max_coord, std.num.max(std.f64.abs(p[0]), std.num.max(std.f64.abs(p[1]), std.f64.abs(p[2]))))
+        }
+    }
+    let u_quant_um = std.num.max(max_coord * F32_EPSILON * 2.0 * 1000.0, 0.2)
+
+    // 1. Primary Datum Axis A (explicit face or largest-area cylinder/cone)
+    let datum_a_idx: Option<u64> = Option.None
+    let best_area_a = -1.0
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let is_cyl = f.surface_kind == cad_core.tnp.SurfaceKind.Cylinder || f.surface_kind == cad_core.tnp.SurfaceKind.Cone
+        match datum_axis_face_id {
+            Option.Some(req) => { if f.id == req && is_cyl { datum_a_idx = Option.Some(fi) } }
+            Option.None => {
+                if is_cyl && f.area_mm2 > best_area_a {
+                    best_area_a = f.area_mm2
+                    datum_a_idx = Option.Some(fi)
+                }
+            }
+        }
+    }
+    let (datum_a_fid, datum_a_orig, datum_a_dir): (Option<u32>, [f64; 3], [f64; 3]) = match datum_a_idx {
+        Option.Some(idx) => (
+            Option.Some(faces[idx].id),
+            faces[idx].axis_origin,
+            unit3_opt(faces[idx].normal) ?? [0.0, 1.0, 0.0],
+        ),
+        Option.None => (Option.None, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    }
+
+    // 2. Primary Datum Plane B (largest planar face normal to Datum A)
+    let datum_b_idx: Option<u64> = Option.None
+    let best_area_b = -1.0
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        if f.surface_kind == cad_core.tnp.SurfaceKind.Plane {
+            match unit3_opt(f.normal) {
+                Option.Some(n) => {
+                    if std.f64.abs(dot3(n, datum_a_dir)) > 0.95 && f.area_mm2 > best_area_b {
+                        best_area_b = f.area_mm2
+                        datum_b_idx = Option.Some(fi)
+                    }
+                }
+                Option.None => ()
+            }
+        }
+    }
+    let datum_b_fid: Option<u32> = match datum_b_idx { Option.Some(i) => Option.Some(faces[i].id), Option.None => Option.None }
+    let datum_b_norm: [f64; 3] = match datum_b_idx {
+        Option.Some(i) => unit3_opt(faces[i].normal) ?? datum_a_dir,
+        Option.None => datum_a_dir,
+    }
+
+    // 3. Measure every face
+    let entries = Vec.with_capacity<FaceMetrologyEntry>(faces.len())
+    let max_rad_ro = 0.0
+    let max_ax_ro = 0.0
+    let max_flat = 0.0
+    let max_conc = 0.0
+
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let nv = f.vertices.len()
+        let sag_um = if f.radius_mm > 1e-4 && f.max_perp_chord_mm > 1e-6 {
+            let half_c = std.num.min(0.5 * f.max_perp_chord_mm, f.radius_mm * 0.9999)
+            (f.radius_mm - std.f64.sqrt(f.radius_mm * f.radius_mm - half_c * half_c)) * 1000.0
+        } else { 0.0 }
+        let u_method_um = 0.25
+        let u_tot_um = std.f64.sqrt(u_quant_um * u_quant_um + sag_um * sag_um + u_method_um * u_method_um)
+
+        let rad_opt: Option<f64> = Option.None
+        let ecc_opt: Option<f64> = Option.None
+        let tilt_opt: Option<f64> = Option.None
+        let circ_opt: Option<f64> = Option.None
+        let cyl_opt: Option<f64> = Option.None
+        let tro_opt: Option<f64> = Option.None
+        let conc_opt: Option<f64> = Option.None
+        let flat_opt: Option<f64> = Option.None
+        let perp_opt: Option<f64> = Option.None
+        let para_opt: Option<f64> = Option.None
+
+        if f.surface_kind == cad_core.tnp.SurfaceKind.Plane && nv >= 3u64 {
+            match unit3_opt(f.normal) {
+                Option.Some(nf) => {
+                    let d_min = 1e30; let d_max = -1e30
+                    let a_min = 1e30; let a_max = -1e30
+                    for vi in 0..nv {
+                        let rel = sub3(f.vertices[vi], f.centroid)
+                        let dn = dot3(rel, nf)
+                        d_min = std.num.min(d_min, dn); d_max = std.num.max(d_max, dn)
+                        let da = dot3(rel, datum_b_norm)
+                        a_min = std.num.min(a_min, da); a_max = std.num.max(a_max, da)
+                    }
+                    let flat_um = (d_max - d_min) * 1000.0
+                    flat_opt = Option.Some(flat_um)
+                    if flat_um > max_flat { max_flat = flat_um }
+                    let cos_a = std.num.clamp(std.f64.abs(dot3(nf, datum_a_dir)), 0.0, 1.0)
+                    let ang_a = std.f64.acos(cos_a) * RAD_TO_DEG
+                    tilt_opt = Option.Some(ang_a)
+                    if cos_a > 0.7 {
+                        let ax_ro = (a_max - a_min) * 1000.0
+                        perp_opt = Option.Some(ax_ro)
+                        para_opt = Option.Some(ax_ro)
+                        tro_opt = Option.Some(ax_ro)
+                        if ax_ro > max_ax_ro { max_ax_ro = ax_ro }
+                    }
+                }
+                Option.None => ()
+            }
+        } else if (f.surface_kind == cad_core.tnp.SurfaceKind.Cylinder || f.surface_kind == cad_core.tnp.SurfaceKind.Cone) && nv >= 3u64 {
+            rad_opt = Option.Some(f.radius_mm)
+            match unit3_opt(f.normal) {
+                Option.Some(ax_f) => {
+                    // Own-axis cylindricity & circularity
+                    let r_own_min = 1e30; let r_own_max = -1e30
+                    let r_dat_min = 1e30; let r_dat_max = -1e30
+                    for vi in 0..nv {
+                        let p = f.vertices[vi]
+                        let v_own = sub3(p, f.axis_origin)
+                        let p_own = sub3(v_own, scale3(ax_f, dot3(v_own, ax_f)))
+                        let ro = norm3(p_own)
+                        r_own_min = std.num.min(r_own_min, ro); r_own_max = std.num.max(r_own_max, ro)
+
+                        let v_dat = sub3(p, datum_a_orig)
+                        let p_dat = sub3(v_dat, scale3(datum_a_dir, dot3(v_dat, datum_a_dir)))
+                        let rd = norm3(p_dat)
+                        r_dat_min = std.num.min(r_dat_min, rd); r_dat_max = std.num.max(r_dat_max, rd)
+                    }
+                    let cyl_um = (r_own_max - r_own_min) * 1000.0
+                    let tro_um = (r_dat_max - r_dat_min) * 1000.0
+                    let dv_ax = sub3(f.axis_origin, datum_a_orig)
+                    let perp_off = sub3(dv_ax, scale3(datum_a_dir, dot3(dv_ax, datum_a_dir)))
+                    let ecc_um = norm3(perp_off) * 1000.0
+                    let conc_um = 2.0 * ecc_um
+                    let tilt_deg = std.f64.acos(std.num.clamp(std.f64.abs(dot3(ax_f, datum_a_dir)), 0.0, 1.0)) * RAD_TO_DEG
+
+                    cyl_opt = Option.Some(cyl_um)
+                    circ_opt = Option.Some(cyl_um)
+                    tro_opt = Option.Some(tro_um)
+                    ecc_opt = Option.Some(ecc_um)
+                    conc_opt = Option.Some(conc_um)
+                    tilt_opt = Option.Some(tilt_deg)
+                    if tro_um > max_rad_ro { max_rad_ro = tro_um }
+                    if conc_um > max_conc { max_conc = conc_um }
+                }
+                Option.None => ()
+            }
+        }
+
+        entries.push(FaceMetrologyEntry {
+            face_id: f.id, area_mm2: f.area_mm2, radius_mm: rad_opt
+            axis_eccentricity_um: ecc_opt, axis_tilt_deg: tilt_opt
+            circularity_um: circ_opt, cylindricity_um: cyl_opt
+            total_runout_um: tro_opt, concentricity_um: conc_opt
+            flatness_um: flat_opt, perpendicularity_um: perp_opt
+            parallelism_um: para_opt, tessellation_sag_um: sag_um, uncertainty_um: u_tot_um
+        })
+    }
+
+    // 4. Audit every GD&T callout with strict 3-state Pass / Fail / NotVerified
+    let gdt_results = Vec.with_capacity<GdtAuditResult>(callouts.len())
+    let passed = 0u64; let failed = 0u64; let not_ver = 0u64
+
+    for ci in 0..callouts.len() {
+        let co = callouts[ci].clone()
+        let entry_opt: Option<FaceMetrologyEntry> = match co.target_face_id {
+            Option.Some(fid) => {
+                let hit: Option<FaceMetrologyEntry> = Option.None
+                for ei in 0..entries.len() {
+                    if entries[ei].face_id == fid { hit = Option.Some(entries[ei]) }
+                }
+                hit
+            }
+            Option.None => Option.None,
+        }
+        match entry_opt {
+            Option.None => {
+                not_ver = not_ver + 1u64
+                gdt_results.push(GdtAuditResult {
+                    label: co.label, symbol: co.symbol, face_id: co.target_face_id
+                    tolerance_mm: co.tolerance_mm, measured_mm: Option.None
+                    uncertainty_um: u_quant_um, verdict: GdtVerdict.NotVerified
+                    detail: "Keine passende B-Rep-Flaeche fuer GD&T-Auswertung gefunden (NOT_VERIFIED)."
+                })
+            }
+            Option.Some(e) => {
+                let meas_um: Option<f64> = match co.symbol {
+                    GdtSymbol.Flatness => e.flatness_um,
+                    GdtSymbol.Circularity => e.circularity_um,
+                    GdtSymbol.Cylindricity => e.cylindricity_um,
+                    GdtSymbol.Parallelism => e.parallelism_um,
+                    GdtSymbol.Perpendicularity => e.perpendicularity_um,
+                    GdtSymbol.Concentricity => e.concentricity_um,
+                    GdtSymbol.CircularRunout => e.total_runout_um,
+                    GdtSymbol.TotalRunout => e.total_runout_um,
+                    // Position, Angularity, Straightness & Profile require full datum-frame/3D evaluation -> explicit NotVerified if unavailable!
+                    _ => Option.None,
+                }
+                match meas_um {
+                    Option.Some(val_um) => {
+                        let val_mm = val_um * 0.001
+                        let u_mm = e.uncertainty_um * 0.001
+                        let v = if val_mm > co.tolerance_mm + 1e-6 {
+                            failed = failed + 1u64
+                            GdtVerdict.Fail
+                        } else if val_mm + u_mm <= co.tolerance_mm + 1e-6 {
+                            passed = passed + 1u64
+                            GdtVerdict.Pass
+                        } else {
+                            not_ver = not_ver + 1u64
+                            GdtVerdict.NotVerified
+                        }
+                        gdt_results.push(GdtAuditResult {
+                            label: co.label, symbol: co.symbol, face_id: Option.Some(e.face_id)
+                            tolerance_mm: co.tolerance_mm, measured_mm: Option.Some(val_mm)
+                            uncertainty_um: e.uncertainty_um, verdict: v
+                            detail: "Ist=${val_um} um +/- ${e.uncertainty_um} um vs Tol=${co.tolerance_mm * 1000.0} um"
+                        })
+                    }
+                    Option.None => {
+                        not_ver = not_ver + 1u64
+                        gdt_results.push(GdtAuditResult {
+                            label: co.label, symbol: co.symbol, face_id: Option.Some(e.face_id)
+                            tolerance_mm: co.tolerance_mm, measured_mm: Option.None
+                            uncertainty_um: e.uncertainty_um, verdict: GdtVerdict.NotVerified
+                            detail: "GD&T-Pruefverfahren fuer dieses Symbol/Flaechentyp nicht verifiziert (NOT_VERIFIED)."
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    BrepMetrologyReport {
+        datum_axis_face_id: datum_a_fid, datum_plane_face_id: datum_b_fid
+        max_radial_runout_um: max_rad_ro, max_axial_runout_um: max_ax_ro
+        max_flatness_um: max_flat, max_concentricity_um: max_conc
+        passed_count: passed, failed_count: failed, not_verified_count: not_ver
+        entries, gdt_results
+    }
+}
