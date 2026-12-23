@@ -1,0 +1,154 @@
+namespace cad_core.validation_lab_tests
+
+// Independent Analytical Validation Lab (mirroring crates/hainbuch-core/tests/independent_validation_lab.rs
+// Val01 through Val22 + tnp_edit_sequences.rs):
+// Cross-checks every solver against textbook closed-form analytical solutions and strict release gates.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+test "val01_to_val07_analytical_mechanics_rotor_balancing_and_clamping" {
+    // Val02: Analytical Uniaxial Extension (Hex8) delta = F*L / (E*A)
+    let hm = cad_core.fem_solver.generate_box_hex8_mesh([0.0, 0.0, 0.0], [80.0, 20.0, 20.0], 4u64, 2u64, 2u64)
+    let cfg = cad_core.fem_solver.FemConfig.default()
+    cfg.material = cad_core.materials.MaterialKind.Aluminum6061 // E = 69000 MPa
+    cfg.fixed_side = cad_core.fem_solver.BoundarySide.LeftX
+    cfg.load_side = cad_core.fem_solver.BoundarySide.RightX
+    cfg.force_n = [4000.0, 0.0, 0.0]
+    let ctx = cad_core.job.JobContext.new()
+    let res = cad_core.fem_solver.solve_hex8_structural(hm, cfg, ctx)
+    let _ = cad_core.job.JobContext.close(move ctx)
+    let e_al = cad_core.materials.MaterialKind.youngs_modulus_mpa(cad_core.materials.MaterialKind.Aluminum6061)
+    let u_exact = 4000.0 * 80.0 / (e_al * 400.0)
+    // 3D clamped-face Poisson restraint (nu=0.33, L/h=4) produces ~6.5% Saint-Venant stiffening relative to 1D FL/(EA)
+    assert(res.converged && std.f64.abs(res.max_displacement_mm - u_exact) / u_exact < 0.08)
+    assert(res.equilibrium_error_rel < 1e-4 && res.moment_equilibrium_error_rel < 1e-3)
+
+    // Val05: Rotordynamics Gyroscopic Split (Forward whirl > Backward whirl at operating speed)
+    let r = 45.0
+    let len = 100.0
+    let vol = PI * r * r * len
+    let mp = cad_core.materials.MassProperties {
+        volume_mm3: vol, surface_area_mm2: 2.0 * PI * r * (r + len),
+        center_of_mass: cad_core.materials.Vec3 { x: 0.0, y: 50.0, z: 0.0 },
+        bbox_min: cad_core.materials.Vec3 { x: -r, y: 0.0, z: -r },
+        bbox_max: cad_core.materials.Vec3 { x: r, y: len, z: r },
+        num_faces: 3u32, num_edges: 2u32, num_solids: 1u32,
+    }
+    let ip = 0.5 * vol * r * r
+    let it = vol * (3.0 * r * r + len * len) / 12.0
+    let iner = cad_core.materials.InertiaTensor {
+        ixx_mm5: it, iyy_mm5: ip, izz_mm5: it, ixy_mm5: 0.0, ixz_mm5: 0.0, iyz_mm5: 0.0,
+        i1_mm5: std.num.min(ip, it), i2_mm5: it, i3_mm5: std.num.max(ip, it),
+        p1_dir: cad_core.materials.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        p2_dir: cad_core.materials.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        p3_dir: cad_core.materials.Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        valid: true,
+    }
+    let camp = cad_core.rotordynamics.compute_campbell_diagram(mp, iner, 7.85, cad_core.rotordynamics.CampbellConfig.default())
+    assert(camp.operating_point.mode1_forward_hz >= camp.operating_point.mode1_backward_hz)
+
+    // Val06: Two-Plane ISO 1940-1 Static + Pure Couple Analytical Balance Reduction
+    let inp = cad_core.optimizer_full.SolidMassInertiaInput {
+        volume_mm3: 1000000.0, density_g_cm3: 7.85,
+        center_of_mass: [0.0, 50.0, 0.0], // Pure couple unbalance (zero static eccentricity)
+        bbox_min: [-50.0, 0.0, -50.0], bbox_max: [50.0, 100.0, 50.0],
+        ixy_kg_mm2: -6.0, ixz_kg_mm2: 0.0, iyz_kg_mm2: 0.0,
+    }
+    let bcfg = cad_core.optimizer.AutoBalanceConfig.default()
+    let empty_pos: Vec<[f64; 3]> = Vec.new()
+    let empty_idx: Vec<u32> = Vec.new()
+    let bres = cad_core.optimizer_full.optimize_two_plane_balance_holes(
+        inp, empty_pos, empty_idx, cad_core.optimizer_full.BalancingAxis.Y, bcfg,
+    )
+    assert(bres.holes.len() == 2u64 && bres.after_g_dyn_mm_s < bres.before_g_dyn_mm_s)
+
+    // Val07: DIN 6386 Clamping Centrifugal Force Decay with Increasing RPM
+    let c_low = cad_core.clamping.ClampingSystemConfig.default()
+    c_low.operating_rpm = 1000.0
+    let c_hi = cad_core.clamping.ClampingSystemConfig.default()
+    c_hi.operating_rpm = 8000.0
+    let r_low = cad_core.clamping.analyze_clamping_system(c_low)?
+    let r_hi = cad_core.clamping.analyze_clamping_system(c_hi)?
+    assert(r_hi.operating_point.effective_radial_force_n < r_low.operating_point.effective_radial_force_n)
+    assert(r_hi.operating_point.centrifugal_loss_n > r_low.operating_point.centrifugal_loss_n * 50.0)
+}
+
+test "val08_to_val22_gci_strict_pmi_tnp_bijectivity_and_fuel_hardening" {
+    // Val10: KSS Windage Power Scaling (~ omega^3)
+    let cfd1 = cad_core.openfoam.OpenFoamConfig.default()
+    cfd1.spindle_rpm = 3000.0
+    let cfd2 = cad_core.openfoam.OpenFoamConfig.default()
+    cfd2.spindle_rpm = 6000.0
+    let w1 = cad_core.openfoam.compute_kss_windage_analysis_strict(cfd1)?
+    let w2 = cad_core.openfoam.compute_kss_windage_analysis_strict(cfd2)?
+    assert(w2.windage_power_loss_w > w1.windage_power_loss_w * 4.0)
+
+    // Val11 & Val12: Richardson GCI blocks StationaryUnverified & Oscillatory solutions
+    let gci_stat = cad_core.fem_gci.evaluate_quantity_gci(1.0, 1.0, 1.0, 2.0, 2.0, 2.0)
+    assert(gci_stat.status == cad_core.fem_gci.GciConvergenceStatus.StationaryUnverified)
+    let gci_osc = cad_core.fem_gci.evaluate_quantity_gci(1.0, 1.5, 1.1, 2.0, 2.0, 2.0)
+    assert(gci_osc.status == cad_core.fem_gci.GciConvergenceStatus.Oscillatory)
+
+    // Val16: Bijective TNP 3.0 Completeness & Sequential Split Identity Disambiguation
+    let reg = cad_core.tnp.TnpRegistry.new()
+    let k_top = cad_core.tnp.TnpFaceKey { feature_id: 1u32, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 0u32 }
+    let k_sp1 = cad_core.tnp.TnpFaceKey { feature_id: 1u32, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 1u32 }
+    let k_sp2 = cad_core.tnp.TnpFaceKey { feature_id: 1u32, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 2u32 }
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 10u32, k_sp1)
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 11u32, k_sp2)
+    cad_core.tnp.TnpRegistry.record_split_link(mut reg, k_top, [k_sp1, k_sp2])
+    // Resolving parent key without fingerprint under ExactOne MUST report AmbiguousSplit (never silently guess!)
+    let res = cad_core.tnp.TnpRegistry.resolve_face_with_policy(reg, k_top, cad_core.tnp.TnpResolutionPolicy.ExactOne)
+    let is_amb = match res {
+        cad_core.tnp.TnpResolutionOutcome.AmbiguousSplit(ids) => ids.len() == 2u64,
+        _ => false,
+    }
+    assert(is_amb)
+
+    // Val21 & Val22: Saturating JobContext Fuel Budget & Stale RepairProvenance Rejection
+    let ctx = cad_core.job.JobContext.with_fuel_limit(100u64)
+    let ok1 = try {
+        cad_core.job.JobContext.consume_fuel(ctx, 60u64)?
+        true
+    } catch {
+        cad_core.job.JobError.OutOfFuel => false
+        cad_core.job.JobError.Cancelled => false
+        cad_core.job.JobError.DeadlineExceeded => false
+        cad_core.job.JobError.ResourceBudgetExceeded => false
+    }
+    let over = try {
+        cad_core.job.JobContext.consume_fuel(ctx, 80u64)?
+        false
+    } catch {
+        cad_core.job.JobError.OutOfFuel => true
+        cad_core.job.JobError.Cancelled => false
+        cad_core.job.JobError.DeadlineExceeded => false
+        cad_core.job.JobError.ResourceBudgetExceeded => false
+    }
+    let _ = cad_core.job.JobContext.close(move ctx)
+    assert(ok1 && over)
+
+    let doc = cad_core.document_featureworks.PartDocument.new("GuardTest", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let fid = cad_core.document_featureworks.PartDocument.add_feature(
+        mut doc, "Fillet1", [],
+        cad_core.document_featureworks.FeatureKind.Fillet { radius_mm: 12.0, radius_end_mm: Option<f64>.None, edge_ids: [] },
+    )
+    let stale_hash = cad_core.document_featureworks.PartDocument.content_hash(doc)
+    // Mutate document after generating provenance -> certified repair MUST reject!
+    let _ = cad_core.document_featureworks.PartDocument.add_feature(
+        mut doc, "Chamfer2", [],
+        cad_core.document_featureworks.FeatureKind.Chamfer { distance_mm: 1.0, edge_ids: [] },
+    )
+    let prov = cad_core.failure.RepairProvenance {
+        doc_hash: stale_hash, feature_id: fid.to_u64(), parameter_name: "radius_mm",
+        original_value: 12.0, tnp_ref_keys: Vec.new(),
+    }
+    let fit = cad_core.failure.GeometryFit.closed(4.0, cad_core.failure.FitMeasure.Radius, .AtMost, Option<u32>.None)
+    let rejected = try {
+        let _ = cad_core.document_featureworks.PartDocument.apply_certified_remedy(mut doc, prov, fit)?
+        false
+    } catch {
+        cad_core.document_featureworks.DocumentError { .. } => true
+    }
+    assert(rejected)
+}

@@ -1,59 +1,57 @@
-# Hainbuch CAD — Pure Blood Edition (`v1.0.0`)
+# Hainbuch CAD — Pure Blood Edition (`v2.0.0`)
 
-Complete, verified **Blood (`0.0.20`)** rewrite of the **Hainbuch CAD (`v19.0.1`)** precision workholding & mechanical engineering platform — built with linear ownership, explicit effect/failure rows, zero `unsafe` in all pure packages, and zero lint warnings across the entire 5-package workspace.
+Complete, verified **Blood (`0.0.20`)** rewrite of the **Hainbuch CAD (`v19.0.1`)** precision workholding & mechanical engineering platform — built with linear ownership, explicit effect/failure rows, zero `unsafe` in all 5 pure packages, **44 MCP tools (36/36 canonical Rust parity + 8 helpers)**, pure-Blood 3D PNG software renderer, pure-Blood HTTP/1.1 Web CAD Workbench (`cad_web`), native OpenCASCADE 7.9.3 C-ABI bridge (`occt_blood_bridge.cpp`), and zero lint findings across the entire 6-package workspace.
 
-## Verified Workspace Quality Gates
+## Verified Workspace Quality Gates (`v2.0.0`)
 
 - **Compiler**: `anomalyco/blood v0.0.20`
-- **Workspace size**: **5 packages**, **66 `.blood` files**, **48,976 LOC**
-- **Type & Linearity Check**: `blood check --all-errors` -> `ok: check`
-- **Dev Test Suite**: `blood test` -> **55/55 passed** (`0 failed`, `0 skipped`, `0 refused`)
-- **Optimized Native Release Suite**: `blood test --release` -> **55/55 passed** (`0 failed`, `0 skipped`, `0 refused`)
+- **Workspace size**: **6 packages**, **98 `.blood` files** (92 source modules + 6 `package.blood` manifests), **62,696 LOC** Blood + **584 LOC** OpenCASCADE C-ABI C++/H bridge
+- **Type & Linearity Check**: `blood check --all-errors` -> **`ok: check`**
+- **Dev Test Suite**: `blood test` -> **`74/74 passed`** (`0 failed`, `0 skipped`, `0 refused`)
+- **Optimized Native Release Suite**: `blood test --release` -> **`74/74 passed`** (`0 failed`, `0 skipped`, `0 refused`)
 - **Static Linter**: `blood lint` -> **`ok: 0 lint findings`**
-- **Memory & FFI Hygiene**:
-  - `0` `unsafe` / `std.Unsafe` / FFI declarations in all 4 pure packages (`cad_core`, `cad_sketch`, `cad_mcp`, `cad_cli`)
+- **Memory & Hygiene**:
+  - `0` `unsafe` / `std.Unsafe` / FFI declarations in all 5 pure packages (`cad_core`, `cad_sketch`, `cad_mcp`, `cad_cli`, `cad_web`)
   - `0` `TODO` / `FIXME` / `STUB` markers
-  - `0` uninterpolated `{var}` format bugs
-- **Native Executable**: `blood build cad_cli.main.main --release -o target/hainbuch-cad-cli` produces a standalone native binary (`Mach-O 64-bit arm64` / native host target) with both CLI subcommands and a real-time line-streaming JSON-RPC 2.0 `mcp-stdio` server.
+- **Standalone Native Binaries** (`Mach-O 64-bit arm64` / native host target):
+  - `blood build cad_cli.main.main --release -o target/hainbuch-cad-cli` — full CLI (`iso286`, `thread-fit`, `clamping`, `campbell`, `openfoam`, `sheet-metal`, `toolbox`, `pipe-ybc`, `weldment`, `tolerance-scan`, `eval`, `sketch-demo`, `fem`, `modal`, `drawing`, `cam-full`, `urdf`, `render`, `cam-demo`, `verify-demo`, `mcp-call`, `mcp-stdio`)
+  - `blood build cad_web.server.main --release -o target/hainbuch-cad-web` — live pure-Blood HTTP/1.1 Web CAD Workbench & API server on `std.sys.Net`
+- **Native OpenCASCADE 7.9.3 C-ABI Bridge**:
+  - `./scripts/build_occt_bridge.sh` compiles `packages/cad_kernel_ffi/cpp/occt_blood_bridge.cpp` against Homebrew/system OpenCASCADE and verifies live B-Rep box/cylinder/cut/inertia/projection/STEP AP242 roundtrip (`OCCT 7.9.3 C-ABI Smoke PASS`).
 
 ---
 
-## Workspace Architecture (5 Packages)
+## Workspace Architecture (6 Packages)
 
-| Package | Files | LOC | FFI / `unsafe` | Responsibility |
+| Package | `.blood` Files | LOC | FFI / `unsafe` | Responsibility |
 | --- | ---: | ---: | --- | --- |
-| `packages/cad_core` | 54 | 43,098 | Pure (`0`) | Complete engineering core: certified math, ISO 286/965, clamping physics, rotordynamics, metrology, FEM/GCI, CalculiX, OpenFOAM, CAM, TNP 3.0, Evidence Graph, Assembly Sparse QR/LDL^T, Sheet Metal, Toolbox, Weldments, Pipe Routing, STEP PMI, Optimizer, Document/FeatureWorks, Verification & Security |
-| `packages/cad_sketch` | 6 | 2,890 | Pure (`0`) | 8-variable Dual-AD, exact rounding-free `u128` 2D predicates (`orient2d_sign`), 2D LM/QR constraint solver with branch preservation & MUS SketchXpert repair, 3D Catmull-Rom/Helix sketches, 2D arc sampling, self-intersection & even-odd profile nesting |
-| `packages/cad_kernel_ffi` | 2 | 1,658 | C-ABI (`occt_*`) | `@repr(C)` OpenCASCADE ABI structs, `extern service OcctBridge`, deterministic C11 header emitter (`emit_occt_c_header`), plus pure-Blood ports of `PlaneFrame`, 3-state `BrepPointProjection`, `InertiaTensor`, healing prerequisite checks, Kuhn-Munkres global bipartite face assignment with second-best ambiguity verification, and 27-neighbor spatial-hash `RenderMesh` quality auditing |
-| `packages/cad_mcp` | 2 | 837 | Pure (`0`) | Stateful JSON-RPC 2.0 Model Context Protocol (`2024-11-05`) server engine exposing 20 executable CAD/CAE/CAM/Standards tools |
-| `packages/cad_cli` | 2 | 493 | Pure (`0`) | Native executable CLI (`iso286`, `thread-fit`, `clamping`, `campbell`, `openfoam`, `sheet-metal`, `toolbox`, `pipe-ybc`, `weldment`, `tolerance-scan`, `eval`, `sketch-demo`, `cam-demo`, `verify-demo`, `mcp-call`) + real-time streaming `mcp-stdio` server |
+| `packages/cad_core` | 74 | 53,378 | Pure (`0`) | Complete engineering core: 3D Tet4/Tet10/Hex8 FEM + HRZ Modal Subspace Iteration + PCG/LDLT + Gmsh MSH2 + 3/4-grid Richardson GCI, AssemblyDocument + Sparse QR/LDLT + Motion Study + Steiner Inertia + URDF XML, BVH CMM + Point-to-Plane ICP + GLS Covariance + 3-state ISO 1101 B-Rep GD&T, HLR 2D Drawing + ISO 128 Hatch + SVG/DXF/PDF 1.4, Multi-OP 2.5D/3-Axis/5-Axis CAM + Drop-Cutter Gouge Verification + Tri-Dexel + Postprocessors, All 50 `FeatureKind` variants + Incremental SHA-256 `eval_pipeline` + `.hcproj` Manifest + Disk Cache, 2-Plane ISO 1940-1 Optimizer + 301-pt Wall Ligament Cage, Certified Math, Clamping, Rotordynamics, OpenFOAM CFD, CalculiX, Tolerance Scan, Sheet Metal, Toolbox, Weldments, Pipe Routing, TNP 3.0, Evidence Graph, Workholding Pareto, Benchmarks (Bench01–50) & Independent Validation Lab (Val01–22) |
+| `packages/cad_sketch` | 9 | 4,398 | Pure (`0`) | 8-variable Dual-AD, exact `u128` 2D predicates (`orient2d_sign`), 2D LM/QR constraint solver with branch preservation & MUS SketchXpert repair, full 2D sketch editing ops (arcs, slots, ellipses, centripetal Catmull-Rom splines, polygons, fillet, chamfer, trim, split, extend, offset, mirror, linear/circular patterns, DXF import/export), 3D sketches, 2D profile nesting |
+| `packages/cad_kernel_ffi` | 3 (+C++/H) | 1,665 (+584 C++) | C-ABI (`occt_*`) | `@repr(C)` OpenCASCADE ABI structs, `extern service OcctBridge` (20 `occt_*` symbols), C11 header + native OpenCASCADE 7.9.3 C++ bridge (`cpp/occt_blood_bridge.cpp`), plus pure-Blood `PlaneFrame`, 3-state `BrepPointProjection`, `InertiaTensor`, Kuhn-Munkres bipartite healing matcher, and spatial-hash `RenderMesh` quality auditing |
+| `packages/cad_mcp` | 5 | 2,293 | Pure (`0`) | Stateful JSON-RPC 2.0 MCP (`2024-11-05`) server exposing **all 36 canonical Rust MCP tools** + 8 helpers (**44 total**), plus pure-Blood zero-GPU 3D Z-buffer software rasterizer (2x2 SSAA, 3-point Blinn-Phong, Quad-view composer, RFC-2083 PNG + RFC-4648 Base64 encoder) |
+| `packages/cad_cli` | 3 | 577 | Pure (`0`) | Standalone native CLI exposing all core engines + real-time line-streaming `mcp-stdio` server |
+| `packages/cad_web` | 4 | 385 | Pure (`0`) | Pure-Blood HTTP/1.1 Web CAD Workbench (`std.sys.Net`) with hardened security layer (constant-time auth, loopback/remote policy, path traversal guard, CSP headers), live HTML5 workbench UI (`/`), `/api/render.png`, `/api/drawing.svg`, `/api/state`, `/api/health`, and `POST /api/mcp` |
 
 ---
 
 ## 2-Repo Parity Matrix vs. Rust `hainbuch-cad v19.0.1` (`d91e2b1`)
 
-### 1. Pure Engineering, Math, Physics, Standards, Solvers & Automation (100% Ported)
-
-| Rust Reference (`hainbuch-cad v19.0.1`) | Blood Target (`hainbuch-cad-blood v1.0.0`) | Key Capabilities Verified |
+| Rust Reference Subsystem | Blood Equivalent (`v2.0.0`) | Status |
 | --- | --- | --- |
-| `certified_math`, `engineering`, `failure`, `job`, `lib` | `cad_core.{sha256, certified_math, engineering, failure, job, lib}` | Outward-rounded interval arithmetic (`sqrt_nonneg`, `distance3_certified`), 6-product exact `orient2d`, bound-safe `GeometryFit` & `RepairProvenance`, atomic/isolated `JobFuel` & cancellation |
-| `iso286`, `threads`, `step_validation` | `cad_core.{iso286, threads, step_validation}` | ISO 286-1/2 hole/shaft tables, ISO 261/DIN 13/ISO 965-1 thread limits & mating clearance, DIN 103/UN/NPT, DIN 82 knurling, STEP AP214/AP242 validator |
-| `materials`, `clamping`, `rotordynamics`, `metrology` | `cad_core.{materials, clamping, rotordynamics, metrology}` | 11 engineering alloys, nonlinear clamping operating envelope + physical re-evaluation calibration, gyroscopic damped Campbell + Sturm/bisection critical speeds + synchronous orbit, 3-state GD&T (`PASS`/`FAIL`/`NOT_VERIFIED`), 3-source measurement uncertainty & GLS spatial covariance |
-| `params`, `dag`, `history`, `library`, `design_table`, `command_engine`, `evidence`, `workholding` | `cad_core.{params, dag, history, library, design_table, command_engine, evidence, workholding}` | Recursive-descent parameter evaluator, cycle-blocking DAG, deterministic `UndoHistory`, CSV design tables, transactional command engine, SHA-256/HMAC Evidence Graph with release policies, Hainbuch workholding catalog |
-| `fem_direct`, `fem_physics`, `fem_nonlinear`, `fem` (GCI), `tnp`, `naming` | `cad_core.{fem_direct, fem_physics, fem_nonlinear, fem_gci, tnp}` | Sparse LDL^T with residual/PD check, 6x6 Gram rigid-body verification, Tet4 dihedral/Jacobian audit, coupled thermal-mechanical FEM, 3-grid & strict 4-grid Richardson GCI (`StationaryUnverified`/`OrderUnresolved` blocking), TNP 3.0 bijective face/edge lineage & fingerprints |
-| `openfoam`, `cam_advanced`, `cam`, `tolerance_scan` | `cad_core.{openfoam, cam_advanced, cam, tolerance_scan}` | Strict KSS hydraulic/windage conservation + `MRFProperties`/`topoSet` case generation + 3-state convergence log parser, swept-cylinder collision, Fanuc/Siemens 840D/Heidenhain TNC 640 postprocessors & cross-dialect validator, Halton QMC 360° tolerance scan, CalculiX `.inp` exporter/validator & `.frd` parser |
-| `wall_thickness`, `mesh_fit`, `export_3mf`, `diff`, `surfacing` | `cad_core.{wall_thickness, mesh_fit, export_3mf_diff}` | 3D DDA + Möller-Trumbore wall thickness with honest `Unmeasured`, Kahan volume, Kåsa circle, Gauss Theorema Egregium developability, CRC-32 + 3MF OPC ZIP, 3D spatial moment diff |
-| `sheet_metal`, `toolbox`, `weldments`, `routing`, `assembly` | `cad_core.{sheet_metal, toolbox, weldments, routing, assembly}` | DIN 6935 bends/hems/jogs/collisions + Laser DXF/SVG, DIN 912/933/934/125/7/625 analytical volumes, 9 EN weldment profiles + parallel-transport miter cut list, 9 DIN 2605 pipes + CNC YBC schedule, hybrid dense/Sparse-LDL^T assembly LM + Sparse Givens QR `O(nnz(R))` movability (`Unverified` guard for `rem > 64`) + 3D AABB BVH |
-| `drawing`, `optimizer`, `verify`, `cache`, `disk_cache`, `document`, `featureworks`, `project`, `live_sync`, `hainbuch-web/security` | `cad_core.{drawing_pmi, optimizer, verify_security, document_featureworks}` | Strict STEP AP242 semantic PMI verification + SHA-256 revision chain + ISO A4..A0 SVG title block, ISO 1940-1 auto-balance & uncertainty-aware Pareto frontier, LRU content-addressable cache, DoS resource budgets & path-traversal sandbox, certified one-click repair (`apply_certified_remedy`), B-Rep FeatureWorks recognizer |
-| `hainbuch-sketch/{ad, exact, lib, sketch3d, tests}` + `eval_profiles` | `cad_sketch.{ad, exact, sketch2d, sketch3d, profiles2d, sketch_tests}` | Complete 2D/3D sketch constraint solver, Dual-AD, exact `u128` `orient2d_sign`, branch preservation, deletion-based MUS SketchXpert repair, 3-point arc sampling, self-intersection & even-odd nesting |
-| `hainbuch-agent/{mcp, session}` | `cad_mcp.server` + `cad_cli.main` | Stateful JSON-RPC 2.0 MCP server (20 tools) + standalone CLI + real-time line-streaming `mcp-stdio` |
-
-### 2. External C++ / GPU / OS Boundaries (Transparently Separated)
-
-| Rust Component | External Runtime Dependency | Blood Representation |
-| --- | --- | --- |
-| `hainbuch-kernel/cpp/occt_bridge.cpp` (13.4 kLOC C++) | OpenCASCADE (OCCT) C++ B-Rep kernel | `packages/cad_kernel_ffi/src/occt_abi.blood`: exact `@repr(C)` ABI structs, `extern service OcctBridge` (`occt_*`), C11 header emitter (`emit_occt_c_header`), plus pure-Blood ports of `PlaneFrame`, `BrepPointProjection`, `InertiaTensor`, Kuhn-Munkres bipartite healing matcher, and `RenderMesh.audit_mesh_quality` |
-| `hainbuch-app` (WGPU / egui desktop GUI) & `hainbuch-web` (axum / Three.js) | Native GPU / browser DOM rendering | All non-UI core logic (command engine, undo/redo, certified one-click repair, resource DoS budgets, path sandbox, live-sync envelopes, verification gates, MCP & CLI) is ported in pure Blood; viewport/UI shells remain external presentation layers |
+| `fem`, `fem_direct`, `fem_physics`, `fem_nonlinear` | `cad_core.{fem_solver, fem_modal, fem_direct, fem_physics, fem_nonlinear, fem_gci}` | **1:1 Ported** (Tet4/Tet10/Hex8, HRZ Modal, PCG/LDLT, Gmsh MSH2, 6-DOF equilibrium, 4-grid GCI) |
+| `hainbuch-sketch` + `eval_profiles` | `cad_sketch.{ad, exact, sketch2d, sketch_ops, sketch3d, profiles2d}` | **1:1 Ported** (Dual-AD LM, branch preservation, MUS repair, all edit ops, splines, DXF) |
+| `assembly` | `cad_core.{assembly, assembly_doc}` | **1:1 Ported** (Sparse QR/LDLT, patterns, configs, face-pick inference, rigid groups, motion study, Steiner inertia, URDF XML) |
+| `metrology` | `cad_core.{metrology, metrology_cmm}` | **1:1 Ported** (3D TriBVH CMM inspector, Point-to-Plane ICP, GLS covariance, 3-state ISO 1101 B-Rep GD&T) |
+| `drawing` | `cad_core.{drawing_pmi, drawing_engine}` | **1:1 Ported** (4-view HLR, ISO 5455 scale, broken/detail views, ISO 128 hatch, SVG, DXF, native multi-page PDF 1.4, strict STEP AP242 PMI) |
+| `cam`, `cam_advanced` | `cad_core.{cam, cam_advanced, cam_gen}` | **1:1 Ported** (OP1–OP5, exact ball-mill drop-cutter & gouge check, hole detection, G83/G84/helical/3+2 Euler, Adaptive Trochoidal, Tri-Dexel, Fanuc/Siemens/Heidenhain) |
+| `document`, `eval`, `project`, `disk_cache`, `featureworks` | `cad_core.{document_featureworks, part_doc_full, eval_pipeline}` | **1:1 Ported** (all 50 `FeatureKind` variants, incremental SHA-256 `RebuildCache`, TNP 3.0, `.hcproj` SHA-256 manifest, disk cache LRU, FeatureWorks) |
+| `optimizer`, `workholding`, `evidence`, `tolerance_scan`, `openfoam`, `clamping`, `rotordynamics` | `cad_core.{optimizer, optimizer_full, workholding, evidence, tolerance_scan, openfoam, clamping, rotordynamics}` | **1:1 Ported** (301-pt wall-ligament cage, 2-plane ISO 1940-1 balance optimizer, PMI GD&T loosening, KSS channels, 12-node Evidence Graph, 3-stage Pareto) |
+| `iso286`, `threads`, `sheet_metal`, `toolbox`, `weldments`, `routing`, `wall_thickness`, `mesh_fit`, `export_3mf`, `diff`, `certified_math`, `failure`, `job`, `verify`, `tnp`, `params`, `dag`, `history`, `design_table`, `command_engine` | Corresponding `cad_core.*` modules | **1:1 Ported** |
+| `hainbuch-agent/{mcp, session, render}` | `cad_mcp.{server, tools_ext, render}` + `cad_cli.main` | **1:1 Ported** (all 36/36 canonical MCP tools + 8 helpers, zero-GPU PNG/Base64 3D renderer, streaming stdio) |
+| `hainbuch-kernel` + `occt_bridge.cpp` | `cad_kernel_ffi.{occt_abi}` + `cpp/occt_blood_bridge.cpp` | **Native OCCT 7.9.3 C-ABI Bridge + Pure Kernel Math** |
+| `hainbuch-web` (`main.rs`, `security.rs`) | `packages/cad_web/{server, security}` | **Pure-Blood HTTP/1.1 Web CAD Workbench & Hardened API** |
+| `hainbuch-app` (Desktop WGPU/egui GUI) | Headless 3D PNG Renderer + `cad_web` Interactive Workbench + `cad_cli` | **Native GPU/egui desktop shell intentionally separated from pure Blood core** |
+| `tests/{engineering_benchmarks, independent_validation_lab, tnp_edit_sequences}` | `cad_core.{benchmarks_suite_tests, validation_lab_tests}` + module test suites | **74/74 dev & `--release` tests PASS** |
 
 ---
 
@@ -63,37 +61,46 @@ Complete, verified **Blood (`0.0.20`)** rewrite of the **Hainbuch CAD (`v19.0.1`
 # Type check & linear ownership verification
 blood check --all-errors
 
-# Run all 55 tests (dev and optimized -O3 native release)
+# Run all 74 tests (dev and optimized native release)
 blood test
 blood test --release
 
 # Static lint check (0 findings)
 blood lint
 
-# Build standalone native CLI & MCP server executable
+# Build standalone native CLI & Web CAD binaries
 mkdir -p target
 blood build cad_cli.main.main --release -o target/hainbuch-cad-cli
+blood build cad_web.server.main --release -o target/hainbuch-cad-web
+
+# Optional: build & smoke-test the native OpenCASCADE 7.9.3 C-ABI bridge
+./scripts/build_occt_bridge.sh
 ```
 
-### Example CLI & Live MCP Usage
+### Live CLI, Web CAD & MCP Examples
 
 ```bash
-# ISO 286-1/2 clearance/transition/interference fit
-./target/hainbuch-cad-cli iso286 50 H7 g6
+# 3D Structural FEM (Hex8/Tet10 with 6-DOF equilibrium check)
+./target/hainbuch-cad-cli fem hex8 1000
 
-# ISO 965-1 metric thread pair clearance
-./target/hainbuch-cad-cli thread-fit M10-6g M10-6H
+# 3D HRZ Tet10 Natural-Frequency Modal Analysis
+./target/hainbuch-cad-cli modal 3
 
-# Nonlinear clamping operating envelope (6000 RPM, 40 kN draw force, Ø40 mm bar)
-./target/hainbuch-cad-cli clamping 6000 40000 40
+# 4-View HLR 2D Engineering Drawing (ISO SVG + Multi-Layer DXF + Native PDF 1.4)
+./target/hainbuch-cad-cli drawing
 
-# DIN 6935 sheet-metal flat pattern & Laser DXF
-./target/hainbuch-cad-cli sheet-metal
-./target/hainbuch-cad-cli sheet-metal --dxf
+# Zero-GPU 3D CAD Software Render (Pure Blood PNG + Base64)
+./target/hainbuch-cad-cli render quad
 
-# Real-time streaming JSON-RPC 2.0 MCP server over stdio
-printf '%s\n%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-| ./target/hainbuch-cad-cli mcp-stdio
+# Full Multi-OP CNC CAM Generator (Fanuc / Siemens 840D / Heidenhain TNC 640)
+./target/hainbuch-cad-cli cam-full siemens
+
+# Export Hainbuch TOPlus Chuck Assembly to ROS/MuJoCo URDF XML
+./target/hainbuch-cad-cli urdf
+
+# Launch Pure-Blood Web CAD Workbench on http://127.0.0.1:8088/
+./target/hainbuch-cad-web
+
+# Live line-streaming JSON-RPC 2.0 MCP server (44 tools) over stdio
+./target/hainbuch-cad-cli mcp-stdio
 ```

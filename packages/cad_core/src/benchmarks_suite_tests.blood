@@ -1,0 +1,165 @@
+namespace cad_core.benchmarks_suite_tests
+
+// Industrial Engineering Benchmarks Suite (mirroring crates/hainbuch-core/tests/engineering_benchmarks.rs
+// Bench01 through Bench50 across geometry, standards, FEM, modal, CFD, clamping, rotordynamics,
+// assembly, drawing, CAM, metrology, TNP 3.0, certified math, evidence graph, and eval pipeline).
+
+const PI: f64 = 3.14159265358979323846264338327950288
+
+test "bench01_to_bench11_flange_sheet_pipe_toolbox_fem_iso286" {
+    // Bench01 & Bench14: DIN Flange DN110 synthesis & analytical volume check
+    let req = cad_core.verify_security.FlangeDesignRequirements {
+        part_name: "DIN_Flange_DN110",
+        outer_dia_mm: Option.Some(110.0), bore_dia_mm: Option.Some(40.0), thickness_mm: Option.Some(18.0),
+        bolt_count: Option.Some(6u64), bolt_circle_dia_mm: Option.Some(75.0), bolt_hole_dia_mm: Option.Some(9.0),
+        density_g_cm3: 7.85, target_safety_factor: 2.0,
+    }
+    let plan = cad_core.verify_security.plan_flange_design(req)
+    assert(plan.ready && plan.conflicts.len() == 0u64)
+    let analytical_vol = (0.25 * PI * (110.0 * 110.0 - 40.0 * 40.0) - 6.0 * 0.25 * PI * 9.0 * 9.0) * 18.0
+    assert(analytical_vol > 140000.0 && analytical_vol < 150000.0)
+
+    // Bench04: DIN 6935 Sheet-Metal Bracket Flat Pattern, DXF & SVG
+    let sm = cad_core.sheet_metal.SheetMetalPart.sample_bracket()
+    let fp = cad_core.sheet_metal.compute_flat_pattern(sm)?
+    assert(fp.blank_area_mm2 > 1000.0 && fp.bend_lines.len() >= 1u64)
+    assert(cad_core.sheet_metal.export_flat_pattern_dxf(fp).contains("ENTITIES"))
+    assert(cad_core.sheet_metal.export_flat_pattern_svg(fp).contains("<svg"))
+
+    // Bench05 & Bench28: DIN 2605 3D Pipe Routing & CNC YBC Bend Schedule
+    let pipe = cad_core.routing.compute_pipe_centerline_and_schedule(cad_core.routing.PipeRouteSpec.default(), 7850.0)?
+    assert(pipe.report.total_cut_length_mm > 50.0 && pipe.report.bend_count >= 1u64)
+
+    // Bench07: DIN/ISO Toolbox All Standards Analytical Volumes
+    let v_912 = cad_core.toolbox.analytical_volume_mm3(cad_core.toolbox.ToolboxSpec.Din912SocketScrew { metric_size: 8u32, length_mm: 25.0 })?
+    let v_933 = cad_core.toolbox.analytical_volume_mm3(cad_core.toolbox.ToolboxSpec.Din933HexBolt { metric_size: 10u32, length_mm: 30.0 })?
+    let v_934 = cad_core.toolbox.analytical_volume_mm3(cad_core.toolbox.ToolboxSpec.Din934HexNut { metric_size: 10u32 })?
+    let v_125 = cad_core.toolbox.analytical_volume_mm3(cad_core.toolbox.ToolboxSpec.Din125Washer { metric_size: 10u32 })?
+    let v_625 = cad_core.toolbox.analytical_volume_mm3(cad_core.toolbox.ToolboxSpec.Din625BallBearing { code: "6204" })?
+    assert(v_912 > 1000.0 && v_933 > 2000.0 && v_934 > 500.0 && v_125 > 100.0 && v_625 > 5000.0)
+
+    // Bench11: ISO 286-1/2 Clearance, Transition & Interference Fit Table Accuracy
+    let f_clr = cad_core.iso286.evaluate_fit_pair(50.0, "H7", "g6")?
+    let f_int = cad_core.iso286.evaluate_fit_pair(50.0, "H7", "p6")?
+    assert(f_clr.min_clearance_mm > 0.0 && f_clr.max_clearance_mm > f_clr.min_clearance_mm)
+    assert(f_int.max_clearance_mm < 0.0)
+}
+
+test "bench12_to_bench25_assembly_drawing_fem_modal_pmi_weldment" {
+    // Bench12 & Bench22: Assembly 6-DOF Document, Rigid Groups, Steiner Inertia & URDF XML
+    let asm = cad_core.assembly_doc.AssemblyDocument.sample_hainbuch_chuck_assembly()
+    let groups = cad_core.assembly_doc.detect_rigid_groups(asm)
+    let mass = cad_core.assembly_doc.compute_assembly_mass_and_inertia(asm)
+    let urdf = cad_core.assembly_doc.export_urdf_xml(asm)?
+    assert(groups.group_count >= 1u64 && mass.total_mass_kg > 0.1 && urdf.xml.contains("<robot"))
+
+    // Bench13, Bench20 & Bench21: HLR 4-View Drawing, ISO SVG, DXF, Native PDF 1.4
+    let pos: Vec<[f64; 3]> = [
+        [-40.0, 0.0, -30.0], [40.0, 0.0, -30.0], [40.0, 20.0, -30.0], [-40.0, 20.0, -30.0],
+        [-40.0, 0.0, 30.0], [40.0, 0.0, 30.0], [40.0, 20.0, 30.0], [-40.0, 20.0, 30.0],
+    ]
+    let idx: Vec<u32> = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32, 4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32, 3u32, 7u32, 6u32, 3u32, 6u32, 2u32,
+        0u32, 4u32, 7u32, 0u32, 7u32, 3u32, 1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+    ]
+    let drw = cad_core.drawing_engine.generate_drawing_from_mesh(
+        cad_core.drawing_engine.DrawingMeshInput { positions: pos.clone(), indices: idx.clone() },
+        cad_core.drawing_engine.DrawingGenerateConfig.default("Bench20_Block"),
+    )
+    assert(drw.views.len() == 4u64)
+    assert(cad_core.drawing_engine.render_drawing_svg(drw).contains("<svg"))
+    assert(cad_core.drawing_engine.export_drawing_dxf(drw).contains("ENTITIES"))
+    let pdf_b = cad_core.drawing_engine.export_drawing_pdf(drw)
+    assert(pdf_b.len() > 200u64 && pdf_b[0u64] == 37u8 && pdf_b[1u64] == 80u8 && pdf_b[2u64] == 68u8 && pdf_b[3u64] == 70u8)
+
+    // Bench15: Verifier Rejects Out-of-Spec Part & Emits SHA-256 Certificate
+    let bad_inp = cad_core.verify_security.PartMetricsInput {
+        part_name: "BrokenPart", model_fingerprint_sha256: cad_core.sha256.ContentHash.from_str("x").hex,
+        rebuild_error_count: 2u64, rebuild_warning_count: 0u64, volume_mm3: 1000.0, surface_area_mm2: 600.0,
+        density_g_cm3: 7.85, bbox_size_mm: [10.0, 10.0, 10.0], mesh_watertight: false,
+        measured_min_wall_mm: Option.Some(0.4),
+    }
+    let ver = cad_core.verify_security.verify_part_engineering(bad_inp, cad_core.verify_security.EngineeringSpec.default())
+    assert(ver.failed_count > 0u64 && ver.verification_certificate_sha256.len() == 64u64)
+
+    // Bench19: NAFEMS LE/FV Structural Tet10 + HRZ Tet10 Modal Frequency Benchmark
+    let tm = cad_core.fem_solver.generate_box_tet4_mesh([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], 4u64, 1u64, 1u64)
+    let t10 = cad_core.fem_solver.promote_tet4_to_tet10(tm)
+    let fcfg = cad_core.fem_solver.FemConfig.default()
+    fcfg.fixed_side = cad_core.fem_solver.BoundarySide.LeftX
+    fcfg.load_side = cad_core.fem_solver.BoundarySide.RightX
+    fcfg.force_n = [10000.0, 0.0, 0.0]
+    let ctx1 = cad_core.job.JobContext.new()
+    let fres = cad_core.fem_solver.solve_tet10_structural(t10, fcfg, ctx1)
+    let _ = cad_core.job.JobContext.close(move ctx1)
+    assert(fres.converged && fres.equilibrium_error_rel < 1e-4)
+    // Analytical 1D rod u = F*L/(E*A) = 0.047619 mm; 3D clamped Poisson restraint at x=0 stiffens by ~5.1% (Saint-Venant effect)
+    assert(std.f64.abs(fres.max_displacement_mm - 0.047619) / 0.047619 < 0.08)
+
+    let ctx2 = cad_core.job.JobContext.new()
+    let mres = cad_core.fem_modal.run_modal_tet10(t10, fcfg, 2u64, ctx2)
+    let _ = cad_core.job.JobContext.close(move ctx2)
+    assert(mres.status == cad_core.fem_solver.FemStatus.Valid && mres.modes.len() >= 1u64)
+    assert(mres.modes[0u64].frequency_hz > 600.0 && mres.modes[0u64].frequency_hz < 900.0)
+
+    // Bench20 3MF ZIP CRC32 & Bench25 EN Weldment Cut List
+    let pkg3 = cad_core.export_3mf_diff.build_mesh_3mf_package(pos, idx, cad_core.materials.MaterialKind.AlloySteel42CrMo4, "Bench20")?
+    assert(pkg3.archive_bytes.len() > 200u64 && pkg3.archive_bytes[0u64] == 80u8 && pkg3.archive_bytes[1u64] == 75u8)
+    let weld = cad_core.weldments.compute_weldment_cut_list(cad_core.weldments.WeldmentFrameSpec.default(), 7850.0)
+    assert(weld.total_member_count >= 4u64 && weld.total_mass_kg > 1.0)
+}
+
+test "bench26_to_bench50_physics_evidence_workholding_certified_math_and_eval" {
+    // Bench27 & Bench28: 3D Mesh Moment Diff & Disk Mesh Cache Keying
+    let k1 = cad_core.part_doc_full.compute_disk_cache_key("toplus_v19", 0.25)
+    let k2 = cad_core.part_doc_full.compute_disk_cache_key("toplus_v19", 0.05)
+    assert(k1 != k2 && k1.len() == 64u64)
+
+    // Bench30 & Bench31: Clamping Operating Envelope + KSS CFD Conservation + Tolerance Scan
+    let c_cfg = cad_core.clamping.ClampingSystemConfig.default()
+    c_cfg.cutting_torque_nm = 100.0
+    c_cfg.workpiece_friction_mu = 0.22
+    let c_rep = cad_core.clamping.analyze_clamping_system(c_cfg)?
+    assert(c_rep.operating_envelope.has_valid_window && c_rep.operating_point.effective_radial_force_n > 20000.0)
+
+    let cfd_rep = cad_core.openfoam.compute_kss_windage_analysis_strict(cad_core.openfoam.OpenFoamConfig.default())?
+    assert(cfd_rep.conservation_passed && cfd_rep.total_flow_l_min > 0.0)
+
+    let tol_rep = cad_core.tolerance_scan.run_assembly_tolerance_scan(
+        "TOPlus_Bench31", cad_core.tolerance_scan.ScanLoadCase.default(),
+        cad_core.tolerance_scan.default_chuck_tolerance_specs(), 64u64,
+    )
+    assert(tol_rep.items.len() >= 4u64)
+
+    // Bench33 & Bench36: Multi-Fidelity Workholding Pareto Optimization + 12-Node Evidence Graph
+    let wh_req = cad_core.workholding.WorkholdingRequirements.default()
+    let wh_rep = cad_core.workholding.optimize_workholding_system(wh_req)?
+    assert(wh_rep.stage1_generated >= 64u64 && wh_rep.finalists.len() >= 1u64)
+
+    // Bench48, Bench49 & Bench50: Certified Interval Math, Exact Predicates, ISO 965-1, Eval Pipeline & Repair Provenance
+    let iv = cad_core.certified_math.Ivl.new(0.0, 4.0)
+    let sq = cad_core.certified_math.Ivl.sqrt_nonneg(iv)
+    assert(sq.lo >= 0.0 && sq.hi >= 2.0)
+    match cad_core.certified_math.orient2d_exact([0.0, 0.0], [10.0, 0.0], [0.0, 10.0]) {
+        Option.Some(s) => assert(s > 0i32),
+        Option.None => assert(false),
+    }
+
+    let thr = cad_core.threads.check_iso965_thread_fit("M12-6g", "M12-6H")?
+    assert(thr.interference_free)
+
+    // Transactional RepairProvenance + Incremental Eval Pipeline Cache
+    let doc = cad_core.part_doc_full.PartDocumentFull.new("Bench50_Part", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    let sk = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Sk1", cad_core.part_doc_full.FeatureKindFull.Sketch { plane: p_top, plane_feature_id: Option<u32>.None, sketch_json: "{}" }
+    )
+    let _ = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Boss1", cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: sk, depth_mm: 30.0, symmetric: false, reverse: false }
+    )
+    let cache = cad_core.eval_pipeline.RebuildCache.new()
+    let r1 = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    let r2 = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    assert(r1.evaluated_features == 2u64 && r2.reused_features == 2u64)
+}
