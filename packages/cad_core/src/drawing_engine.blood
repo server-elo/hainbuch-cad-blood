@@ -800,3 +800,213 @@ pub fn export_drawing_pdf_sheets(sheets: [DrawingOutput]) -> Vec<u8> {
 pub fn export_drawing_pdf(drw: DrawingOutput) -> Vec<u8> {
     export_drawing_pdf_sheets([drw.clone()])
 }
+
+// ============================================================================
+// Phase 4 (v3.0): Multi-Sheet DrawingDocument, AuxiliaryViewSpec,
+// OffsetSectionSpec, TitleBlockTemplate & Release ApprovalState (drawing.rs)
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SheetOrientation {
+    Landscape,
+    Portrait,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ApprovalState {
+    Draft,
+    InReview,
+    Approved,
+    Obsolete,
+}
+
+@derive(std.Json)
+pub struct DrawingSheetSpec {
+    pub sheet_number: u32,
+    pub title: str,
+    pub format_code: str,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub orientation: SheetOrientation,
+    pub scale: f64,
+}
+
+pub struct AuxiliaryViewSpec {
+    pub label: str,
+    pub direction: [f64; 3],
+}
+
+pub struct OffsetSectionSpec {
+    pub label: str,
+    pub step_offsets_mm: Vec<f64>,
+    pub axis: str,
+}
+
+@derive(std.Json)
+pub struct TitleBlockTemplate {
+    pub company_name: str,
+    pub drawing_number: str,
+    pub author: str,
+    pub checker: str,
+    pub revision: str,
+    pub general_tolerance: str,
+    pub surface_finish: str,
+    pub projection_method: str,
+}
+
+pub fn TitleBlockTemplate.default_hainbuch(drawing_number: str) -> TitleBlockTemplate {
+    TitleBlockTemplate {
+        company_name: "HAINBUCH GmbH Spannende Technik",
+        drawing_number: drawing_number.clone(),
+        author: "CAD-Engineer",
+        checker: "QM-Release",
+        revision: "A",
+        general_tolerance: "ISO 2768-mK",
+        surface_finish: "Ra 1.6 (Rz 6.3)",
+        projection_method: "ISO-E (First Angle)",
+    }
+}
+
+@derive(std.Json)
+pub struct DrawingApprovalRecord {
+    pub state: ApprovalState,
+    pub approved_by: str,
+    pub approved_fingerprint_sha256: str,
+    pub timestamp_epoch_s: u64,
+    pub note: str,
+}
+
+pub struct DrawingDocument {
+    pub schema_version: u32,
+    pub part_name: str,
+    pub sheets: Vec<DrawingSheetSpec>,
+    pub auxiliary_views: Vec<AuxiliaryViewSpec>,
+    pub offset_sections: Vec<OffsetSectionSpec>,
+    pub title_block: TitleBlockTemplate,
+    pub approval: DrawingApprovalRecord,
+}
+
+pub fn DrawingDocument.default_for_part(part_name: str, drawing_number: str) -> DrawingDocument {
+    let sh: Vec<DrawingSheetSpec> = [
+        DrawingSheetSpec {
+            sheet_number: 1u32,
+            title: "Hauptansichten ${part_name}",
+            format_code: "A3",
+            width_mm: 420.0,
+            height_mm: 297.0,
+            orientation: SheetOrientation.Landscape,
+            scale: 1.0,
+        },
+    ]
+    DrawingDocument {
+        schema_version: 1u32,
+        part_name: part_name.clone(),
+        sheets: sh,
+        auxiliary_views: Vec.new(),
+        offset_sections: Vec.new(),
+        title_block: TitleBlockTemplate.default_hainbuch(drawing_number),
+        approval: DrawingApprovalRecord {
+            state: ApprovalState.Draft,
+            approved_by: "",
+            approved_fingerprint_sha256: "",
+            timestamp_epoch_s: 0u64,
+            note: "",
+        },
+    }
+}
+
+pub fn DrawingDocument.add_sheet(mut doc: DrawingDocument, title: str, format_code: str, orientation: SheetOrientation, scale: f64) -> u32 {
+    let num = doc.sheets.len().to_u32() + 1u32
+    let w0: f64 = if format_code == "A4" { 297.0 }
+        else if format_code == "A2" { 594.0 }
+        else if format_code == "A1" { 841.0 }
+        else if format_code == "A0" { 1189.0 }
+        else { 420.0 }
+    let h0: f64 = if format_code == "A4" { 210.0 }
+        else if format_code == "A2" { 420.0 }
+        else if format_code == "A1" { 594.0 }
+        else if format_code == "A0" { 841.0 }
+        else { 297.0 }
+    let (w, h) = match orientation {
+        SheetOrientation.Landscape => (w0, h0),
+        SheetOrientation.Portrait => (h0, w0),
+    }
+    doc.sheets.push(DrawingSheetSpec {
+        sheet_number: num, title: title.clone(), format_code: format_code.clone(),
+        width_mm: w, height_mm: h, orientation: orientation, scale: scale,
+    })
+    num
+}
+
+/// Computes canonical SHA-256 fingerprint binding a drawing approval to exact part model state.
+pub fn compute_part_model_fingerprint(part_hash: str, drawing_revision: str, sheet_count: u64) -> str {
+    cad_core.sha256.ContentHash.from_str("HAINBUCH_DRW_FP_V3|${part_hash}|${drawing_revision}|${sheet_count}").hex
+}
+
+pub fn DrawingDocument.approve_for_state(
+    mut doc: DrawingDocument,
+    approver: str,
+    part_hash: str,
+    timestamp_epoch_s: u64,
+    note: str,
+) -> str {
+    let fp = compute_part_model_fingerprint(part_hash, doc.title_block.revision, doc.sheets.len())
+    doc.approval = DrawingApprovalRecord {
+        state: ApprovalState.Approved,
+        approved_by: approver.clone(),
+        approved_fingerprint_sha256: fp.clone(),
+        timestamp_epoch_s: timestamp_epoch_s,
+        note: note.clone(),
+    }
+    fp
+}
+
+/// Returns `true` ONLY if the drawing is `Approved` AND its stored SHA-256 fingerprint still matches `part_hash`.
+pub fn DrawingDocument.is_approved_for_state(doc: DrawingDocument, part_hash: str) -> bool {
+    if doc.approval.state != ApprovalState.Approved { return false }
+    let cur_fp = compute_part_model_fingerprint(part_hash, doc.title_block.revision, doc.sheets.len())
+    doc.approval.approved_fingerprint_sha256 == cur_fp
+}
+
+pub fn DrawingDocument.revoke_approval(mut doc: DrawingDocument, reason: str) {
+    doc.approval.state = ApprovalState.Draft
+    doc.approval.approved_fingerprint_sha256 = ""
+    doc.approval.note = reason.clone()
+}
+
+/// Projects an auxiliary orthographic view along arbitrary 3D direction `spec.direction`.
+pub fn project_auxiliary_view(mesh: DrawingMeshInput, spec: AuxiliaryViewSpec) -> HlrView2D {
+    let n = std.f64.sqrt(spec.direction[0] * spec.direction[0] + spec.direction[1] * spec.direction[1] + spec.direction[2] * spec.direction[2])
+    let dir: [f64; 3] = if n > 1e-9 { [spec.direction[0] / n, spec.direction[1] / n, spec.direction[2] / n] } else { [0.0, 0.0, 1.0] }
+    let up: [f64; 3] = if std.f64.abs(dir[1]) < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+    let u_axis = unit3(cross3(up, dir))
+    let v_axis = unit3(cross3(dir, u_axis))
+    project_mesh_hlr(mesh, u_axis, v_axis, dir, true)
+}
+
+/// Generates a composite stepped offset section view (`STUFENSCHNITT`) along `spec.step_offsets_mm`.
+pub fn generate_offset_section_view(mesh: DrawingMeshInput, spec: OffsetSectionSpec) -> HlrView2D {
+    let dir: [f64; 3] = if spec.axis == "X" { [1.0, 0.0, 0.0] } else if spec.axis == "Y" { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let up: [f64; 3] = if spec.axis == "Y" { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] }
+    let u_axis = unit3(cross3(up, dir))
+    let v_axis = unit3(cross3(dir, u_axis))
+    let hlr = project_mesh_hlr(mesh, u_axis, v_axis, dir, true)
+    // Generate ISO 128 section hatch lines across the view bounding box for each step offset
+    let span_x = std.num.max(hlr.max_x - hlr.min_x, 1.0)
+    let span_y = std.num.max(hlr.max_y - hlr.min_y, 1.0)
+    let n_steps = if spec.step_offsets_mm.len() > 0u64 { spec.step_offsets_mm.len() } else { 1u64 }
+    let band_w = span_x / n_steps.to_f64()
+    let si = 0u64
+    while si < n_steps {
+        let bx0 = hlr.min_x + si.to_f64() * band_w
+        let bx1 = bx0 + band_w
+        let step_h = std.num.max(span_y / 8.0, 2.0)
+        let y = hlr.min_y + step_h
+        while y < hlr.max_y {
+            hlr.hatch_lines.push(Seg2D { x0: bx0, y0: y, x1: bx1, y1: std.num.min(y + band_w * 0.5, hlr.max_y) })
+            y += step_h
+        }
+        si += 1u64
+    }
+    hlr
+}

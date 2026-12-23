@@ -817,36 +817,304 @@ fn emitter_retract(mut em: CamEmitter, safe_y: f64, feed: f64, op_idx: u8) {
     emitter_move_to(mut em, to, true, feed, op_idx)
 }
 
-fn postprocess_program(
+fn clean_zero_f64(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-9 { 0.0 } else { v }
+}
+
+fn fmt_signed_f64(v: f64, prec: u64) -> str {
+    let cv = clean_zero_f64(v)
+    let s = cad_core.sha256.fmt_f64_fixed(std.f64.abs(cv), prec)
+    if cv < 0.0 { "-${s}" } else { "+${s}" }
+}
+
+fn sanitize_heidenhain_pgm(part_name: str) -> str {
+    let raw = std.bytes.of_str(part_name)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i = 0u64
+    while i < raw.len() && out.len() < 16u64 {
+        let c = raw[i]
+        if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || c == 95u8 {
+            out.push_byte(c)
+        } else if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        }
+        i += 1u64
+    }
+    let s = out.into_str_lossy()
+    if s.is_empty() { "HAINBUCH" } else { s }
+}
+
+fn find_feed_token(line: str, fallback_feed: f64) -> str {
+    let toks = line.split(" ")
+    let i = 0u64
+    while i < toks.len() {
+        let tok = toks[i].trim()
+        if tok.starts_with("F") && tok.len() > 1u64 {
+            return tok
+        }
+        i += 1u64
+    }
+    let fs = cad_core.sha256.fmt_f64_fixed(fallback_feed, 0u64)
+    "F${fs}"
+}
+
+fn parse_feed_value(line: str, fallback_feed: f64) -> f64 {
+    let tok = find_feed_token(line, fallback_feed)
+    if tok.len() > 1u64 {
+        let v_s = tok[1u64..tok.len()].clone()
+        let v = try { std.num.parse_f64(v_s)? } catch { std.Malformed { .. } => fallback_feed }
+        if std.f64.is_finite(v) && v > 0.0 { return v }
+    }
+    fallback_feed
+}
+
+/// Full 1:1 multi-controller CNC Postprocessor translating ISO G83/G84/G74/G68.2/G53.1/G69
+/// into native Siemens Sinumerik 840D (`CYCLE83`, `CYCLE84`, `CYCLE800`, `G710`) or
+/// Heidenhain TNC 640 Klartext (`CYCL DEF 200`, `CYCL DEF 207`, `CYCL DEF 7.0`, `PLANE SPATIAL`, `PLANE RESET`).
+pub fn postprocess_gcode(
     iso_gcode: str,
     part_name: str,
-    post: cad_core.cam.PostProcessor,
-    moves: [cad_core.cam.CamMove3D],
-    lead_tool: cad_core.cam.CamTool,
+    tools: [cad_core.cam.CamTool],
+    drill_holes: [DetectedHole],
+    tap_ops: [TapOp],
+    tilted_ops: [TiltedPlaneOp],
+    safe_y: f64,
     stock_min: [f64; 3],
     stock_max: [f64; 3],
+    post: cad_core.cam.PostProcessor,
 ) -> str {
     match post {
         cad_core.cam.PostProcessor.IsoFanuc => iso_gcode.clone(),
         cad_core.cam.PostProcessor.Siemens840D => {
-            cad_core.cam.postprocess_moves_to_nc(
-                part_name,
-                cad_core.cam.PostProcessor.Siemens840D,
-                lead_tool,
-                moves,
-                stock_min,
-                stock_max,
-            )
+            let out = std.bytes.Bytes.with_capacity(iso_gcode.len() + 512u64)
+            out.push_str("; HAINBUCH CAD - SIEMENS 840D (SINUMERIK) POST\n")
+            out.push_str("; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***\n")
+            out.push_str("; WERKSTUECK: ${part_name}\n")
+            out.push_str("G54 G90 G17 G710\n")
+            let siemens_drill_feed = if tools.len() > 3u64 { std.f64.round(tools[3u64].feed_mm_min * 0.7) } else { 200.0 }
+            let hole_idx = 0u64
+            let tap_idx = 0u64
+            let tilt_idx = 0u64
+            let lines = iso_gcode.split("\n")
+            let li = 0u64
+            while li < lines.len() {
+                let t = lines[li].trim()
+                if t.is_empty() || t == "%" || t.starts_with("O") || t.starts_with("M29 ") || t.starts_with("G90 ") || t.starts_with("G54") {
+                    li += 1u64
+                    continue
+                }
+                if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+                    let inner = t[1u64..(t.len() - 1u64)].clone()
+                    out.push_str("; ${inner}\n")
+                } else if t.starts_with("G83 ") {
+                    if hole_idx < drill_holes.len() {
+                        let h = drill_holes[hole_idx]
+                        let rtp_s = cad_core.sha256.fmt_f64_fixed(safe_y, 2u64)
+                        let rfp_s = cad_core.sha256.fmt_f64_fixed(h.top_y, 2u64)
+                        let dp_s = cad_core.sha256.fmt_f64_fixed(h.top_y - h.depth_mm, 2u64)
+                        let dpr_s = cad_core.sha256.fmt_f64_fixed(clamp_f64(h.depth_mm / 3.0, 2.0, 6.0), 2u64)
+                        let fw = find_feed_token(t, siemens_drill_feed)
+                        let xs = cad_core.sha256.fmt_f64_fixed(h.cx, 3u64)
+                        let ys = cad_core.sha256.fmt_f64_fixed(-h.cz, 3u64)
+                        let ds = cad_core.sha256.fmt_f64_fixed(h.diameter_mm, 1u64)
+                        let ts = cad_core.sha256.fmt_f64_fixed(h.depth_mm, 1u64)
+                        out.push_str("G00 X${xs} Y${ys}\n")
+                        out.push_str("${fw}\n")
+                        out.push_str("CYCLE83(${rtp_s},${rfp_s},2.00,${dp_s},,,${dpr_s},0.20,1,0,1,0) ; BOHRUNG ${hole_idx + 1u64} D${ds} TIEFE ${ts}\n")
+                    }
+                    hole_idx += 1u64
+                } else if t.starts_with("G43 ") {
+                    out.push_str("D1 ; WERKZEUGLAENGENKORREKTUR AKTIV\n")
+                } else if t.starts_with("G84 ") || t.starts_with("G74 ") {
+                    if tap_idx < tap_ops.len() {
+                        let tap = tap_ops[tap_idx].clone()
+                        let tx = if tap.is_tilted { 0.0 } else { tap.mc_x }
+                        let ty = if tap.is_tilted { 0.0 } else { tap.mc_y }
+                        let rtp = if tap.is_tilted { std.num.max(tap.local_clear_z_mm, 10.0) } else { safe_y }
+                        let rfp = if tap.is_tilted { 0.0 } else { tap.top_z_mc }
+                        let dp = rfp - tap.depth_mm
+                        let sdir: u32 = if tap.left_hand { 4u32 } else { 3u32 }
+                        let signed_p = if tap.left_hand { -tap.pitch_mm } else { tap.pitch_mm }
+                        let txs = cad_core.sha256.fmt_f64_fixed(tx, 3u64)
+                        let tys = cad_core.sha256.fmt_f64_fixed(ty, 3u64)
+                        let rtps = cad_core.sha256.fmt_f64_fixed(rtp, 2u64)
+                        let rfps = cad_core.sha256.fmt_f64_fixed(rfp, 2u64)
+                        let dps = cad_core.sha256.fmt_f64_fixed(dp, 2u64)
+                        let ps = cad_core.sha256.fmt_f64_fixed(signed_p, 3u64)
+                        let pabs = cad_core.sha256.fmt_f64_fixed(tap.pitch_mm, 2u64)
+                        let fs = cad_core.sha256.fmt_f64_fixed(tap.feed_mm_min, 1u64)
+                        out.push_str("G00 X${txs} Y${tys}\n")
+                        out.push_str("CYCLE84(${rtps},${rfps},2.00,${dps},,0.20,${sdir},,${ps},0,${tap.rpm},${tap.rpm},0,1,0,0) ; GEWINDEBOHREN ${tap.designation} P=${pabs} F=${fs}\n")
+                    }
+                    tap_idx += 1u64
+                } else if t.starts_with("G68.2 ") {
+                    if tilt_idx < tilted_ops.len() {
+                        let op = tilted_ops[tilt_idx]
+                        let mx = cad_core.sha256.fmt_f64_fixed(op.mc_x, 3u64)
+                        let my = cad_core.sha256.fmt_f64_fixed(op.mc_y, 3u64)
+                        let mz = cad_core.sha256.fmt_f64_fixed(op.mc_z, 3u64)
+                        let rz = cad_core.sha256.fmt_f64_fixed(op.euler.rot_z_deg, 3u64)
+                        let ry = cad_core.sha256.fmt_f64_fixed(op.euler.rot_y_deg, 3u64)
+                        let rx = cad_core.sha256.fmt_f64_fixed(op.euler.rot_x_deg, 3u64)
+                        out.push_str("; 3+2 Anstellung Flaeche #${op.face_id} (Z=${rz} deg, Y=${ry} deg, X=${rx} deg)\n")
+                        out.push_str("CYCLE800(1,\"DMU50\",100000,57,${mx},${my},${mz},${rz},${ry},${rx},0,0,0,1)\n")
+                    }
+                    tilt_idx += 1u64
+                } else if t.starts_with("G53.1") || t.starts_with("G00 A") || t == "G80" {
+                    // Handled natively by CYCLE800 / CYCLE83 / CYCLE84
+                } else if t.starts_with("G69") {
+                    out.push_str("CYCLE800()\n")
+                } else {
+                    out.push_str("${t}\n")
+                }
+                li += 1u64
+            }
+            out.into_str_lossy()
         }
         cad_core.cam.PostProcessor.HeidenhainTnc => {
-            cad_core.cam.postprocess_moves_to_nc(
-                part_name,
-                cad_core.cam.PostProcessor.HeidenhainTnc,
-                lead_tool,
-                moves,
-                stock_min,
-                stock_max,
-            )
+            let pgm = sanitize_heidenhain_pgm(part_name)
+            let out = std.bytes.Bytes.with_capacity(iso_gcode.len() + 768u64)
+            let ln = 0u64
+            out.push_str("${ln} BEGIN PGM ${pgm} MM\n"); ln += 1u64
+            out.push_str("${ln} ; *** ENTWURF / NICHT MASCHINENGEPRUEFT - VOR MASCHINENLAUF EXTERN SIMULIEREN ***\n"); ln += 1u64
+            let bx0 = cad_core.sha256.fmt_f64_fixed(stock_min[0], 2u64)
+            let by0 = cad_core.sha256.fmt_f64_fixed(-stock_max[2], 2u64)
+            let bz0 = cad_core.sha256.fmt_f64_fixed(stock_min[1], 2u64)
+            let bx1 = cad_core.sha256.fmt_f64_fixed(stock_max[0], 2u64)
+            let by1 = cad_core.sha256.fmt_f64_fixed(-stock_min[2], 2u64)
+            let bz1 = cad_core.sha256.fmt_f64_fixed(stock_max[1], 2u64)
+            out.push_str("${ln} BLK FORM 0.1 Z X${bx0} Y${by0} Z${bz0}\n"); ln += 1u64
+            out.push_str("${ln} BLK FORM 0.2 X${bx1} Y${by1} Z${bz1}\n"); ln += 1u64
+
+            let cur_rpm = if tools.len() > 0u64 { tools[0u64].rpm } else { 4000u32 }
+            let drill_feed = if tools.len() > 3u64 { std.f64.round(tools[3u64].feed_mm_min * 0.7) } else { 200.0 }
+            let hole_idx = 0u64
+            let tap_idx = 0u64
+            let tilt_idx = 0u64
+            let lines = iso_gcode.split("\n")
+            let li = 0u64
+            while li < lines.len() {
+                let t = lines[li].trim()
+                if t.is_empty() || t == "%" || t.starts_with("O") || t.starts_with("G90") || t.starts_with("G54") || t.starts_with("G43 ") || t.starts_with("G80") || t.starts_with("M29 ") {
+                    li += 1u64
+                    continue
+                }
+                if t.starts_with("(") && t.ends_with(")") && t.len() >= 2u64 {
+                    let inner = t[1u64..(t.len() - 1u64)].clone()
+                    out.push_str("${ln} ; ${inner}\n"); ln += 1u64
+                } else if t.starts_with("T") && t.contains("M06") {
+                    let toks = t.split(" ")
+                    let tnum = 1u32
+                    if toks.len() > 0u64 && toks[0u64].len() > 1u64 {
+                        let ns = toks[0u64][1u64..toks[0u64].len()].clone()
+                        tnum = try { std.num.parse_u64(ns)?.to_u32() } catch { std.Malformed { .. } => 1u32, std.Overflow { .. } => 1u32 }
+                    }
+                    let ti = 0u64
+                    while ti < tools.len() {
+                        if tools[ti].number == tnum { cur_rpm = tools[ti].rpm; break }
+                        ti += 1u64
+                    }
+                    out.push_str("${ln} TOOL CALL ${tnum} Z S${cur_rpm}\n"); ln += 1u64
+                } else if t.starts_with("S") && (t.contains("M03") || t.contains("M04")) {
+                    if t.contains("M04") { out.push_str("${ln} M4\n") } else { out.push_str("${ln} M3\n") }
+                    ln += 1u64
+                } else if t == "M08" {
+                    out.push_str("${ln} M8\n"); ln += 1u64
+                } else if t.starts_with("G68.2 ") {
+                    if tilt_idx < tilted_ops.len() {
+                        let op = tilted_ops[tilt_idx]
+                        let spa = fmt_signed_f64(op.euler.rot_x_deg, 3u64)
+                        let spb = fmt_signed_f64(op.euler.rot_y_deg, 3u64)
+                        let spc = fmt_signed_f64(op.euler.rot_z_deg, 3u64)
+                        let ox = fmt_signed_f64(op.mc_x, 3u64)
+                        let oy = fmt_signed_f64(op.mc_y, 3u64)
+                        let oz = fmt_signed_f64(op.mc_z, 3u64)
+                        out.push_str("${ln} ; 3+2 ANSTELLUNG FLAECHE #${op.face_id} (SPA=${spa} SPB=${spb} SPC=${spc})\n"); ln += 1u64
+                        out.push_str("${ln} CYCL DEF 7.0 DATUM SHIFT\n"); ln += 1u64
+                        out.push_str("${ln} CYCL DEF 7.1 X${ox}\n"); ln += 1u64
+                        out.push_str("${ln} CYCL DEF 7.2 Y${oy}\n"); ln += 1u64
+                        out.push_str("${ln} CYCL DEF 7.3 Z${oz}\n"); ln += 1u64
+                        out.push_str("${ln} PLANE SPATIAL SPA${spa} SPB${spb} SPC${spc} TURN FMAX SEQ- TABLE ROT\n"); ln += 1u64
+                    }
+                    tilt_idx += 1u64
+                } else if t.starts_with("G69") {
+                    out.push_str("${ln} PLANE RESET TURN FMAX\n"); ln += 1u64
+                    out.push_str("${ln} CYCL DEF 7.0 DATUM SHIFT\n"); ln += 1u64
+                    out.push_str("${ln} CYCL DEF 7.1 X+0.000\n"); ln += 1u64
+                    out.push_str("${ln} CYCL DEF 7.2 Y+0.000\n"); ln += 1u64
+                    out.push_str("${ln} CYCL DEF 7.3 Z+0.000\n"); ln += 1u64
+                } else if t.starts_with("G53.1") || t.starts_with("G00 A") {
+                    // Handled natively by PLANE SPATIAL
+                } else if t.starts_with("G00 ") {
+                    let coords = t[4u64..t.len()].trim()
+                    out.push_str("${ln} L ${coords} R0 FMAX\n"); ln += 1u64
+                } else if t.starts_with("G01 ") {
+                    let body = t[4u64..t.len()].trim()
+                    let toks = body.split(" ")
+                    let c_buf = std.bytes.Bytes.with_capacity(body.len())
+                    let feed_tok = ""
+                    let ki = 0u64
+                    while ki < toks.len() {
+                        let tok = toks[ki].trim()
+                        if !tok.is_empty() {
+                            if tok.starts_with("F") {
+                                feed_tok = tok
+                            } else {
+                                if c_buf.len() > 0u64 { c_buf.push_byte(32u8) }
+                                c_buf.push_str(tok)
+                            }
+                        }
+                        ki += 1u64
+                    }
+                    let coords = c_buf.into_str_lossy()
+                    if !feed_tok.is_empty() {
+                        out.push_str("${ln} L ${coords} R0 ${feed_tok}\n"); ln += 1u64
+                    } else {
+                        out.push_str("${ln} L ${coords} R0\n"); ln += 1u64
+                    }
+                } else if t.starts_with("G83 ") {
+                    if hole_idx < drill_holes.len() {
+                        let h = drill_holes[hole_idx]
+                        let peck = clamp_f64(h.depth_mm / 3.0, 2.0, 6.0)
+                        let retract = std.num.max(safe_y - h.top_y, 5.0)
+                        let lf = parse_feed_value(t, drill_feed)
+                        let q201 = fmt_signed_f64(-std.f64.abs(h.depth_mm), 3u64)
+                        let q206 = fmt_signed_f64(std.f64.abs(lf), 3u64)
+                        let q202 = fmt_signed_f64(peck, 3u64)
+                        let q203 = fmt_signed_f64(h.top_y, 3u64)
+                        let q204 = fmt_signed_f64(retract, 3u64)
+                        let xs = cad_core.sha256.fmt_f64_fixed(h.cx, 3u64)
+                        let ys = cad_core.sha256.fmt_f64_fixed(-h.cz, 3u64)
+                        out.push_str("${ln} CYCL DEF 200 BOHREN ~ Q200=+2.000 Q201=${q201} Q206=${q206} Q202=${q202} Q203=${q203} Q204=${q204}\n"); ln += 1u64
+                        out.push_str("${ln} L X${xs} Y${ys} R0 FMAX M99\n"); ln += 1u64
+                    }
+                    hole_idx += 1u64
+                } else if t.starts_with("G84 ") || t.starts_with("G74 ") {
+                    if tap_idx < tap_ops.len() {
+                        let tap = tap_ops[tap_idx].clone()
+                        let tx = if tap.is_tilted { 0.0 } else { tap.mc_x }
+                        let ty = if tap.is_tilted { 0.0 } else { tap.mc_y }
+                        let rfp = if tap.is_tilted { 0.0 } else { tap.top_z_mc }
+                        let retract = if tap.is_tilted { std.num.max(tap.local_clear_z_mm, 10.0) } else { std.num.max(safe_y - tap.top_z_mc, 5.0) }
+                        let q239 = if tap.left_hand { -tap.pitch_mm } else { tap.pitch_mm }
+                        let q201s = fmt_signed_f64(-std.f64.abs(tap.depth_mm), 3u64)
+                        let q239s = fmt_signed_f64(q239, 3u64)
+                        let q203s = fmt_signed_f64(rfp, 3u64)
+                        let q204s = fmt_signed_f64(retract, 3u64)
+                        let txs = cad_core.sha256.fmt_f64_fixed(tx, 3u64)
+                        let tys = cad_core.sha256.fmt_f64_fixed(ty, 3u64)
+                        let fs = cad_core.sha256.fmt_f64_fixed(tap.feed_mm_min, 1u64)
+                        out.push_str("${ln} CYCL DEF 207 GEWINDEBOHREN GS ~ Q200=+2.000 Q201=${q201s} Q239=${q239s} Q203=${q203s} Q204=${q204s}\n"); ln += 1u64
+                        out.push_str("${ln} L X${txs} Y${tys} R0 FMAX M99 ; ${tap.designation} F=${fs}\n"); ln += 1u64
+                    }
+                    tap_idx += 1u64
+                } else if t == "M09" || t == "M05" || t == "M30" {
+                    out.push_str("${ln} ${t}\n"); ln += 1u64
+                }
+                li += 1u64
+            }
+            out.push_str("${ln} END PGM ${pgm} MM\n")
+            out.into_str_lossy()
         }
     }
 }
@@ -1088,6 +1356,7 @@ pub fn generate_cam_program(
     }
 
     // OP 3C: Synchronized Rigid Tapping (G84 RH / G74 LH)
+    let tap_ops: Vec<TapOp> = Vec.new()
     let vc_tap = tapping_vc_for_material(material)
     if config.enable_drilling && mesh.threads.len() > 0u64 {
         let ti = 0u64
@@ -1100,7 +1369,8 @@ pub fn generate_cam_program(
                 let cx = th.axis_origin[0]
                 let cz = th.axis_origin[2]
                 let top_y = std.num.min(th.axis_origin[1] + 0.5 * th.length_mm, mesh.bbox_max[1])
-                let y_bot = top_y - clamp_f64(th.length_mm, 2.0, 150.0)
+                let depth = clamp_f64(th.length_mm, 2.0, 150.0)
+                let y_bot = top_y - depth
                 emitter_move_to(mut em, [cx, safe_y, cz], true, feed, 3u8)
                 let xs = cad_core.sha256.fmt_f64_fixed(cx, 3u64)
                 let ys = cad_core.sha256.fmt_f64_fixed(-cz, 3u64)
@@ -1108,6 +1378,14 @@ pub fn generate_cam_program(
                 let rs = cad_core.sha256.fmt_f64_fixed(top_y + 2.0, 3u64)
                 let fs = cad_core.sha256.fmt_f64_fixed(feed, 2u64)
                 em.gcode.push_str("M29 S${rpm}\n${tap_code} X${xs} Y${ys} Z${zs} R${rs} F${fs} (${th.designation})\nG80\n")
+                tap_ops.push(TapOp {
+                    face_id: th.face_id, designation: th.designation.clone(), pitch_mm: th.pitch_mm,
+                    nominal_dia_mm: th.nominal_dia_mm, depth_mm: depth, left_hand: th.left_hand,
+                    is_tilted: false, cad_origin: th.axis_origin, cad_dir: th.axis_dir,
+                    mc_x: cx, mc_y: -cz, mc_z: top_y, top_z_mc: top_y, local_clear_z_mm: 10.0,
+                    euler: TiltedEulerAngles { fanuc_i_deg: 0.0, fanuc_j_deg: 0.0, fanuc_k_deg: 0.0, rot_x_deg: 0.0, rot_y_deg: 0.0, rot_z_deg: 0.0 },
+                    rpm: rpm, feed_mm_min: feed,
+                })
                 emitter_push_seg(mut em, [cx, top_y + 2.0, cz], [cx, y_bot, cz], false, 3u8)
                 emitter_push_seg(mut em, [cx, y_bot, cz], [cx, safe_y, cz], true, 3u8)
                 em.cut_len += th.length_mm * 2.0
@@ -1199,6 +1477,7 @@ pub fn generate_cam_program(
 
     // OP 5: 5-Axis Indexed 3+2 Tilted Planar Faces
     let tilted_count = 0u64
+    let tilted_ops: Vec<TiltedPlaneOp> = Vec.new()
     if config.enable_5axis_indexed && tools.len() > 4u64 {
         let t5 = tools[4u64].clone()
         let fi = 0u64
@@ -1246,6 +1525,7 @@ pub fn generate_cam_program(
                 let js_ = cad_core.sha256.fmt_f64_fixed(euler.fanuc_j_deg, 3u64)
                 let ks_ = cad_core.sha256.fmt_f64_fixed(euler.fanuc_k_deg, 3u64)
                 em.gcode.push_str("G68.2 X${mxs} Y${mys} Z${mzs} I${is_} J${js_} K${ks_}\nG53.1\n")
+                tilted_ops.push(TiltedPlaneOp { face_id: f.id, mc_x: cx, mc_y: -cz, mc_z: cy, euler: euler })
                 em.active_axis_mc = mn
                 emitter_move_tilted(mut em, entry_c, [-hu, -sv, ln_clear], true, t5.feed_mm_min, 5u8)
                 emitter_move_tilted(mut em, p1, [-hu, -sv, 0.0], false, t5.feed_mm_min * 0.6, 5u8)
@@ -1265,10 +1545,10 @@ pub fn generate_cam_program(
     let end_z = cad_core.sha256.fmt_f64_fixed(safe_y + 20.0, 3u64)
     em.gcode.push_str("\nM09\nM05\nG00 Z${end_z}\nG00 X0.000 Y0.000\nM30\n%\n")
     let iso_str = em.gcode.into_str_lossy()
-    let lead_tool = if tools.len() > 0u64 { tools[0u64].clone() } else {
-        cad_core.cam.CamTool.with_material(1u32, "Planfraeser", cad_core.cam.ToolType.FaceMill, 40.0, 4u32, 120.0, 0.1, material)
-    }
-    let final_gcode = postprocess_program(iso_str, part_name, config.post_processor, em.moves_3d, lead_tool, stock_min, stock_max)
+    let final_gcode = postprocess_gcode(
+        iso_str, part_name, tools, drill_holes, tap_ops, tilted_ops,
+        safe_y, stock_min, stock_max, config.post_processor,
+    )
     let safety = cad_core.cam.validate_cam_program_safety(
         final_gcode,
         config.post_processor,

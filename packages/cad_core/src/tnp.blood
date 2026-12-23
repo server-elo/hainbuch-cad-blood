@@ -826,3 +826,128 @@ pub fn TnpRegistry.verify_completeness(
 ) -> bool {
     TnpRegistry.completeness_issues(reg, face_count, live_faces).is_empty()
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 (v3.0): EdgeSignature, ShapeHistory Propagation & Mesh Fingerprint Population
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ShapeHistoryStatus {
+    Unchanged,
+    Modified,
+    Generated,
+    Deleted,
+}
+
+@derive(std.Copy)
+pub struct ShapeHistoryStep {
+    pub old_face_id: u32,
+    pub new_face_id: u32,
+    pub status: ShapeHistoryStatus,
+}
+
+pub struct EdgeSignature {
+    pub edge_id: u32,
+    pub length_mm: f64,
+    pub midpoint_mm: [f64; 3],
+    pub start_mm: [f64; 3],
+    pub end_mm: [f64; 3],
+    pub adj_face_a: Option<TnpFaceKey>,
+    pub adj_face_b: Option<TnpFaceKey>,
+}
+
+/// Populates or refreshes geometric `TnpGeometryFingerprint` records for all registered faces
+/// directly from live tessellated/B-Rep face probes.
+pub fn TnpRegistry.populate_fingerprints_from_mesh(
+    mut reg: TnpRegistry,
+    live_faces: [LiveFaceProbe],
+) -> u64 {
+    let updated = 0u64
+    let i = 0u64
+    while i < live_faces.len() {
+        let f = live_faces[i]
+        match reg.face_id_to_key.lookup(f.id.to_u64()) {
+            .Some(key) => {
+                let fp = TnpGeometryFingerprint {
+                    surface_kind: f.surface_type,
+                    adjacency_hash: f.id.to_u64() * 2654435761u64,
+                    area_mm2: f.area_mm2,
+                    centroid_mm: f.centroid_mm,
+                    normal: f.normal,
+                }
+                reg.face_fingerprints.insert(TnpFaceKey.canonical_str(key), fp)
+                updated += 1u64
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    updated
+}
+
+/// Propagates persistent TNP 3.0 face identities across a B-Rep operation using OCCT `ShapeHistory`
+/// (`Unchanged`, `Modified`, `Generated`, `Deleted`) with split-sibling tracking & fingerprint refresh.
+pub fn TnpRegistry.propagate_operation(
+    mut reg: TnpRegistry,
+    feature_id: u32,
+    history: [ShapeHistoryStep],
+    live_faces: [LiveFaceProbe],
+) -> u64 {
+    let old_map = reg.face_id_to_key.clone()
+    let next_id_to_key: Map<u64, TnpFaceKey> = Map.new()
+    let next_key_to_ids: Map<str, Vec<u32>> = Map.new()
+    let split_counts: Map<u64, u32> = Map.new()
+    let propagated = 0u64
+
+    let hi = 0u64
+    while hi < history.len() {
+        let step = history[hi]
+        if step.status == ShapeHistoryStatus.Deleted || step.new_face_id == 0u32 {
+            hi += 1u64
+            continue
+        }
+        match old_map.lookup(step.old_face_id.to_u64()) {
+            .Some(parent_key) => {
+                let sc = match split_counts.lookup(step.old_face_id.to_u64()) {
+                    .Some(c) => c,
+                    .None => 0u32,
+                }
+                split_counts.insert(step.old_face_id.to_u64(), sc + 1u32)
+                let new_key = TnpFaceKey {
+                    feature_id: parent_key.feature_id,
+                    role: parent_key.role,
+                    local_index: parent_key.local_index,
+                    split_index: if sc == 0u32 { parent_key.split_index } else { sc },
+                }
+                let ks = TnpFaceKey.canonical_str(new_key)
+                next_id_to_key.insert(step.new_face_id.to_u64(), new_key)
+                let ids: Vec<u32> = [step.new_face_id]
+                next_key_to_ids.insert(ks, ids)
+                propagated += 1u64
+            }
+            .None => {}
+        }
+        hi += 1u64
+    }
+
+    // Assign fresh deterministic keys to newly generated faces not yet mapped
+    let gen_idx = 0u32
+    let fi = 0u64
+    while fi < live_faces.len() {
+        let f = live_faces[fi]
+        if next_id_to_key.lookup(f.id.to_u64()).is_none() {
+            let gk = TnpFaceKey { feature_id: feature_id, role: TnpRole.Side, local_index: gen_idx, split_index: 0u32 }
+            gen_idx += 1u32
+            let ks = TnpFaceKey.canonical_str(gk)
+            next_id_to_key.insert(f.id.to_u64(), gk)
+            let ids: Vec<u32> = [f.id]
+            next_key_to_ids.insert(ks, ids)
+        }
+        fi += 1u64
+    }
+
+    reg.face_id_to_key = next_id_to_key
+    reg.key_to_face_ids = next_key_to_ids
+    let _ = TnpRegistry.populate_fingerprints_from_mesh(mut reg, live_faces)
+    propagated
+}

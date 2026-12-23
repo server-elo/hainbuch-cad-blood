@@ -578,6 +578,57 @@ pub struct LiveSyncEnvelope {
     pub changed_feature_id: Option<u32>,
 }
 
+pub struct RecognizedPocket {
+    pub floor_face_id: u32,
+    pub wall_face_ids: Vec<u32>,
+    pub depth_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub label_de: str,
+}
+
+/// Recognizes recessed planar pocket floors bounded by vertical planar/cylindrical walls.
+pub fn recognize_pockets_from_faces(faces: [cad_core.export_3mf_diff.LiveFaceDescriptor]) -> Vec<RecognizedPocket> {
+    let pockets: Vec<RecognizedPocket> = Vec.new()
+    let max_y = -1.0e9
+    let i = 0u64
+    while i < faces.len() {
+        if faces[i].centroid[1] > max_y { max_y = faces[i].centroid[1] }
+        i += 1u64
+    }
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        // Horizontal upward-facing planar floor strictly below top face
+        if f.is_planar && f.normal[1] > 0.95 && f.centroid[1] < max_y - 0.5 && f.area_mm2 > 10.0 {
+            let depth = max_y - f.centroid[1]
+            let walls: Vec<u32> = Vec.new()
+            let wi = 0u64
+            while wi < faces.len() {
+                let w = faces[wi]
+                if w.id != f.id && w.normal[1].abs() < 0.15 && w.centroid[1] >= f.centroid[1] - 0.5 && w.centroid[1] <= max_y + 0.5 {
+                    walls.push(w.id)
+                }
+                wi += 1u64
+            }
+            if walls.len() >= 3u64 {
+                let ds = cad_core.sha256.fmt_f64_fixed(depth, 2u64)
+                let as_ = cad_core.sha256.fmt_f64_fixed(f.area_mm2, 1u64)
+                pockets.push(RecognizedPocket {
+                    floor_face_id: f.id,
+                    wall_face_ids: walls,
+                    depth_mm: depth,
+                    area_mm2: f.area_mm2,
+                    centroid: f.centroid,
+                    label_de: "Tasche F#${f.id} (Tiefe ${ds} mm, Flaeche ${as_} mm2)",
+                })
+            }
+        }
+        fi += 1u64
+    }
+    pockets
+}
+
 pub fn build_live_sync_envelope(
     sequence_no: u64,
     doc: PartDocument,

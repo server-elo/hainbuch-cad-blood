@@ -1,0 +1,160 @@
+namespace cad_core.phase4_parity_tests
+
+test "phase4 siemens 840d and heidenhain tnc640 native cycle postprocessing" {
+    let faces: Vec<cad_core.cam_gen.CamFaceInput> = [
+        // Internal M10 core drill bore (D=8.5 mm, depth 16 mm)
+        cad_core.cam_gen.CamFaceInput {
+            id: 2u32, is_planar: false, is_cylindrical: true, is_internal: true,
+            radius_mm: 4.25, area_mm2: 2.0 * 3.141592653589793 * 4.25 * 16.0,
+            centroid: [15.0, 12.0, 0.0], normal: [0.0, 1.0, 0.0], axis_origin: [15.0, 12.0, 0.0],
+            bbox_min: [10.75, 4.0, -4.25], bbox_max: [19.25, 20.0, 4.25],
+        },
+        // Tilted planar face (30 deg incline) for 3+2 OP5
+        cad_core.cam_gen.CamFaceInput {
+            id: 3u32, is_planar: true, is_cylindrical: false, is_internal: false,
+            radius_mm: 0.0, area_mm2: 400.0,
+            centroid: [-20.0, 15.0, 0.0], normal: [0.5, 0.8660254, 0.0], axis_origin: [-20.0, 15.0, 0.0],
+            bbox_min: [-30.0, 10.0, -10.0], bbox_max: [-10.0, 20.0, 10.0],
+        },
+    ]
+    let threads: Vec<cad_core.cam_gen.CamThreadInput> = [
+        cad_core.cam_gen.CamThreadInput {
+            face_id: 2u32, designation: "M10", nominal_dia_mm: 10.0, pitch_mm: 1.5,
+            length_mm: 14.0, is_internal: true, left_hand: false,
+            axis_origin: [15.0, 13.0, 0.0], axis_dir: [0.0, 1.0, 0.0],
+        },
+    ]
+    let em = cad_core.eval_pipeline.EvalMeshGeometry.empty()
+    let _ = cad_core.eval_pipeline.append_box_to_eval_mesh(mut em, [-40.0, 0.0, -30.0], [40.0, 20.0, 30.0], 1u32)
+    let cmesh = cad_core.cam_gen.CamMeshInput {
+        positions: em.positions, indices: em.indices, faces: faces, threads: threads,
+        bbox_min: [-40.0, 0.0, -30.0], bbox_max: [40.0, 20.0, 30.0], volume_mm3: 96000.0,
+    }
+
+    // 1. Siemens Sinumerik 840D native CYCLE83 + CYCLE84 + CYCLE800
+    let cfg_s = cad_core.cam_gen.CamConfig.default()
+    cfg_s.post_processor = cad_core.cam.PostProcessor.Siemens840D
+    let res_s = cad_core.cam_gen.generate_cam_program("Flansch_840D", cad_core.materials.MaterialKind.AlloySteel42CrMo4, cmesh.clone(), cfg_s)
+    assert(res_s.gcode.contains("G710"))
+    assert(res_s.gcode.contains("CYCLE83("))
+    assert(res_s.gcode.contains("CYCLE84("))
+    assert(res_s.gcode.contains("CYCLE800("))
+    assert(!res_s.gcode.contains("\nG83 ") && !res_s.gcode.contains("\nG53.1"))
+    assert(res_s.safety.postprocessor_warnings.len() == 0u64)
+
+    // 2. Heidenhain TNC 640 native CYCL DEF 200 + CYCL DEF 207 + PLANE SPATIAL
+    let cfg_h = cad_core.cam_gen.CamConfig.default()
+    cfg_h.post_processor = cad_core.cam.PostProcessor.HeidenhainTnc
+    let res_h = cad_core.cam_gen.generate_cam_program("Flansch_TNC", cad_core.materials.MaterialKind.AlloySteel42CrMo4, cmesh, cfg_h)
+    assert(res_h.gcode.contains("BEGIN PGM FLANSCH_TNC MM"))
+    assert(res_h.gcode.contains("CYCL DEF 200 BOHREN"))
+    assert(res_h.gcode.contains("CYCL DEF 207 GEWINDEBOHREN GS"))
+    assert(res_h.gcode.contains("PLANE SPATIAL"))
+    assert(res_h.gcode.contains("PLANE RESET"))
+    assert(res_h.gcode.contains("END PGM FLANSCH_TNC MM"))
+    assert(res_h.safety.postprocessor_warnings.len() == 0u64)
+}
+
+test "phase4 multi-sheet drawing document approval auxiliary offset section" {
+    let ddoc = cad_core.drawing_engine.DrawingDocument.default_for_part("TOPlus_Body", "HB-65-001")
+    let s2 = cad_core.drawing_engine.DrawingDocument.add_sheet(
+        mut ddoc, "Schnittansicht", "A4", cad_core.drawing_engine.SheetOrientation.Portrait, 2.0,
+    )
+    assert(s2 == 2u32 && ddoc.sheets.len() == 2u64)
+    assert(std.f64.abs(ddoc.sheets[1u64].width_mm - 210.0) < 1e-6)
+
+    let fp = cad_core.drawing_engine.DrawingDocument.approve_for_state(mut ddoc, "L.Silvestri", "HASH_REV1", 1735000000u64, "Freigabe Serie")
+    assert(fp.len() == 64u64)
+    assert(cad_core.drawing_engine.DrawingDocument.is_approved_for_state(ddoc, "HASH_REV1"))
+    assert(!cad_core.drawing_engine.DrawingDocument.is_approved_for_state(ddoc, "HASH_REV2_CHANGED"))
+
+    cad_core.drawing_engine.DrawingDocument.revoke_approval(mut ddoc, "Aenderung Bohrung")
+    assert(!cad_core.drawing_engine.DrawingDocument.is_approved_for_state(ddoc, "HASH_REV1"))
+
+    let em = cad_core.eval_pipeline.EvalMeshGeometry.empty()
+    let _ = cad_core.eval_pipeline.append_box_to_eval_mesh(mut em, [-40.0, 0.0, -30.0], [40.0, 20.0, 30.0], 1u32)
+    let dm = cad_core.drawing_engine.DrawingMeshInput { positions: em.positions, indices: em.indices }
+    let aux = cad_core.drawing_engine.project_auxiliary_view(dm.clone(), cad_core.drawing_engine.AuxiliaryViewSpec { label: "A", direction: [1.0, 1.0, 1.0] })
+    assert(aux.visible.len() > 0u64)
+    let sec = cad_core.drawing_engine.generate_offset_section_view(dm, cad_core.drawing_engine.OffsetSectionSpec { label: "A-A", step_offsets_mm: [-10.0, 10.0], axis: "Z" })
+    assert(sec.hatch_lines.len() >= 4u64)
+}
+
+test "phase4 tnp shape history propagation dag checked ops thread and pocket recognition" {
+    // 1. TNP ShapeHistory propagation
+    let reg = cad_core.tnp.TnpRegistry.new()
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 1u32, cad_core.tnp.TnpFaceKey { feature_id: 2u32, role: cad_core.tnp.TnpRole.CapTop, local_index: 0u32, split_index: 0u32 })
+    let hist: Vec<cad_core.tnp.ShapeHistoryStep> = [
+        cad_core.tnp.ShapeHistoryStep { old_face_id: 1u32, new_face_id: 1u32, status: cad_core.tnp.ShapeHistoryStatus.Modified },
+        cad_core.tnp.ShapeHistoryStep { old_face_id: 1u32, new_face_id: 2u32, status: cad_core.tnp.ShapeHistoryStatus.Modified },
+    ]
+    let probes: Vec<cad_core.tnp.LiveFaceProbe> = [
+        cad_core.tnp.LiveFaceProbe { id: 1u32, surface_type: cad_core.tnp.SurfaceKind.Plane, centroid_mm: [-20.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0], area_mm2: 1200.0 },
+        cad_core.tnp.LiveFaceProbe { id: 2u32, surface_type: cad_core.tnp.SurfaceKind.Plane, centroid_mm: [20.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0], area_mm2: 1200.0 },
+        cad_core.tnp.LiveFaceProbe { id: 3u32, surface_type: cad_core.tnp.SurfaceKind.Cylinder, centroid_mm: [0.0, 10.0, 0.0], normal: [1.0, 0.0, 0.0], area_mm2: 600.0 },
+    ]
+    let prop_n = cad_core.tnp.TnpRegistry.propagate_operation(mut reg, 3u32, hist, probes)
+    assert(prop_n == 2u64)
+    assert(cad_core.tnp.TnpRegistry.verify_completeness(reg, 3u64, Option.Some(probes)))
+
+    // 2. Checked DAG delete/move/suppress on PartDocumentFull
+    let doc = cad_core.part_doc_full.PartDocumentFull.new("CheckDag", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    let f_sk = cad_core.part_doc_full.PartDocumentFull.push_feature(mut doc, "Sk1", cad_core.part_doc_full.FeatureKindFull.Sketch { plane: p_top, plane_feature_id: Option<u32>.None, sketch_json: "{}" })
+    let f_boss = cad_core.part_doc_full.PartDocumentFull.push_feature(mut doc, "Boss", cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: f_sk, depth_mm: 20.0, symmetric: false, reverse: false })
+    let f_fil = cad_core.part_doc_full.PartDocumentFull.push_feature(mut doc, "Fillet", cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids: [1u32], radius_mm: 2.0, radius_end_mm: Option<f64>.None })
+    let no_refs: Vec<cad_core.dag.TnpFeatureRef> = Vec.new()
+
+    // Deleting base boss while fillet exists must fail!
+    let del_blocked = try {
+        cad_core.part_doc_full.PartDocumentFull.delete_feature_checked(mut doc, f_boss, no_refs)?
+        false
+    } catch {
+        cad_core.dag.DagError { .. } => true
+    }
+    assert(del_blocked)
+
+    // Suppressing boss must cascade to fillet!
+    let sup_ids = cad_core.part_doc_full.PartDocumentFull.set_feature_suppressed_checked(mut doc, f_boss, true, no_refs)
+    assert(sup_ids.len() == 2u64)
+    assert(doc.features[2u64].id == f_fil && doc.features[2u64].suppressed)
+
+    // 3. Thread recognition from mesh face probes (internal M10 core bore D=8.5 + external M12 shaft w/ lead chamfer)
+    let t_faces: Vec<cad_core.threads.ThreadFaceProbe> = [
+        cad_core.threads.ThreadFaceProbe {
+            face_id: 10u32, is_cylindrical: true, is_conical: false, is_internal: true,
+            radius_mm: 4.25, area_mm2: 2.0 * 3.141592653589793 * 4.25 * 15.0,
+            centroid: [0.0, 10.0, 0.0], axis_dir: [0.0, 1.0, 0.0],
+            bbox_min: [-4.25, 2.5, -4.25], bbox_max: [4.25, 17.5, 4.25],
+        },
+        cad_core.threads.ThreadFaceProbe {
+            face_id: 11u32, is_cylindrical: true, is_conical: false, is_internal: false,
+            radius_mm: 6.0, area_mm2: 2.0 * 3.141592653589793 * 6.0 * 20.0,
+            centroid: [40.0, 10.0, 0.0], axis_dir: [0.0, 1.0, 0.0],
+            bbox_min: [34.0, 0.0, -6.0], bbox_max: [46.0, 20.0, 6.0],
+        },
+        cad_core.threads.ThreadFaceProbe {
+            face_id: 12u32, is_cylindrical: false, is_conical: true, is_internal: false,
+            radius_mm: 5.2, area_mm2: 35.0,
+            centroid: [40.0, 20.5, 0.0], axis_dir: [0.0, 1.0, 0.0],
+            bbox_min: [34.0, 20.0, -6.0], bbox_max: [46.0, 21.0, 6.0],
+        },
+    ]
+    let no_exp: Vec<cad_core.threads.DetectedThread> = Vec.new()
+    let det_thr = cad_core.threads.recognize_threads_from_mesh(t_faces, no_exp)
+    assert(det_thr.len() == 2u64)
+    assert(det_thr[0u64].designation == "M10" && det_thr[0u64].is_internal)
+    assert(det_thr[1u64].designation == "M12" && !det_thr[1u64].is_internal)
+
+    // 4. Pocket recognition
+    let p_faces: Vec<cad_core.export_3mf_diff.LiveFaceDescriptor> = [
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 1u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0, area_mm2: 2000.0, centroid: [0.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0], adjacency_hash: 1u64 },
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 2u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: false, radius_mm: 0.0, area_mm2: 400.0, centroid: [0.0, 12.0, 0.0], normal: [0.0, 1.0, 0.0], adjacency_hash: 2u64 },
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 3u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: true, radius_mm: 0.0, area_mm2: 160.0, centroid: [10.0, 16.0, 0.0], normal: [-1.0, 0.0, 0.0], adjacency_hash: 3u64 },
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 4u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: true, radius_mm: 0.0, area_mm2: 160.0, centroid: [-10.0, 16.0, 0.0], normal: [1.0, 0.0, 0.0], adjacency_hash: 4u64 },
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 5u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: true, radius_mm: 0.0, area_mm2: 160.0, centroid: [0.0, 16.0, 10.0], normal: [0.0, 0.0, -1.0], adjacency_hash: 5u64 },
+        cad_core.export_3mf_diff.LiveFaceDescriptor { id: 6u32, surface_type: cad_core.tnp.SurfaceKind.Plane, is_planar: true, is_cylindrical: false, is_internal: true, radius_mm: 0.0, area_mm2: 160.0, centroid: [0.0, 16.0, -10.0], normal: [0.0, 0.0, 1.0], adjacency_hash: 6u64 },
+    ]
+    let pockets = cad_core.document_featureworks.recognize_pockets_from_faces(p_faces)
+    assert(pockets.len() == 1u64 && pockets[0u64].floor_face_id == 2u32 && std.f64.abs(pockets[0u64].depth_mm - 8.0) < 1e-6)
+}

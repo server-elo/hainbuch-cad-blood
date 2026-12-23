@@ -954,3 +954,159 @@ pub fn KnurlPattern.din82_callout(k: KnurlPattern, pitch_mm: f64) -> str {
     let c = k.code()
     "${c} ${p_str} DIN 82"
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 (v3.0): Automatic Thread & Knurl Recognition from B-Rep / Mesh Faces
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ThreadDetectionSource {
+    ExplicitFeature,
+    IsoCoreDrillMatch,
+    IsoExternalNominalMatch,
+}
+
+pub struct DetectedThread {
+    pub face_id: u32,
+    pub designation: str,
+    pub nominal_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub core_dia_mm: f64,
+    pub length_mm: f64,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub is_internal: bool,
+    pub left_hand: bool,
+    pub modeled_3d: bool,
+    pub source: ThreadDetectionSource,
+    pub confidence: f64,
+    pub label_de: str,
+}
+
+pub struct DetectedKnurl {
+    pub face_id: u32,
+    pub pattern: KnurlPattern,
+    pub pitch_mm: f64,
+    pub diameter_mm: f64,
+    pub length_mm: f64,
+    pub callout_din82: str,
+}
+
+pub struct ThreadFaceProbe {
+    pub face_id: u32,
+    pub is_cylindrical: bool,
+    pub is_conical: bool,
+    pub is_internal: bool,
+    pub radius_mm: f64,
+    pub area_mm2: f64,
+    pub centroid: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+/// Computes exact axial interval `(t_min, t_max)` along a cylinder face's axis direction.
+pub fn cylinder_face_axial_interval(f: ThreadFaceProbe) -> (f64, f64) {
+    let nlen = std.f64.sqrt(f.axis_dir[0] * f.axis_dir[0] + f.axis_dir[1] * f.axis_dir[1] + f.axis_dir[2] * f.axis_dir[2])
+    let u: [f64; 3] = if nlen > 1e-9 { [f.axis_dir[0] / nlen, f.axis_dir[1] / nlen, f.axis_dir[2] / nlen] } else { [0.0, 1.0, 0.0] }
+    let r = if f.radius_mm > 1e-6 { f.radius_mm } else { 1.0 }
+    let len_area = f.area_mm2 / (2.0 * 3.14159265358979323846 * r)
+    let dx = std.f64.abs(f.bbox_max[0] - f.bbox_min[0])
+    let dy = std.f64.abs(f.bbox_max[1] - f.bbox_min[1])
+    let dz = std.f64.abs(f.bbox_max[2] - f.bbox_min[2])
+    let span_bb = std.f64.abs(u[0]) * dx + std.f64.abs(u[1]) * dy + std.f64.abs(u[2]) * dz
+    let h = if len_area > 0.25 && len_area <= span_bb + 2.0 { len_area } else { span_bb }
+    let t_mid = f.centroid[0] * u[0] + f.centroid[1] * u[1] + f.centroid[2] * u[2]
+    (t_mid - 0.5 * h, t_mid + 0.5 * h)
+}
+
+/// Recognizes metric ISO 261 internal core-drill threads and external nominal threads (with
+/// coaxial chamfer/undercut evidence) from B-Rep / mesh face probes (`recognize_threads_from_mesh`).
+pub fn recognize_threads_from_mesh(
+    faces: [ThreadFaceProbe],
+    explicit: [DetectedThread],
+) -> Vec<DetectedThread> {
+    let out: Vec<DetectedThread> = Vec.with_capacity(explicit.len() + 8u64)
+    let ei = 0u64
+    while ei < explicit.len() {
+        out.push(explicit[ei].clone())
+        ei += 1u64
+    }
+
+    let std_list = iso_thread_specs()
+    let fi = 0u64
+    while fi < faces.len() {
+        let f = faces[fi]
+        if !f.is_cylindrical || f.radius_mm <= 0.5 {
+            fi += 1u64
+            continue
+        }
+        let already = false
+        let oi = 0u64
+        while oi < out.len() {
+            if out[oi].face_id == f.face_id { already = true; break }
+            oi += 1u64
+        }
+        if already { fi += 1u64; continue }
+
+        let dia = 2.0 * f.radius_mm
+        let (t0, t1) = cylinder_face_axial_interval(f)
+        let len = std.num.max(t1 - t0, 0.0)
+
+        let si = 0u64
+        while si < std_list.len() {
+            let sp = std_list[si]
+            if f.is_internal {
+                if std.f64.abs(dia - sp.core_drill_mm) <= 0.12 && len >= 1.5 * sp.pitch_mm {
+                    let ps = cad_core.sha256.fmt_f64_fixed(sp.pitch_mm, 2u64)
+                    out.push(DetectedThread {
+                        face_id: f.face_id, designation: sp.designation.clone(),
+                        nominal_dia_mm: sp.nominal_dia_mm, pitch_mm: sp.pitch_mm,
+                        core_dia_mm: sp.core_drill_mm, length_mm: len,
+                        axis_origin: f.centroid, axis_dir: f.axis_dir,
+                        is_internal: true, left_hand: false, modeled_3d: false,
+                        source: ThreadDetectionSource.IsoCoreDrillMatch,
+                        confidence: 0.85,
+                        label_de: "${sp.designation} Innengewinde (Kernloch, P=${ps} mm)",
+                    })
+                    break
+                }
+            } else {
+                if std.f64.abs(dia - sp.nominal_dia_mm) <= 0.12 && len >= 1.5 * sp.pitch_mm {
+                    // Require coaxial chamfer cone or undercut cylinder evidence on external shafts
+                    let has_end = false
+                    let cj = 0u64
+                    while cj < faces.len() {
+                        let cf = faces[cj]
+                        if cf.face_id != f.face_id && !cf.is_internal && (cf.is_conical || (cf.is_cylindrical && cf.radius_mm >= 0.65 * f.radius_mm && cf.radius_mm <= 0.96 * f.radius_mm)) {
+                            let dx = cf.centroid[0] - f.centroid[0]
+                            let dz = cf.centroid[2] - f.centroid[2]
+                            if std.f64.sqrt(dx * dx + dz * dz) <= std.num.max(0.25 * f.radius_mm, 0.6) {
+                                has_end = true
+                                break
+                            }
+                        }
+                        cj += 1u64
+                    }
+                    if has_end {
+                        let ps = cad_core.sha256.fmt_f64_fixed(sp.pitch_mm, 2u64)
+                        out.push(DetectedThread {
+                            face_id: f.face_id, designation: sp.designation.clone(),
+                            nominal_dia_mm: sp.nominal_dia_mm, pitch_mm: sp.pitch_mm,
+                            core_dia_mm: sp.core_drill_mm, length_mm: len,
+                            axis_origin: f.centroid, axis_dir: f.axis_dir,
+                            is_internal: false, left_hand: false, modeled_3d: false,
+                            source: ThreadDetectionSource.IsoExternalNominalMatch,
+                            confidence: 0.65,
+                            label_de: "${sp.designation} Aussengewinde (P=${ps} mm)",
+                        })
+                        break
+                    }
+                }
+            }
+            si += 1u64
+        }
+        fi += 1u64
+    }
+    out
+}

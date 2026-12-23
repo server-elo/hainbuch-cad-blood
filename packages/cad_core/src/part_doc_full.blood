@@ -605,3 +605,149 @@ pub fn plan_disk_cache_eviction(
     }
     evict
 }
+
+// ============================================================================
+// Phase 4 (v3.0): DAG & TNP-Checked Feature Move / Delete / Suppress Operations
+// ============================================================================
+
+fn build_dag_descriptors_full(doc: PartDocumentFull) -> Vec<cad_core.dag.FeatureDescriptor> {
+    let descs: Vec<cad_core.dag.FeatureDescriptor> = Vec.with_capacity(doc.features.len())
+    let i = 0u64
+    while i < doc.features.len() {
+        let f = doc.features[i].clone()
+        let p_ids = FeatureKindFull.explicit_parents(f.kind)
+        let exp_p: Vec<u64> = Vec.with_capacity(p_ids.len())
+        let pi = 0u64
+        while pi < p_ids.len() { exp_p.push(p_ids[pi].to_u64()); pi += 1u64 }
+        let creates = match f.kind {
+            FeatureKindFull.ExtrudeBoss { .. } => true,
+            FeatureKindFull.RevolveBoss { .. } => true,
+            FeatureKindFull.LoftConic { .. } => true,
+            FeatureKindFull.SheetMetal { .. } => true,
+            FeatureKindFull.WeldmentFrame { .. } => true,
+            _ => false,
+        }
+        let req_base = match f.kind {
+            FeatureKindFull.ExtrudeCut { .. } => true,
+            FeatureKindFull.Fillet { .. } => true,
+            FeatureKindFull.Chamfer { .. } => true,
+            FeatureKindFull.AsymmetricChamfer { .. } => true,
+            FeatureKindFull.Shell { .. } => true,
+            FeatureKindFull.HoleWizard { .. } => true,
+            FeatureKindFull.CircularHolePattern { .. } => true,
+            _ => false,
+        }
+        let has_topo = match f.kind {
+            FeatureKindFull.Fillet { .. } => true,
+            FeatureKindFull.Chamfer { .. } => true,
+            FeatureKindFull.Shell { .. } => true,
+            FeatureKindFull.MoveFace { .. } => true,
+            FeatureKindFull.DeleteFace { .. } => true,
+            _ => false,
+        }
+        descs.push(cad_core.dag.FeatureDescriptor {
+            id: f.id.to_u64(), name: f.name, suppressed: f.suppressed,
+            creates_base_solid: creates, requires_base_body: req_base, produces_solid: creates || req_base,
+            has_topological_body_ref: has_topo, explicit_parents: exp_p, tnp_parents: Vec.new(),
+        })
+        i += 1u64
+    }
+    descs
+}
+
+/// Safely reorders a feature in `PartDocumentFull` only after proving DAG + TNP order validity.
+pub fn PartDocumentFull.move_feature_checked(
+    mut doc: PartDocumentFull,
+    feature_id: u32,
+    target_idx: u64,
+    tnp_refs: [cad_core.dag.TnpFeatureRef],
+) fails { cad_core.dag.DagError } {
+    let descs = build_dag_descriptors_full(doc)
+    cad_core.dag.DependencyGraph.can_move_with_tnp(descs, feature_id.to_u64(), target_idx, tnp_refs)?
+    let from_idx = doc.features.len()
+    let i = 0u64
+    while i < doc.features.len() {
+        if doc.features[i].id == feature_id { from_idx = i; break }
+        i += 1u64
+    }
+    if from_idx >= doc.features.len() || target_idx >= doc.features.len() || from_idx == target_idx { return }
+    let moved = doc.features[from_idx].clone()
+    let next_feats: Vec<FeatureNodeFull> = Vec.with_capacity(doc.features.len())
+    let k = 0u64
+    while k < doc.features.len() {
+        if k != from_idx { next_feats.push(doc.features[k].clone()) }
+        k += 1u64
+    }
+    let out_feats: Vec<FeatureNodeFull> = Vec.with_capacity(doc.features.len())
+    let m = 0u64
+    while m < next_feats.len() {
+        if m == target_idx { out_feats.push(moved.clone()) }
+        out_feats.push(next_feats[m].clone())
+        m += 1u64
+    }
+    if target_idx >= next_feats.len() { out_feats.push(moved) }
+    doc.features = out_feats
+}
+
+/// Safely deletes a feature from `PartDocumentFull` only when no downstream explicit/TNP dependents exist.
+pub fn PartDocumentFull.delete_feature_checked(
+    mut doc: PartDocumentFull,
+    feature_id: u32,
+    tnp_refs: [cad_core.dag.TnpFeatureRef],
+) fails { cad_core.dag.DagError } {
+    let descs = build_dag_descriptors_full(doc)
+    let blockers = cad_core.dag.DependencyGraph.can_delete_with_tnp(descs, feature_id.to_u64(), tnp_refs)
+    if blockers.len() > 0u64 {
+        fail cad_core.dag.DagError {
+            message: "Feature #${feature_id} kann nicht geloescht werden: ${blockers.len()} abhaengige Features (z.B. '${blockers[0u64].name}').",
+        }
+    }
+    let next_feats: Vec<FeatureNodeFull> = Vec.with_capacity(doc.features.len())
+    let i = 0u64
+    while i < doc.features.len() {
+        if doc.features[i].id != feature_id { next_feats.push(doc.features[i].clone()) }
+        i += 1u64
+    }
+    doc.features = next_feats
+}
+
+/// Suppresses or unsuppresses a feature and cascades suppression to all dependent downstream features.
+pub fn PartDocumentFull.set_feature_suppressed_checked(
+    mut doc: PartDocumentFull,
+    feature_id: u32,
+    suppressed: bool,
+    tnp_refs: [cad_core.dag.TnpFeatureRef],
+) -> Vec<u32> {
+    let affected: Vec<u32> = Vec.new()
+    if suppressed {
+        let descs = build_dag_descriptors_full(doc)
+        let casc = cad_core.dag.DependencyGraph.suppression_cascade_with_tnp(descs, feature_id.to_u64(), tnp_refs)
+        let i = 0u64
+        while i < doc.features.len() {
+            let fid = doc.features[i].id
+            let hit = fid == feature_id
+            if !hit {
+                let ci = 0u64
+                while ci < casc.len() {
+                    if casc[ci].to_u32() == fid { hit = true; break }
+                    ci += 1u64
+                }
+            }
+            if hit && !doc.features[i].suppressed {
+                doc.features[i].suppressed = true
+                affected.push(fid)
+            }
+            i += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < doc.features.len() {
+            if doc.features[i].id == feature_id && doc.features[i].suppressed {
+                doc.features[i].suppressed = false
+                affected.push(feature_id)
+            }
+            i += 1u64
+        }
+    }
+    affected
+}

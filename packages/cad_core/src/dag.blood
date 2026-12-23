@@ -518,3 +518,70 @@ pub fn DependencyGraph.suppression_cascade(features: [FeatureDescriptor], id: u6
     }
     ordered
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4 (v3.0): TNP-Aware Move / Delete / Suppression Cascade Checks
+// ---------------------------------------------------------------------------
+
+pub struct TnpFeatureRef {
+    pub feature_id: u64,
+    pub referenced_parent_feature_ids: Vec<u64>,
+}
+
+fn attach_tnp_refs_to_descriptors(
+    features: [FeatureDescriptor],
+    tnp_refs: [TnpFeatureRef],
+) -> Vec<FeatureDescriptor> {
+    let out: Vec<FeatureDescriptor> = Vec.with_capacity(features.len())
+    let i = 0u64
+    while i < features.len() {
+        let f = features[i].clone()
+        let ri = 0u64
+        while ri < tnp_refs.len() {
+            if tnp_refs[ri].feature_id == f.id {
+                let pi = 0u64
+                while pi < tnp_refs[ri].referenced_parent_feature_ids.len() {
+                    let pid = tnp_refs[ri].referenced_parent_feature_ids[pi]
+                    f.tnp_parents.push(pid)
+                    f.has_topological_body_ref = true
+                    pi += 1u64
+                }
+            }
+            ri += 1u64
+        }
+        out.push(f)
+        i += 1u64
+    }
+    out
+}
+
+/// TNP-aware feature reorder check (`can_move_with_tnp` from Rust `dag.rs`).
+pub fn DependencyGraph.can_move_with_tnp(
+    features: [FeatureDescriptor],
+    id: u64,
+    target_idx: u64,
+    tnp_refs: [TnpFeatureRef],
+) fails { DagError } {
+    let enriched = attach_tnp_refs_to_descriptors(features, tnp_refs)
+    DependencyGraph.can_move(enriched, id, target_idx)?
+}
+
+/// TNP-aware feature deletion blocker check (`can_delete_with_tnp` from Rust `dag.rs`).
+pub fn DependencyGraph.can_delete_with_tnp(
+    features: [FeatureDescriptor],
+    id: u64,
+    tnp_refs: [TnpFeatureRef],
+) -> Vec<DependentFeature> {
+    let enriched = attach_tnp_refs_to_descriptors(features, tnp_refs)
+    DependencyGraph.deletion_blockers(enriched, id)
+}
+
+/// TNP-aware suppression cascade (`suppression_cascade_with_tnp` from Rust `dag.rs`).
+pub fn DependencyGraph.suppression_cascade_with_tnp(
+    features: [FeatureDescriptor],
+    id: u64,
+    tnp_refs: [TnpFeatureRef],
+) -> Vec<u64> {
+    let enriched = attach_tnp_refs_to_descriptors(features, tnp_refs)
+    DependencyGraph.suppression_cascade(enriched, id)
+}
