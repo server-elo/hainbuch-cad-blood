@@ -1,0 +1,556 @@
+namespace cad_app.viewport
+
+// Core 3D CAD Viewport Mathematics & Interaction Architecture (Zero-GPU, Pure Blood).
+// Ports Hainbuch CAD Desktop viewport subsystems:
+// - 64-bit Floating-Origin Camera (`CameraState`, orbit/pan/zoom/fit/projection/NDC ray)
+// - ViewCube hit-testing (`ViewCubeFace`, `hit_test_view_cube`)
+// - Section View Clipping Plane (`SectionPlane`)
+// - AABB Broad-Phase + Exact Möller–Trumbore Ray-Triangle Picking (`pick_mesh_triangle`)
+// - Selection Set, Window/Crossing Box Selection & Breadcrumbs (`SelectionSet`)
+// - Transform Drag Gizmo (`TransformGizmo`)
+// - 4-Way / 8-Way Radial Mouse Gesture Wheel with Hysteresis (`MouseGestureState`)
+// - Tessellation Quality Presets (`MeshQualityPreset`)
+
+fn pi() -> f64 { 3.14159265358979323846 }
+
+@derive(std.Copy)
+pub enum ViewPreset {
+    Isometric,
+    Front,
+    Back,
+    Top,
+    Bottom,
+    Right,
+    Left,
+}
+
+@derive(std.Copy)
+pub enum MeshQualityPreset {
+    Draft,
+    Standard,
+    Fine,
+    UltraFine,
+}
+
+pub fn MeshQualityPreset.deflection_mm(p: MeshQualityPreset) -> f64 {
+    match p {
+        MeshQualityPreset.Draft => 0.35,
+        MeshQualityPreset.Standard => 0.15,
+        MeshQualityPreset.Fine => 0.06,
+        MeshQualityPreset.UltraFine => 0.025,
+    }
+}
+
+pub fn MeshQualityPreset.label_de(p: MeshQualityPreset) -> str {
+    match p {
+        MeshQualityPreset.Draft => "Entwurf (0.35 mm)",
+        MeshQualityPreset.Standard => "Standard (0.15 mm)",
+        MeshQualityPreset.Fine => "Fein (0.06 mm)",
+        MeshQualityPreset.UltraFine => "Ultra-Fein (0.025 mm)",
+    }
+}
+
+pub struct CameraBasis {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub forward: [f64; 3],
+}
+
+/// 64-bit floating-origin CAD camera avoiding far-from-origin jitter at large machine coordinates.
+@derive(std.Copy)
+pub struct CameraState {
+    pub target_f64: [f64; 3],
+    pub yaw_rad: f64,
+    pub pitch_rad: f64,
+    pub distance_mm: f64,
+    pub fov_deg: f64,
+    pub orthographic: bool,
+}
+
+pub fn CameraState.default_isometric() -> CameraState {
+    CameraState {
+        target_f64: [0.0, 0.0, 0.0],
+        yaw_rad: 0.7853981633974483,
+        pitch_rad: 0.5235987755982988,
+        distance_mm: 240.0,
+        fov_deg: 38.0,
+        orthographic: false,
+    }
+}
+
+fn vec3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn vec3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn vec3_scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_norm(v: [f64; 3]) -> [f64; 3] {
+    let l = std.f64.sqrt(vec3_dot(v, v))
+    if l < 1e-12 { [0.0, 0.0, 1.0] } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+
+pub fn CameraState.set_view_preset(mut cam: CameraState, preset: ViewPreset) {
+    match preset {
+        ViewPreset.Isometric => { cam.yaw_rad = 0.7853981633974483; cam.pitch_rad = 0.5235987755982988 }
+        ViewPreset.Front => { cam.yaw_rad = 0.0; cam.pitch_rad = 0.0 }
+        ViewPreset.Back => { cam.yaw_rad = pi(); cam.pitch_rad = 0.0 }
+        ViewPreset.Top => { cam.yaw_rad = 0.0; cam.pitch_rad = 1.5533430342749532 }
+        ViewPreset.Bottom => { cam.yaw_rad = 0.0; cam.pitch_rad = -1.5533430342749532 }
+        ViewPreset.Right => { cam.yaw_rad = pi() * 0.5; cam.pitch_rad = 0.0 }
+        ViewPreset.Left => { cam.yaw_rad = -pi() * 0.5; cam.pitch_rad = 0.0 }
+    }
+}
+
+pub fn CameraState.orbit(mut cam: CameraState, delta_yaw: f64, delta_pitch: f64) {
+    cam.yaw_rad += delta_yaw
+    let p = cam.pitch_rad + delta_pitch
+    cam.pitch_rad = if p > 1.56 { 1.56 } else if p < -1.56 { -1.56 } else { p }
+}
+
+pub fn CameraState.camera_basis(cam: CameraState) -> CameraBasis {
+    let cp = std.f64.cos(cam.pitch_rad)
+    let sp = std.f64.sin(cam.pitch_rad)
+    let cy = std.f64.cos(cam.yaw_rad)
+    let sy = std.f64.sin(cam.yaw_rad)
+    // Eye offset from target (floating-origin relative)
+    let dir_to_eye: [f64; 3] = [cp * sy, sp, cp * cy]
+    let forward = vec3_norm([-dir_to_eye[0], -dir_to_eye[1], -dir_to_eye[2]])
+    let world_up: [f64; 3] = [0.0, 1.0, 0.0]
+    let right_raw = vec3_cross(forward, world_up)
+    let right: [f64; 3] = if vec3_dot(right_raw, right_raw) < 1e-10 {
+        [1.0, 0.0, 0.0]
+    } else {
+        vec3_norm(right_raw)
+    }
+    let up = vec3_norm(vec3_cross(right, forward))
+    CameraBasis { right: right, up: up, forward: forward }
+}
+
+pub fn CameraState.eye_position_f64(cam: CameraState) -> [f64; 3] {
+    let b = CameraState.camera_basis(cam)
+    vec3_sub(cam.target_f64, vec3_scale(b.forward, cam.distance_mm))
+}
+
+pub fn CameraState.pan(mut cam: CameraState, dx_ndc: f64, dy_ndc: f64) {
+    let b = CameraState.camera_basis(cam)
+    let span = cam.distance_mm * 0.65
+    let shift = vec3_add(vec3_scale(b.right, -dx_ndc * span), vec3_scale(b.up, dy_ndc * span))
+    cam.target_f64 = vec3_add(cam.target_f64, shift)
+}
+
+pub fn CameraState.zoom(mut cam: CameraState, factor: f64) {
+    let f = if factor < 0.05 { 0.05 } else if factor > 20.0 { 20.0 } else { factor }
+    let d = cam.distance_mm * f
+    cam.distance_mm = if d < 2.0 { 2.0 } else if d > 250000.0 { 250000.0 } else { d }
+}
+
+pub fn CameraState.fit_bbox(mut cam: CameraState, bbox_min: [f64; 3], bbox_max: [f64; 3]) {
+    cam.target_f64 = [
+        0.5 * (bbox_min[0] + bbox_max[0]),
+        0.5 * (bbox_min[1] + bbox_max[1]),
+        0.5 * (bbox_min[2] + bbox_max[2]),
+    ]
+    let dx = bbox_max[0] - bbox_min[0]
+    let dy = bbox_max[1] - bbox_min[1]
+    let dz = bbox_max[2] - bbox_min[2]
+    let diag = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let half_fov = (cam.fov_deg * 0.5) * pi() / 180.0
+    let tan_hf = std.f64.tan(half_fov)
+    let dist = if tan_hf > 1e-6 { (diag * 0.65) / tan_hf } else { diag * 2.0 }
+    cam.distance_mm = if dist < 10.0 { 10.0 } else { dist }
+}
+
+/// Projects a world-space point (relative to floating origin `target_f64`) to NDC `[-1, 1] x [-1, 1]` + depth.
+pub fn CameraState.project_point(cam: CameraState, world_pt: [f64; 3], aspect: f64) -> Option<[f64; 3]> {
+    let b = CameraState.camera_basis(cam)
+    let eye = CameraState.eye_position_f64(cam)
+    let rel = vec3_sub(world_pt, eye)
+    let z = vec3_dot(rel, b.forward)
+    if z <= 1e-4 { return Option.None }
+    let x = vec3_dot(rel, b.right)
+    let y = vec3_dot(rel, b.up)
+    let half_fov = (cam.fov_deg * 0.5) * pi() / 180.0
+    let scale_y = if cam.orthographic {
+        1.0 / (cam.distance_mm * std.f64.tan(half_fov))
+    } else {
+        1.0 / (z * std.f64.tan(half_fov))
+    }
+    let scale_x = scale_y / (if aspect > 1e-4 { aspect } else { 1.0 })
+    Option.Some([x * scale_x, y * scale_y, z])
+}
+
+@derive(std.Copy)
+pub struct Ray3D {
+    pub origin: [f64; 3],
+    pub dir: [f64; 3],
+}
+
+/// Generates a world-space picking ray from normalized device coordinates `ndc_x, ndc_y in [-1, 1]`.
+pub fn CameraState.ray_from_ndc(cam: CameraState, ndc_x: f64, ndc_y: f64, aspect: f64) -> Ray3D {
+    let b = CameraState.camera_basis(cam)
+    let eye = CameraState.eye_position_f64(cam)
+    let half_fov = (cam.fov_deg * 0.5) * pi() / 180.0
+    let t = std.f64.tan(half_fov)
+    let asp = if aspect > 1e-4 { aspect } else { 1.0 }
+    if cam.orthographic {
+        let half_h = cam.distance_mm * t
+        let orig = vec3_add(
+            eye,
+            vec3_add(vec3_scale(b.right, ndc_x * half_h * asp), vec3_scale(b.up, ndc_y * half_h)),
+        )
+        Ray3D { origin: orig, dir: b.forward }
+    } else {
+        let dir = vec3_norm(vec3_add(
+            b.forward,
+            vec3_add(vec3_scale(b.right, ndc_x * t * asp), vec3_scale(b.up, ndc_y * t)),
+        ))
+        Ray3D { origin: eye, dir: dir }
+    }
+}
+
+/// ViewCube hit-test in normalized widget coordinates `(nx, ny)` in `[-1, 1] x [-1, 1]`.
+pub fn hit_test_view_cube(nx: f64, ny: f64) -> Option<ViewPreset> {
+    if std.f64.abs(nx) > 1.0 || std.f64.abs(ny) > 1.0 { return Option.None }
+    if std.f64.abs(nx) < 0.45 && std.f64.abs(ny) < 0.45 {
+        return Option.Some(ViewPreset.Front)
+    }
+    if ny >= 0.45 && std.f64.abs(nx) < 0.45 { return Option.Some(ViewPreset.Top) }
+    if ny <= -0.45 && std.f64.abs(nx) < 0.45 { return Option.Some(ViewPreset.Bottom) }
+    if nx >= 0.45 && std.f64.abs(ny) < 0.45 { return Option.Some(ViewPreset.Right) }
+    if nx <= -0.45 && std.f64.abs(ny) < 0.45 { return Option.Some(ViewPreset.Left) }
+    Option.Some(ViewPreset.Isometric)
+}
+
+@derive(std.Copy)
+pub enum SectionAxis { X, Y, Z }
+
+@derive(std.Copy)
+pub struct SectionPlane {
+    pub active: bool,
+    pub axis: SectionAxis,
+    pub offset_mm: f64,
+    pub flipped: bool,
+}
+
+pub fn SectionPlane.default() -> SectionPlane {
+    SectionPlane { active: false, axis: SectionAxis.Z, offset_mm: 0.0, flipped: false }
+}
+
+pub fn SectionPlane.signed_distance(sp: SectionPlane, pt: [f64; 3]) -> f64 {
+    let coord = match sp.axis {
+        SectionAxis.X => pt[0],
+        SectionAxis.Y => pt[1],
+        SectionAxis.Z => pt[2],
+    }
+    let d = coord - sp.offset_mm
+    if sp.flipped { -d } else { d }
+}
+
+pub fn SectionPlane.is_point_clipped(sp: SectionPlane, pt: [f64; 3]) -> bool {
+    if !sp.active { false } else { SectionPlane.signed_distance(sp, pt) > 0.0 }
+}
+
+@derive(std.Copy)
+pub struct PickHit {
+    pub triangle_idx: u64,
+    pub face_id: u32,
+    pub distance_mm: f64,
+    pub hit_point: [f64; 3],
+}
+
+/// Exact Möller–Trumbore ray-triangle intersection (returns ray distance `t > 1e-6`).
+pub fn ray_triangle_intersect(ray: Ray3D, v0: [f64; 3], v1: [f64; 3], v2: [f64; 3]) -> Option<f64> {
+    let e1 = vec3_sub(v1, v0)
+    let e2 = vec3_sub(v2, v0)
+    let h = vec3_cross(ray.dir, e2)
+    let a = vec3_dot(e1, h)
+    if std.f64.abs(a) < 1e-10 { return Option.None }
+    let f = 1.0 / a
+    let s = vec3_sub(ray.origin, v0)
+    let u = f * vec3_dot(s, h)
+    if u < -1e-7 || u > 1.0 + 1e-7 { return Option.None }
+    let q = vec3_cross(s, e1)
+    let v = f * vec3_dot(ray.dir, q)
+    if v < -1e-7 || u + v > 1.0 + 1e-7 { return Option.None }
+    let t = f * vec3_dot(e2, q)
+    if t > 1e-6 { Option.Some(t) } else { Option.None }
+}
+
+fn ray_aabb_intersects(ray: Ray3D, bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+    let tmin = -1e30
+    let tmax = 1e30
+    let k = 0u64
+    while k < 3u64 {
+        let d = ray.dir[k]
+        if std.f64.abs(d) < 1e-12 {
+            if ray.origin[k] < bmin[k] || ray.origin[k] > bmax[k] { return false }
+        } else {
+            let inv = 1.0 / d
+            let t1 = (bmin[k] - ray.origin[k]) * inv
+            let t2 = (bmax[k] - ray.origin[k]) * inv
+            let lo = if t1 < t2 { t1 } else { t2 }
+            let hi = if t1 > t2 { t1 } else { t2 }
+            if lo > tmin { tmin = lo }
+            if hi < tmax { tmax = hi }
+            if tmax < tmin { return false }
+        }
+        k += 1u64
+    }
+    tmax >= 0.0
+}
+
+/// Picks the closest visible triangle hit against a triangulated CAD mesh with optional section plane clipping.
+pub fn pick_mesh_triangle(
+    ray: Ray3D,
+    positions: [[f64; 3]],
+    indices: [u32],
+    tri_face_ids: [u32],
+    section: SectionPlane,
+) -> Option<PickHit> {
+    if positions.is_empty() || indices.len() < 3u64 { return Option.None }
+    let bmin = positions[0u64]
+    let bmax = positions[0u64]
+    let pi = 1u64
+    while pi < positions.len() {
+        let p = positions[pi]
+        let c = 0u64
+        while c < 3u64 {
+            if p[c] < bmin[c] { bmin[c] = p[c] }
+            if p[c] > bmax[c] { bmax[c] = p[c] }
+            c += 1u64
+        }
+        pi += 1u64
+    }
+    if !ray_aabb_intersects(ray, bmin, bmax) { return Option.None }
+
+    let best: Option<PickHit> = Option.None
+    let best_t = 1e30
+    let tri = 0u64
+    let idx = 0u64
+    while idx + 2u64 < indices.len() {
+        let i0 = indices[idx].to_u64()
+        let i1 = indices[idx + 1u64].to_u64()
+        let i2 = indices[idx + 2u64].to_u64()
+        if i0 < positions.len() && i1 < positions.len() && i2 < positions.len() {
+            match ray_triangle_intersect(ray, positions[i0], positions[i1], positions[i2]) {
+                Option.Some(t) => {
+                    if t < best_t {
+                        let hp = vec3_add(ray.origin, vec3_scale(ray.dir, t))
+                        if !SectionPlane.is_point_clipped(section, hp) {
+                            best_t = t
+                            let fid = if tri < tri_face_ids.len() { tri_face_ids[tri] } else { (tri % 65535u64).to_u32() }
+                            best = Option.Some(PickHit {
+                                triangle_idx: tri, face_id: fid, distance_mm: t, hit_point: hp,
+                            })
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        tri += 1u64
+        idx += 3u64
+    }
+    best
+}
+
+@derive(std.Copy)
+pub enum SelectionMode {
+    Window,
+    Crossing,
+}
+
+pub struct SelectionBreadcrumb {
+    pub kind: str,
+    pub label: str,
+    pub id: u32,
+}
+
+pub struct SelectionSet {
+    pub face_ids: Vec<u32>,
+    pub feature_ids: Vec<u32>,
+    pub breadcrumbs: Vec<SelectionBreadcrumb>,
+}
+
+pub fn SelectionSet.empty() -> SelectionSet {
+    SelectionSet { face_ids: Vec.new(), feature_ids: Vec.new(), breadcrumbs: Vec.new() }
+}
+
+pub fn SelectionSet.select_face(mut sel: SelectionSet, face_id: u32, part_name: str, feature_id: Option<u32>) {
+    sel.face_ids.clear()
+    sel.feature_ids.clear()
+    sel.breadcrumbs.clear()
+    sel.face_ids.push(face_id)
+    sel.breadcrumbs.push(SelectionBreadcrumb { kind: "Part", label: part_name.clone(), id: 0u32 })
+    match feature_id {
+        Option.Some(fid) => {
+            sel.feature_ids.push(fid)
+            sel.breadcrumbs.push(SelectionBreadcrumb { kind: "Feature", label: "Feature #${fid}", id: fid })
+        }
+        Option.None => {}
+    }
+    sel.breadcrumbs.push(SelectionBreadcrumb { kind: "Face", label: "F${face_id}", id: face_id })
+}
+
+pub fn SelectionSet.clear(mut sel: SelectionSet) {
+    sel.face_ids.clear()
+    sel.feature_ids.clear()
+    sel.breadcrumbs.clear()
+}
+
+/// Evaluates whether a projected triangle passes a 2D Window (all vertices inside) or Crossing (any vertex inside) selection box.
+pub fn box_select_matches(mode: SelectionMode, pts_ndc: [[f64; 2]], min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> bool {
+    if pts_ndc.is_empty() { return false }
+    let inside_count = 0u64
+    let i = 0u64
+    while i < pts_ndc.len() {
+        let p = pts_ndc[i]
+        if p[0] >= min_x && p[0] <= max_x && p[1] >= min_y && p[1] <= max_y {
+            inside_count += 1u64
+        }
+        i += 1u64
+    }
+    match mode {
+        SelectionMode.Window => inside_count == pts_ndc.len(),
+        SelectionMode.Crossing => inside_count > 0u64,
+    }
+}
+
+@derive(std.Copy)
+pub enum GizmoAxis {
+    TranslateX,
+    TranslateY,
+    TranslateZ,
+    RotateY,
+}
+
+/// Computes signed parametric drag delta along a 3D transform gizmo axis in millimeters or degrees.
+pub fn gizmo_drag_delta(axis: GizmoAxis, world_delta: [f64; 3], snap_step: f64) -> f64 {
+    let raw = match axis {
+        GizmoAxis.TranslateX => world_delta[0],
+        GizmoAxis.TranslateY => world_delta[1],
+        GizmoAxis.TranslateZ => world_delta[2],
+        GizmoAxis.RotateY => world_delta[0] * 1.5,
+    }
+    if snap_step > 1e-6 {
+        std.f64.round(raw / snap_step) * snap_step
+    } else {
+        raw
+    }
+}
+
+@derive(std.Copy)
+pub enum GestureWheelMode { FourWay, EightWay }
+
+@derive(std.Copy)
+pub enum GestureCommand {
+    ViewTop,
+    ViewFront,
+    ViewRight,
+    ViewLeft,
+    ViewIso,
+    ZoomToFit,
+    ToggleSection,
+    SmartSketch,
+}
+
+pub struct MouseGestureState {
+    pub active: bool,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub current_x: f64,
+    pub current_y: f64,
+    pub mode: GestureWheelMode,
+    pub active_sector: Option<u64>,
+    pub threshold_px: f64,
+    pub cancel_radius_px: f64,
+}
+
+pub fn MouseGestureState.default() -> MouseGestureState {
+    MouseGestureState {
+        active: false, origin_x: 0.0, origin_y: 0.0, current_x: 0.0, current_y: 0.0,
+        mode: GestureWheelMode.EightWay, active_sector: Option.None,
+        threshold_px: 18.0, cancel_radius_px: 14.0,
+    }
+}
+
+pub fn MouseGestureState.begin(mut g: MouseGestureState, x: f64, y: f64) {
+    g.active = true
+    g.origin_x = x
+    g.origin_y = y
+    g.current_x = x
+    g.current_y = y
+    g.active_sector = Option.None
+}
+
+pub fn MouseGestureState.update(mut g: MouseGestureState, x: f64, y: f64) {
+    if !g.active { return }
+    g.current_x = x
+    g.current_y = y
+    let dx = x - g.origin_x
+    let dy = y - g.origin_y
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    let act_thresh = if g.threshold_px > g.cancel_radius_px { g.threshold_px } else { g.cancel_radius_px }
+    if g.active_sector.is_none() {
+        if dist < act_thresh { return }
+    } else if dist < g.cancel_radius_px {
+        g.active_sector = Option.None
+        return
+    }
+    let sectors = match g.mode { GestureWheelMode.FourWay => 4u64, GestureWheelMode.EightWay => 8u64 }
+    let angle = std.f64.atan2(dy, dx)
+    let tau = 2.0 * pi()
+    let shifted = angle + pi() / sectors.to_f64()
+    let norm = if shifted < 0.0 { shifted + tau } else if shifted >= tau { shifted - tau } else { shifted }
+    let idx = std.f64.floor((norm / tau) * sectors.to_f64()).to_u64() % sectors
+    g.active_sector = Option.Some(idx)
+}
+
+pub fn MouseGestureState.resolve_and_reset(mut g: MouseGestureState) -> Option<GestureCommand> {
+    let out: Option<GestureCommand> = if g.active {
+        match g.active_sector {
+            Option.None => Option.None,
+            Option.Some(s) => match g.mode {
+                GestureWheelMode.FourWay => match s {
+                    0u64 => Option.Some(GestureCommand.ViewRight),
+                    1u64 => Option.Some(GestureCommand.ViewFront),
+                    2u64 => Option.Some(GestureCommand.ViewLeft),
+                    _ => Option.Some(GestureCommand.ViewTop),
+                },
+                GestureWheelMode.EightWay => match s {
+                    0u64 => Option.Some(GestureCommand.ViewRight),
+                    1u64 => Option.Some(GestureCommand.ZoomToFit),
+                    2u64 => Option.Some(GestureCommand.ViewFront),
+                    3u64 => Option.Some(GestureCommand.ToggleSection),
+                    4u64 => Option.Some(GestureCommand.ViewLeft),
+                    5u64 => Option.Some(GestureCommand.SmartSketch),
+                    6u64 => Option.Some(GestureCommand.ViewTop),
+                    _ => Option.Some(GestureCommand.ViewIso),
+                },
+            },
+        }
+    } else {
+        Option.None
+    }
+    g.active = false
+    g.active_sector = Option.None
+    out
+}

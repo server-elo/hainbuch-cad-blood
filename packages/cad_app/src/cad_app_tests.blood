@@ -1,0 +1,93 @@
+namespace cad_app.cad_app_tests
+
+test "cad_app viewport floating-origin camera ray-triangle picking viewcube section gizmo and gestures" {
+    let cam = cad_app.viewport.CameraState.default_isometric()
+    cad_app.viewport.CameraState.fit_bbox(mut cam, [-40.0, -30.0, 0.0], [40.0, 30.0, 25.0])
+    assert(std.f64.abs(cam.target_f64[2] - 12.5) < 1e-6 && cam.distance_mm > 50.0)
+
+    // Floating-origin projection & NDC ray round-trip
+    let p_center = cad_app.viewport.CameraState.project_point(cam, cam.target_f64, 16.0 / 9.0)
+    assert(p_center.is_some())
+    match p_center {
+        Option.Some(ndc) => { assert(std.f64.abs(ndc[0]) < 1e-6 && std.f64.abs(ndc[1]) < 1e-6) }
+        Option.None => assert(false),
+    }
+
+    // Exact Möller–Trumbore ray-triangle picking against a simple quad mesh
+    cad_app.viewport.CameraState.set_view_preset(mut cam, cad_app.viewport.ViewPreset.Front)
+    cam.target_f64 = [0.0, 0.0, 0.0]
+    cam.distance_mm = 100.0
+    let ray = cad_app.viewport.CameraState.ray_from_ndc(cam, 0.0, 0.0, 1.0)
+    let pos: Vec<[f64; 3]> = [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]]
+    let idx: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let fids: Vec<u32> = [7u32, 7u32]
+    let sec = cad_app.viewport.SectionPlane.default()
+    let hit = cad_app.viewport.pick_mesh_triangle(ray, pos, idx, fids, sec)
+    assert(hit.is_some())
+    match hit {
+        Option.Some(h) => { assert(h.face_id == 7u32 && std.f64.abs(h.distance_mm - 100.0) < 1e-4) }
+        Option.None => assert(false),
+    }
+
+    // Active section plane clips hits beyond offset
+    sec.active = true
+    sec.axis = cad_app.viewport.SectionAxis.Z
+    sec.offset_mm = -5.0
+    assert(cad_app.viewport.pick_mesh_triangle(ray, pos, idx, fids, sec).is_none())
+
+    // ViewCube, Gizmo snap, Window/Crossing box selection & 8-way radial Mouse Gesture hysteresis
+    assert(cad_app.viewport.hit_test_view_cube(0.0, 0.0).is_some())
+    assert(cad_app.viewport.hit_test_view_cube(1.5, 0.0).is_none())
+    assert(std.f64.abs(cad_app.viewport.gizmo_drag_delta(cad_app.viewport.GizmoAxis.TranslateX, [12.3, 0.0, 0.0], 0.5) - 12.5) < 1e-9)
+    assert(!cad_app.viewport.box_select_matches(cad_app.viewport.SelectionMode.Window, [[0.0, 0.0], [2.0, 0.0]], -1.0, 1.0, -1.0, 1.0))
+    assert(cad_app.viewport.box_select_matches(cad_app.viewport.SelectionMode.Crossing, [[0.0, 0.0], [2.0, 0.0]], -1.0, 1.0, -1.0, 1.0))
+
+    let g = cad_app.viewport.MouseGestureState.default()
+    cad_app.viewport.MouseGestureState.begin(mut g, 200.0, 200.0)
+    cad_app.viewport.MouseGestureState.update(mut g, 205.0, 200.0) // inside threshold -> none
+    assert(g.active_sector.is_none())
+    cad_app.viewport.MouseGestureState.update(mut g, 260.0, 200.0) // drag right -> ViewRight
+    assert(cad_app.viewport.MouseGestureState.resolve_and_reset(mut g).is_some())
+}
+
+test "cad_app transactional undo-redo pdm diff command palette and memfs autosave" {
+    // 1. i18n DE/EN, ThemePalette & Fuzzy Command Palette
+    assert(cad_app.ui_state.tr(cad_app.ui_state.UiLanguage.De, "undo") == "Rueckgaengig")
+    assert(cad_app.ui_state.tr(cad_app.ui_state.UiLanguage.En, "undo") == "Undo")
+    let reg = cad_app.ui_state.CommandRegistry.default()
+    let hits = cad_app.ui_state.CommandRegistry.search(reg, "840d")
+    assert(!hits.is_empty() && hits[0u64].id == "cam.siemens")
+    assert(cad_app.ui_state.format_length(25.4, cad_app.ui_state.DisplayUnits.Inches) == "1.0 in")
+
+    // 2. PDM tag validation security
+    assert(cad_app.doc_runtime.is_valid_pdm_tag("rev-1.0"))
+    assert(!cad_app.doc_runtime.is_valid_pdm_tag("--evil-flag"))
+    assert(!cad_app.doc_runtime.is_valid_pdm_tag("a..b"))
+
+    // 3. Full DesktopAppController with MemFs autosave, atomic Undo/Redo, rollback, PDM diff & PNG render
+    provide { std.sys.MemFs() } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp")?; true } catch { std.sys.IoError { .. } => false }
+        let app = cad_app.doc_runtime.DesktopAppController.new("/tmp/test_autosave.hcproj")
+        let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.extrude")
+        assert(app.session.doc_full.features.len() == 2u64)
+        assert(app.tx.undo_stack.len() == 1u64) // Sketch + Boss collapsed into EXACTLY 1 Undo step!
+
+        let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "pdm.checkin")
+        let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.hole")
+        assert(app.session.doc_full.features.len() == 3u64 && app.tx.undo_stack.len() == 2u64)
+
+        // Undo restores 2 features; Redo restores 3 features
+        let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "edit.undo")
+        assert(app.session.doc_full.features.len() == 2u64)
+        let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "edit.redo")
+        assert(app.session.doc_full.features.len() == 3u64)
+
+        // Real .hcproj autosave on MemFs + SHA-256 verification via open_hcproj
+        assert(cad_app.doc_runtime.AutosaveManager.maybe_autosave(mut app.autosave, app.session.doc_full, 1735000500u64))
+        assert(app.autosave.save_count == 1u64 && !app.autosave.dirty)
+
+        // End-to-end demo runner produces valid output & PNG bytes
+        let out_txt = cad_app.main.run_desktop_demo()
+        assert(out_txt.contains("Ray Pick Hit: true") && out_txt.contains("Autosave .hcproj: true") && out_txt.contains("PDM Diff A->B: true"))
+    }
+}

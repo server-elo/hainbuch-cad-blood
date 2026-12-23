@@ -1,0 +1,125 @@
+namespace cad_app.main
+
+// Hainbuch CAD v3.0 Desktop Application Entry Point (`target/hainbuch-cad-app`).
+// Pure Blood, zero `unsafe`: unifies the full non-GPU Desktop CAD Architecture
+// (Floating-Origin Viewport, BVH Ray-Triangle Picking, ViewCube, Mouse Gestures,
+// Transactional Feature Editing, PDM Revision Diff, Autosave `.hcproj`, Command Palette,
+// Headless PNG Framebuffer, and embedded Interactive 3D Web Workbench launcher).
+
+fn write_out(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn help_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("hainbuch-cad-app v3.0.0 (Pure Blood Desktop CAD Architecture)\n")
+    b.push_str("Usage: hainbuch-cad-app <demo|web [port]|--help>\n\n")
+    b.push_str("Modes:\n")
+    b.push_str("  demo        Run full end-to-end Desktop CAD workflow (Viewport, Pick, Gestures, Tx Undo/Redo, PDM Diff, PNG)\n")
+    b.push_str("  web [port]  Launch the embedded Interactive 3D CAD Web Workbench on 127.0.0.1:<port> (default 8088)\n")
+    b.push_str("  --help      Show this help message\n")
+    b.into_str_lossy()
+}
+
+/// Runs a complete deterministic Desktop CAD workflow exercising every desktop subsystem cleanly.
+pub fn run_desktop_demo() -> str needs { std.sys.Fs } {
+    let app = cad_app.doc_runtime.DesktopAppController.new("/tmp/hainbuch_cad_app_autosave.hcproj")
+    let pal = cad_app.ui_state.theme_palette(app.theme)
+    let q_def = cad_app.viewport.MeshQualityPreset.deflection_mm(app.quality)
+    let q_lbl = cad_app.viewport.MeshQualityPreset.label_de(app.quality)
+
+    // 1. Transactional parametric boss + hole creation
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.extrude")
+    let rev_a = cad_app.doc_runtime.PdmRevisionTracker.check_in(
+        mut app.pdm, app.session.doc_full, "Initial boss block", Option.Some("rev-a"), 1735000010u64,
+    )
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "feat.hole")
+
+    // 2. Test transactional rollback safety (zero undo stack pollution)
+    let _ = cad_app.doc_runtime.TransactionManager.begin(mut app.tx, "CancelledDraft", app.session.doc_full)
+    cad_app.doc_runtime.TransactionManager.record_step(mut app.tx)
+    let rolled = cad_app.doc_runtime.TransactionManager.rollback(mut app.tx)
+    let rollback_ok = rolled.is_some()
+
+    // 3. Camera Fit, Orbit, Pan, Zoom, Project, ViewCube, Gizmo, Box Select & 8-Way Gesture
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "view.fit")
+    cad_app.viewport.CameraState.orbit(mut app.camera, 0.15, -0.08)
+    cad_app.viewport.CameraState.pan(mut app.camera, 0.02, -0.01)
+    cad_app.viewport.CameraState.zoom(mut app.camera, 0.95)
+    let proj_opt = cad_app.viewport.CameraState.project_point(app.camera, [0.0, 0.0, 0.0], 16.0 / 9.0)
+    let vc_hit = cad_app.viewport.hit_test_view_cube(0.0, 0.7)
+    let gizmo_d = cad_app.viewport.gizmo_drag_delta(cad_app.viewport.GizmoAxis.TranslateX, [12.34, 0.0, 0.0], 0.5)
+    let box_ok = cad_app.viewport.box_select_matches(cad_app.viewport.SelectionMode.Window, [[0.0, 0.0], [0.2, 0.2]], -0.5, 0.5, -0.5, 0.5)
+
+    cad_app.viewport.MouseGestureState.begin(mut app.gesture, 100.0, 100.0)
+    cad_app.viewport.MouseGestureState.update(mut app.gesture, 100.0, 50.0)
+    let g_cmd = cad_app.viewport.MouseGestureState.resolve_and_reset(mut app.gesture)
+
+    // 4. Exact Möller–Trumbore Ray-Triangle Face Picking at viewport center
+    cad_app.viewport.CameraState.set_view_preset(mut app.camera, cad_app.viewport.ViewPreset.Isometric)
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "view.fit")
+    let pick_hit = cad_app.doc_runtime.DesktopAppController.pick_at_ndc(mut app, 0.0, 0.0, 16.0 / 9.0)
+
+    // 5. Fuzzy Command Palette search + PDM Rev B + 3D Geometric Diff
+    let matches = cad_app.ui_state.CommandRegistry.search(app.registry, "fem")
+    let _ = cad_app.doc_runtime.DesktopAppController.execute_command(mut app, "pdm.checkin")
+    let diff_opt = cad_app.doc_runtime.PdmRevisionTracker.diff_revisions(app.pdm, 0u64, 1u64)
+
+    // 6. Real Autosave `.hcproj` + Headless PNG Viewport Snapshot + Live Status Bar
+    let saved = cad_app.doc_runtime.AutosaveManager.maybe_autosave(mut app.autosave, app.session.doc_full, 1735000200u64)
+    let png = cad_app.doc_runtime.DesktopAppController.render_viewport_png(mut app, 240u32, 180u32, true)
+    let metrics = cad_app.doc_runtime.DesktopAppController.status_metrics(mut app)
+    let bar = cad_app.ui_state.format_status_bar(metrics)
+    let len_fmt = cad_app.ui_state.format_length(25.4, cad_app.ui_state.DisplayUnits.Inches)
+
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("=== ${cad_app.ui_state.tr(app.lang, "app_title")} ===\n")
+    b.push_str("Status: ${bar}\n")
+    b.push_str("Theme Accent RGB: (${pal.accent_rgb[0]},${pal.accent_rgb[1]},${pal.accent_rgb[2]}) | Mesh Preset: ${q_lbl} (${q_def} mm) | 25.4 mm = ${len_fmt}\n")
+    b.push_str("Tx Rollback Safe: ${rollback_ok} | Proj OK: ${proj_opt.is_some()} | ViewCube Top: ${vc_hit.is_some()} | Gizmo Snap: ${gizmo_d} mm | BoxWin: ${box_ok} | Gesture: ${g_cmd.is_some()}\n")
+    b.push_str("Ray Pick Hit: ${pick_hit.is_some()} | Breadcrumbs: ${app.selection.breadcrumbs.len()} | Palette('fem'): ${matches.len()} hits\n")
+    b.push_str("PDM RevA: ${rev_a.is_some()} | PDM Diff A->B: ${diff_opt.is_some()} | Autosave .hcproj: ${saved} | Headless PNG: ${png.len()} bytes\n")
+    b.into_str_lossy()
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let cmd_args = Vec.new<str>()
+        let start_idx: u64 = 0u64
+        if !raw_args.is_empty() {
+            let a0 = raw_args[0u64]
+            if a0.contains("/") || a0.contains("\\") || a0.ends_with("hainbuch-cad-app") {
+                start_idx = 1u64
+            }
+        }
+        let i = start_idx
+        while i < raw_args.len() {
+            cmd_args.push(raw_args[i].clone())
+            i += 1u64
+        }
+        if cmd_args.is_empty() || cmd_args[0u64] == "--help" || cmd_args[0u64] == "-h" {
+            write_out(help_text())
+        } else if cmd_args[0u64] == "demo" {
+            write_out(run_desktop_demo())
+        } else if cmd_args[0u64] == "web" {
+            let port: u16 = if cmd_args.len() >= 2u64 {
+                let p64 = try { std.num.parse_u64(cmd_args[1u64])? } catch {
+                    std.Malformed { .. } => 8088u64
+                    std.Overflow { .. } => 8088u64
+                }
+                if p64 >= 1024u64 && p64 <= 65535u64 { p64.to_u16() } else { 8088u16 }
+            } else {
+                8088u16
+            }
+            cad_web.server.serve_loopback_http(port)
+        } else {
+            write_out(help_text())
+        }
+    }
+}

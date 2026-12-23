@@ -1,0 +1,11 @@
+Package {
+    name: "cad_app"
+    version: "3.0.0"
+    entry: "cad_app.main.main"
+    deps: [
+        Dep { name: "cad_core" }
+        Dep { name: "cad_sketch" }
+        Dep { name: "cad_mcp" }
+        Dep { name: "cad_web" }
+    ]
+}

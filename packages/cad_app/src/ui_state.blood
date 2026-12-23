@@ -1,0 +1,272 @@
+namespace cad_app.ui_state
+
+// Desktop CAD UI State, Localization (DE/EN), Theme Tokens, Fuzzy Command Palette,
+// FeatureManager, PropertyManager Drafts, and Live Status Bar Metrics.
+
+@derive(std.Copy)
+pub enum UiLanguage {
+    De,
+    En,
+}
+
+pub fn tr(lang: UiLanguage, key: str) -> str {
+    match lang {
+        UiLanguage.De => {
+            if key == "app_title" { "HAINBUCH CAD v3.0 — Engineering Workbench" }
+            else if key == "feature_manager" { "FeatureManager" }
+            else if key == "property_manager" { "Eigenschafts-Manager" }
+            else if key == "rebuild_ok" { "Neuaufbau erfolgreich" }
+            else if key == "undo" { "Rueckgaengig" }
+            else if key == "redo" { "Wiederholen" }
+            else if key == "section_view" { "Schnittansicht" }
+            else if key == "release_gate" { "Konstruktionsfreigabe" }
+            else if key == "pdm_checkin" { "PDM-Revision einchecken" }
+            else { key.clone() }
+        }
+        UiLanguage.En => {
+            if key == "app_title" { "HAINBUCH CAD v3.0 — Engineering Workbench" }
+            else if key == "feature_manager" { "FeatureManager" }
+            else if key == "property_manager" { "PropertyManager" }
+            else if key == "rebuild_ok" { "Rebuild succeeded" }
+            else if key == "undo" { "Undo" }
+            else if key == "redo" { "Redo" }
+            else if key == "section_view" { "Section View" }
+            else if key == "release_gate" { "Engineering Release Gate" }
+            else if key == "pdm_checkin" { "Check in PDM revision" }
+            else { key.clone() }
+        }
+    }
+}
+
+@derive(std.Copy)
+pub enum UiTheme {
+    IndustrialDark,
+    CadLight,
+    HighContrast,
+}
+
+@derive(std.Copy)
+pub struct ThemePalette {
+    pub bg_rgb: [u8; 3],
+    pub panel_rgb: [u8; 3],
+    pub accent_rgb: [u8; 3],
+    pub brand_red_rgb: [u8; 3],
+    pub text_rgb: [u8; 3],
+}
+
+pub fn theme_palette(theme: UiTheme) -> ThemePalette {
+    match theme {
+        UiTheme.IndustrialDark => ThemePalette {
+            bg_rgb: [11u8, 16u8, 23u8],
+            panel_rgb: [19u8, 27u8, 38u8],
+            accent_rgb: [37u8, 99u8, 235u8],
+            brand_red_rgb: [210u8, 35u8, 42u8],
+            text_rgb: [230u8, 237u8, 243u8],
+        },
+        UiTheme.CadLight => ThemePalette {
+            bg_rgb: [242u8, 245u8, 249u8],
+            panel_rgb: [255u8, 255u8, 255u8],
+            accent_rgb: [29u8, 78u8, 216u8],
+            brand_red_rgb: [196u8, 24u8, 32u8],
+            text_rgb: [17u8, 24u8, 39u8],
+        },
+        UiTheme.HighContrast => ThemePalette {
+            bg_rgb: [0u8, 0u8, 0u8],
+            panel_rgb: [18u8, 18u8, 18u8],
+            accent_rgb: [0u8, 200u8, 255u8],
+            brand_red_rgb: [255u8, 60u8, 60u8],
+            text_rgb: [255u8, 255u8, 255u8],
+        },
+    }
+}
+
+@derive(std.Copy)
+pub enum WorkspaceTab {
+    Part,
+    Sketch,
+    Assembly,
+    Fem,
+    Modal,
+    Cam,
+    Drawing,
+    Metrology,
+    Clamping,
+    Rotor,
+    OpenFoam,
+    Optimize,
+    Parameters,
+}
+
+pub fn WorkspaceTab.label(t: WorkspaceTab) -> str {
+    match t {
+        WorkspaceTab.Part => "Part",
+        WorkspaceTab.Sketch => "Sketch 2D",
+        WorkspaceTab.Assembly => "Assembly",
+        WorkspaceTab.Fem => "FEM 3D",
+        WorkspaceTab.Modal => "Modal HRZ",
+        WorkspaceTab.Cam => "CAM CNC",
+        WorkspaceTab.Drawing => "Drawing ISO",
+        WorkspaceTab.Metrology => "Metrology CMM",
+        WorkspaceTab.Clamping => "Clamping",
+        WorkspaceTab.Rotor => "Rotordynamics",
+        WorkspaceTab.OpenFoam => "OpenFOAM CFD",
+        WorkspaceTab.Optimize => "Optimizer",
+        WorkspaceTab.Parameters => "Parameters",
+    }
+}
+
+@derive(std.Copy)
+pub enum DisplayUnits {
+    Millimeters,
+    Inches,
+}
+
+pub fn format_length(mm: f64, units: DisplayUnits) -> str {
+    match units {
+        DisplayUnits.Millimeters => "${std.f64.round(mm * 100.0) / 100.0} mm",
+        DisplayUnits.Inches => "${std.f64.round((mm / 25.4) * 1000.0) / 1000.0} in",
+    }
+}
+
+pub struct CommandDescriptor {
+    pub id: str,
+    pub label_de: str,
+    pub label_en: str,
+    pub shortcut: str,
+    pub category: str,
+}
+
+pub struct CommandRegistry {
+    pub commands: Vec<CommandDescriptor>,
+}
+
+pub fn CommandRegistry.default() -> CommandRegistry {
+    let cmds = Vec.new<CommandDescriptor>()
+    cmds.push(CommandDescriptor { id: "view.iso", label_de: "Isometrische Ansicht", label_en: "Isometric View", shortcut: "Ctrl+7", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "view.front", label_de: "Vorderansicht", label_en: "Front View", shortcut: "Ctrl+1", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "view.top", label_de: "Draufsicht", label_en: "Top View", shortcut: "Ctrl+5", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "view.right", label_de: "Rechte Ansicht", label_en: "Right View", shortcut: "Ctrl+4", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "view.fit", label_de: "Alles einpassen", label_en: "Zoom to Fit", shortcut: "F", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "view.section", label_de: "Schnittansicht umschalten", label_en: "Toggle Section View", shortcut: "X", category: "Viewport" })
+    cmds.push(CommandDescriptor { id: "feat.extrude", label_de: "Linear ausgetragener Aufsatz", label_en: "Extrude Boss/Base", shortcut: "E", category: "Features" })
+    cmds.push(CommandDescriptor { id: "feat.hole", label_de: "Bohrungsassistent", label_en: "Hole Wizard", shortcut: "H", category: "Features" })
+    cmds.push(CommandDescriptor { id: "feat.fillet", label_de: "Verrundung", label_en: "Fillet", shortcut: "R", category: "Features" })
+    cmds.push(CommandDescriptor { id: "edit.undo", label_de: "Rueckgaengig", label_en: "Undo", shortcut: "Ctrl+Z", category: "Edit" })
+    cmds.push(CommandDescriptor { id: "edit.redo", label_de: "Wiederholen", label_en: "Redo", shortcut: "Ctrl+Y", category: "Edit" })
+    cmds.push(CommandDescriptor { id: "sim.fem", label_de: "3D FEM Struktur-Simulation", label_en: "Run 3D Structural FEM", shortcut: "F5", category: "Simulation" })
+    cmds.push(CommandDescriptor { id: "sim.clamping", label_de: "Spannkraft-Betriebsfenster", label_en: "Clamping Operating Envelope", shortcut: "F6", category: "Workholding" })
+    cmds.push(CommandDescriptor { id: "cam.siemens", label_de: "CAM Siemens 840D Post", label_en: "CAM Siemens 840D Post", shortcut: "F7", category: "CAM" })
+    cmds.push(CommandDescriptor { id: "cam.heidenhain", label_de: "CAM Heidenhain TNC 640", label_en: "CAM Heidenhain TNC 640", shortcut: "F8", category: "CAM" })
+    cmds.push(CommandDescriptor { id: "qa.verify", label_de: "Engineering Release Gate", label_en: "Engineering Release Gate", shortcut: "F9", category: "Quality" })
+    cmds.push(CommandDescriptor { id: "pdm.checkin", label_de: "PDM Revision einchecken", label_en: "PDM Check-in Revision", shortcut: "Ctrl+Shift+S", category: "PDM" })
+    CommandRegistry { commands: cmds }
+}
+
+fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Subsequence + prefix fuzzy match scorer for the Desktop CAD Command Palette.
+pub fn fuzzy_score(query: str, target: str) -> i64 {
+    let q = std.bytes.of_str(ascii_lower(query.trim()))
+    if q.is_empty() { return 1i64 }
+    let t = std.bytes.of_str(ascii_lower(target))
+    if t.is_empty() { return 0i64 }
+    let qi = 0u64
+    let ti = 0u64
+    let score = 0i64
+    let streak = 0i64
+    while qi < q.len() && ti < t.len() {
+        if q[qi] == t[ti] {
+            streak += 1i64
+            score += 10i64 + streak * 5i64
+            if ti == 0u64 { score += 15i64 }
+            qi += 1u64
+        } else {
+            streak = 0i64
+        }
+        ti += 1u64
+    }
+    if qi == q.len() { score } else { 0i64 }
+}
+
+pub fn CommandRegistry.search(reg: CommandRegistry, query: str) -> Vec<CommandDescriptor> {
+    let scored_idx = Vec.new<u64>()
+    let scored_val = Vec.new<i64>()
+    let i = 0u64
+    while i < reg.commands.len() {
+        let c = reg.commands[i]
+        let s1 = fuzzy_score(query, c.id)
+        let s2 = fuzzy_score(query, c.label_de)
+        let s3 = fuzzy_score(query, c.label_en)
+        let best = if s1 >= s2 && s1 >= s3 { s1 } else if s2 >= s3 { s2 } else { s3 }
+        if best > 0i64 {
+            scored_idx.push(i)
+            scored_val.push(best)
+        }
+        i += 1u64
+    }
+    // Insertion sort descending by score
+    let k = 1u64
+    while k < scored_idx.len() {
+        let j = k
+        while j > 0u64 && scored_val[j] > scored_val[j - 1u64] {
+            let ti = scored_idx[j]; scored_idx[j] = scored_idx[j - 1u64]; scored_idx[j - 1u64] = ti
+            let tv = scored_val[j]; scored_val[j] = scored_val[j - 1u64]; scored_val[j - 1u64] = tv
+            j -= 1u64
+        }
+        k += 1u64
+    }
+    let out = Vec.new<CommandDescriptor>()
+    let m = 0u64
+    while m < scored_idx.len() {
+        let c = reg.commands[scored_idx[m]]
+        out.push(CommandDescriptor {
+            id: c.id.clone(), label_de: c.label_de.clone(), label_en: c.label_en.clone(),
+            shortcut: c.shortcut.clone(), category: c.category.clone(),
+        })
+        m += 1u64
+    }
+    out
+}
+
+pub struct PropertyManagerDraft {
+    pub active: bool,
+    pub feature_name: str,
+    pub feature_kind: str,
+    pub value_mm: f64,
+    pub depth_mm: f64,
+}
+
+pub fn PropertyManagerDraft.inactive() -> PropertyManagerDraft {
+    PropertyManagerDraft { active: false, feature_name: "", feature_kind: "", value_mm: 0.0, depth_mm: 0.0 }
+}
+
+pub struct StatusBarMetrics {
+    pub part_name: str,
+    pub workspace_label: str,
+    pub feature_count: u64,
+    pub triangle_count: u64,
+    pub volume_mm3: f64,
+    pub mass_grams: f64,
+    pub selected_faces: u64,
+    pub pdm_revision: str,
+    pub dirty: bool,
+    pub units: DisplayUnits,
+}
+
+pub fn format_status_bar(m: StatusBarMetrics) -> str {
+    let star = if m.dirty { "*" } else { "" }
+    let unit_lbl = match m.units { DisplayUnits.Millimeters => "mm", DisplayUnits.Inches => "in" }
+    let vol_r = std.f64.round(m.volume_mm3 * 10.0) / 10.0
+    let mass_r = std.f64.round(m.mass_grams * 10.0) / 10.0
+    "[${m.workspace_label}] ${m.part_name}${star} (Rev ${m.pdm_revision}) | Feats: ${m.feature_count} | Tris: ${m.triangle_count} | Vol: ${vol_r} mm3 | Mass: ${mass_r} g | SelF: ${m.selected_faces} | Units: ${unit_lbl}"
+}
