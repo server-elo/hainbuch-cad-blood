@@ -1,0 +1,2459 @@
+namespace cad_core.tolerance_scan
+
+// Auto-defeaturing policy, 360° elastic vs. rigid assembly tolerance sensitivity
+// ("Angst-Toleranzen" scanner), and CalculiX (.inp) nonlinear contact/pretension
+// generator, strict validator, and .frd results parser.
+// 1:1 port of crates/hainbuch-core/src/tolerance_scan.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const DEG2RAD: f64 = 0.017453292519943295769236907684886127
+const INF: f64 = 1.0e308
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn hypot2(a: f64, b: f64) -> f64 {
+    (a * a + b * b).sqrt()
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        Option<f64>.Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => Option<f64>.None,
+    }
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bytes.len() {
+        let end = if bytes[bytes.len() - 1u64] == 13u8 { bytes.len() - 1u64 } else { bytes.len() }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+fn split_char(s: str, delim: u8) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == delim {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(s[start..bytes.len()].clone())
+    out
+}
+
+fn split_whitespace(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = bytes.len()
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8 || bytes[i] == 10u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 13u8 && bytes[i] != 10u8 {
+            i += 1u64
+        }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == needle { return Option<u64>.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+fn sort_f64_asc(mut arr: Vec<f64>) {
+    let n = arr.len()
+    let i = 1u64
+    while i < n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > key {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+}
+
+fn sort_u64_asc(mut arr: Vec<u64>) {
+    let n = arr.len()
+    let i = 1u64
+    while i < n {
+        let key = arr[i]
+        let j = i
+        while j > 0u64 && arr[j - 1u64] > key {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+}
+
+fn fmt_signed_2(v: f64) -> str {
+    let s = cad_core.sha256.fmt_f64_fixed(v, 2u64)
+    if v >= 0.0 && !s.starts_with("-") { "+${s}" } else { s }
+}
+
+// ============================================================================
+// 1. Auto-Defeaturing Configuration & Functional Feature Protection
+// ============================================================================
+
+@derive(std.Json)
+pub struct DefeatureConfig {
+    pub suppress_engravings: bool,
+    pub suppress_threads: bool,
+    pub suppress_knurls: bool,
+    pub max_chamfer_fillet_mm: f64,
+    pub keep_functional_keywords: Vec<str>,
+}
+
+pub fn DefeatureConfig.default() -> DefeatureConfig {
+    let kws: Vec<str> = Vec.with_capacity(10u64)
+    kws.push("kegel")
+    kws.push("cone")
+    kws.push("anschlag")
+    kws.push("stop")
+    kws.push("sitz")
+    kws.push("pass")
+    kws.push("fuehr")
+    kws.push("guide")
+    kws.push("spann")
+    kws.push("clamp")
+    DefeatureConfig {
+        suppress_engravings: true,
+        suppress_threads: true,
+        suppress_knurls: true,
+        max_chamfer_fillet_mm: 1.5,
+        keep_functional_keywords: kws,
+    }
+}
+
+@derive(std.Json)
+pub struct DefeatureReport {
+    pub suppressed_feature_ids: Vec<u32>,
+    pub suppressed_names: Vec<str>,
+    pub original_feature_count: u64,
+    pub active_feature_count: u64,
+    pub preserved_functional_features: u64,
+}
+
+pub fn is_functional_feature_name(name: str, keywords: Vec<str>) -> bool {
+    let lower = to_ascii_lower(name)
+    for kw in keywords {
+        let k = to_ascii_lower(kw.trim())
+        if !k.is_empty() && lower.contains(k) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+// ============================================================================
+// 2. 360° Elastic vs. Rigid Assembly Tolerance Sensitivity ("Angst-Toleranzen")
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ToleranceCategory {
+    ConeAnglePairing,
+    EndstopFlatness,
+    PistonGuideClearance,
+    SegmentWallThickness,
+    ElastomerSlotWidth,
+    NonFunctionalPocket,
+}
+
+@derive(std.Json)
+pub struct BoltPreloadSpec {
+    pub name: str,
+    pub bolt_count: u64,
+    pub bolt_size_label: str,
+    pub bolt_circle_dia_mm: f64,
+    pub preload_per_bolt_n: f64,
+    pub bolt_stiffness_n_per_mm: f64,
+    pub flange_stiffness_n_per_mm: f64,
+}
+
+pub fn BoltPreloadSpec.default() -> BoltPreloadSpec {
+    BoltPreloadSpec {
+        name: "Spindelflansch DIN 912 M10 12.9",
+        bolt_count: 6u64,
+        bolt_size_label: "M10 12.9",
+        bolt_circle_dia_mm: 112.0,
+        preload_per_bolt_n: 32_000.0,
+        bolt_stiffness_n_per_mm: 450_000.0,
+        flange_stiffness_n_per_mm: 1_800_000.0,
+    }
+}
+
+@derive(std.Json)
+pub struct ScanLoadCase {
+    pub axial_draw_force_n: f64,
+    pub spindle_rpm: f64,
+    pub cone_half_angle_deg: f64,
+    pub cone_friction_mu: f64,
+    pub segment_count: u64,
+    pub segment_mass_kg: f64,
+    pub segment_cg_radius_mm: f64,
+    pub cone_contact_length_mm: f64,
+    pub workpiece_dia_mm: f64,
+    pub radial_cutting_force_n: f64,
+    pub axial_cutting_force_n: f64,
+    pub cutting_overhang_mm: f64,
+    pub segment_radial_stiffness_n_per_mm: f64,
+    pub elastomer_stiffness_n_per_mm: f64,
+    pub target_max_runout_um: f64,
+    pub max_allowed_gap_um: f64,
+    pub bolts: Vec<BoltPreloadSpec>,
+}
+
+pub fn ScanLoadCase.default() -> ScanLoadCase {
+    let bolts: Vec<BoltPreloadSpec> = Vec.with_capacity(1u64)
+    bolts.push(BoltPreloadSpec.default())
+    ScanLoadCase {
+        axial_draw_force_n: 40_000.0,
+        spindle_rpm: 6_000.0,
+        cone_half_angle_deg: 6.8428,
+        cone_friction_mu: 0.12,
+        segment_count: 3u64,
+        segment_mass_kg: 0.22,
+        segment_cg_radius_mm: 36.0,
+        cone_contact_length_mm: 42.0,
+        workpiece_dia_mm: 40.0,
+        radial_cutting_force_n: 2_500.0,
+        axial_cutting_force_n: 1_200.0,
+        cutting_overhang_mm: 65.0,
+        segment_radial_stiffness_n_per_mm: 240_000.0,
+        elastomer_stiffness_n_per_mm: 1_200.0,
+        target_max_runout_um: 10.0,
+        max_allowed_gap_um: 5.0,
+        bolts: bolts,
+    }
+}
+
+@derive(std.Json)
+pub struct ToleranceParameterSpec {
+    pub name: str,
+    pub category: ToleranceCategory,
+    pub unit: str,
+    pub current_tol: f64,
+    pub candidate_wider_tol: f64,
+    pub current_machining_process: str,
+    pub candidate_machining_process: str,
+    pub estimated_cost_saving_pct: f64,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum TrafficLight {
+    GreenLoosen,
+    YellowControlDirection,
+    RedKeepTight,
+    RedOverconstrained,
+}
+
+fn traffic_light_rank(tl: TrafficLight) -> u64 {
+    match tl {
+        TrafficLight.RedOverconstrained => 0u64,
+        TrafficLight.GreenLoosen => 1u64,
+        TrafficLight.YellowControlDirection => 2u64,
+        TrafficLight.RedKeepTight => 3u64,
+    }
+}
+
+@derive(std.Json)
+pub struct ToleranceSensitivityItem {
+    pub name: str,
+    pub category: ToleranceCategory,
+    pub unit: str,
+    pub current_tol: f64,
+    pub candidate_wider_tol: f64,
+    pub traffic_light: TrafficLight,
+    pub baseline_elastic_p99_runout_um: f64,
+    pub widened_elastic_p99_runout_um: f64,
+    pub delta_runout_um: f64,
+    pub widened_cone_bearing_pct: f64,
+    pub widened_wear_work_mj: f64,
+    pub overconstrained_relief_um: f64,
+    pub estimated_cost_saving_pct: f64,
+    pub recommendation_de: str,
+    pub engineering_reason_de: str,
+}
+
+@derive(std.Json)
+pub struct ToleranceScanReport {
+    pub assembly_name: str,
+    pub sample_count: u64,
+    pub effective_radial_clamping_force_n: f64,
+    pub centrifugal_loss_n: f64,
+    pub rigid_worst_case_runout_um: f64,
+    pub elastic_mean_runout_um: f64,
+    pub elastic_p99_runout_um: f64,
+    pub elastic_averaging_gain_pct: f64,
+    pub cone_contact_bearing_pct: f64,
+    pub cone_edge_loading_risk: bool,
+    pub cone_wear_work_mj_per_cycle: f64,
+    pub bolt_lift_off_safety_factor: f64,
+    pub max_joint_gap_opening_um: f64,
+    pub chip_coolant_ingress_risk: bool,
+    pub overconstraint_detected: bool,
+    pub overconstraint_relief_um: f64,
+    pub total_safe_cost_saving_pct: f64,
+    pub items: Vec<ToleranceSensitivityItem>,
+}
+
+/// Returns the 6 industrial clamping-chuck tolerance parameters audited by the Angst-Toleranzen scanner.
+pub fn default_chuck_tolerance_specs() -> Vec<ToleranceParameterSpec> {
+    let specs: Vec<ToleranceParameterSpec> = Vec.with_capacity(6u64)
+    specs.push(ToleranceParameterSpec {
+        name: "Kegelwinkel-Paarung (Spannkegel)",
+        category: ToleranceCategory.ConeAnglePairing,
+        unit: "arcmin",
+        current_tol: 1.0,
+        candidate_wider_tol: 4.0,
+        current_machining_process: "CNC-Kegelschleifen (±1')",
+        candidate_machining_process: "Hartdrehen (±4')",
+        estimated_cost_saving_pct: 14.0,
+    })
+    specs.push(ToleranceParameterSpec {
+        name: "Plananschlag / Spindel-Auflage",
+        category: ToleranceCategory.EndstopFlatness,
+        unit: "µm",
+        current_tol: 5.0,
+        candidate_wider_tol: 25.0,
+        current_machining_process: "Feinschleifen / Läppen (5 µm)",
+        candidate_machining_process: "Schlichtdrehen (25 µm)",
+        estimated_cost_saving_pct: 9.0,
+    })
+    specs.push(ToleranceParameterSpec {
+        name: "Führungsspiel Zugkolben (Hinterführung)",
+        category: ToleranceCategory.PistonGuideClearance,
+        unit: "µm",
+        current_tol: 8.0,
+        candidate_wider_tol: 45.0,
+        current_machining_process: "Koordinatenschleifen H6/g5 (8 µm)",
+        candidate_machining_process: "CNC-Drehen H8/f7 schwimmend (45 µm)",
+        estimated_cost_saving_pct: 16.0,
+    })
+    specs.push(ToleranceParameterSpec {
+        name: "360°-Segment-Wanddickenstreuung",
+        category: ToleranceCategory.SegmentWallThickness,
+        unit: "µm",
+        current_tol: 5.0,
+        candidate_wider_tol: 12.0,
+        current_machining_process: "Paarungsschleifen (±5 µm)",
+        candidate_machining_process: "Einzel-CNC-Schleifen (±12 µm)",
+        estimated_cost_saving_pct: 11.0,
+    })
+    specs.push(ToleranceParameterSpec {
+        name: "Schlitzbreite / Elastomer-Steg",
+        category: ToleranceCategory.ElastomerSlotWidth,
+        unit: "mm",
+        current_tol: 0.05,
+        candidate_wider_tol: 0.30,
+        current_machining_process: "Drahterodieren / Feinfräsen (±0,05 mm)",
+        candidate_machining_process: "Standard-Fräsen ISO 2768-m (±0,30 mm)",
+        estimated_cost_saving_pct: 12.0,
+    })
+    specs.push(ToleranceParameterSpec {
+        name: "Freistiche / Rückseiten-Taschen",
+        category: ToleranceCategory.NonFunctionalPocket,
+        unit: "mm",
+        current_tol: 0.05,
+        candidate_wider_tol: 0.50,
+        current_machining_process: "Schlichtfräsen (±0,05 mm)",
+        candidate_machining_process: "Schruppen ISO 2768-c (±0,50 mm)",
+        estimated_cost_saving_pct: 15.0,
+    })
+    specs
+}
+
+@derive(std.Copy)
+struct TolParamBundle {
+    cone_angle_arcmin: f64,
+    endstop_flatness_um: f64,
+    piston_guide_clearance_um: f64,
+    segment_wall_um: f64,
+    elastomer_slot_mm: f64,
+    non_func_pocket_mm: f64,
+}
+
+fn extract_tol_params(specs: Vec<ToleranceParameterSpec>) -> TolParamBundle {
+    let b = TolParamBundle {
+        cone_angle_arcmin: 1.0,
+        endstop_flatness_um: 5.0,
+        piston_guide_clearance_um: 30.0,
+        segment_wall_um: 5.0,
+        elastomer_slot_mm: 0.05,
+        non_func_pocket_mm: 0.05,
+    }
+    let i = 0u64
+    while i < specs.len() {
+        let s = specs[i]
+        if s.current_tol.is_finite() && s.current_tol.abs() <= 1.0e5 {
+            let v = s.current_tol.abs()
+            match s.category {
+                ToleranceCategory.ConeAnglePairing => b.cone_angle_arcmin = v,
+                ToleranceCategory.EndstopFlatness => b.endstop_flatness_um = v,
+                ToleranceCategory.PistonGuideClearance => b.piston_guide_clearance_um = v,
+                ToleranceCategory.SegmentWallThickness => b.segment_wall_um = v,
+                ToleranceCategory.ElastomerSlotWidth => b.elastomer_slot_mm = v,
+                ToleranceCategory.NonFunctionalPocket => b.non_func_pocket_mm = v,
+            }
+        }
+        i += 1u64
+    }
+    b
+}
+
+fn halton_value(index_in: u32, base: u32) -> f64 {
+    let index = index_in
+    let f = 1.0f64
+    let r = 0.0f64
+    let b = base.to_f64()
+    while index > 0u32 {
+        f /= b
+        r += f * (index % base).to_f64()
+        index /= base
+    }
+    clamp_f64(r, 1e-6, 1.0 - 1e-6)
+}
+
+/// Peter John Acklam's rational approximation to the inverse standard normal CDF (`Φ⁻¹(p)`).
+fn inv_norm_cdf(p_in: f64) -> f64 {
+    let p = clamp_f64(p_in, 1e-9, 1.0 - 1e-9)
+    let a0 = -3.969683028665376e+01
+    let a1 = 2.209460984245205e+02
+    let a2 = -2.759285104469687e+02
+    let a3 = 1.38357751867269e+02
+    let a4 = -3.066479806614716e+01
+    let a5 = 2.506628277459239e+00
+
+    let b0 = -5.447609879822406e+01
+    let b1 = 1.615858368580409e+02
+    let b2 = -1.556989798598866e+02
+    let b3 = 6.680131188771972e+01
+    let b4 = -1.328068155288572e+01
+
+    let c0 = -7.784894002430293e-03
+    let c1 = -3.223964580411365e-01
+    let c2 = -2.400758277161838e+00
+    let c3 = -2.549732539343734e+00
+    let c4 = 4.374664141464968e+00
+    let c5 = 2.938163982698783e+00
+
+    let d0 = 7.784695709041462e-03
+    let d1 = 3.224671290700398e-01
+    let d2 = 2.445134137142996e+00
+    let d3 = 3.754408661907416e+00
+
+    let p_low = 0.02425
+    let p_high = 1.0 - p_low
+    if p < p_low {
+        let q = (-2.0 * p.ln()).sqrt()
+        (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
+    } else if p <= p_high {
+        let q = p - 0.5
+        let r = q * q
+        (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
+            / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt()
+        -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
+    }
+}
+
+fn compute_rigid_worst_case_runout_um(lc: ScanLoadCase, p: TolParamBundle) -> f64 {
+    let wp_dia = max_f64(lc.workpiece_dia_mm, 5.0)
+    let overhang = max_f64(lc.cutting_overhang_mm, 5.0)
+    let cone_len = max_f64(lc.cone_contact_length_mm, 5.0)
+    let tir_wall = 2.0 * p.segment_wall_um
+    let tir_endstop = 2.0 * (p.endstop_flatness_um / wp_dia) * overhang * 0.55
+    let d_alpha_rad = (p.cone_angle_arcmin / 60.0) * DEG2RAD
+    let tir_cone = 2.0 * cone_len * std.f64.tan(d_alpha_rad) * 1000.0 * 0.65
+    let tir_guide = 0.5 * p.piston_guide_clearance_um
+    let tir_slot = 6.0 * p.elastomer_slot_mm
+    let tir_pocket = 0.5 * p.non_func_pocket_mm
+    tir_wall + tir_endstop + tir_cone + tir_guide + tir_slot + tir_pocket
+}
+
+@derive(std.Copy)
+struct ElasticEnsembleResult {
+    mean_runout_um: f64,
+    p99_runout_um: f64,
+    mean_bearing_pct: f64,
+    mean_wear_work_mj: f64,
+}
+
+fn halton_z_draw(su: u32, prime: u32) -> f64 {
+    let u = halton_value(su, prime)
+    clamp_f64(inv_norm_cdf(u) / 3.0, -1.0, 1.0)
+}
+
+fn halton_ang_draw(su: u32, prime: u32) -> f64 {
+    2.0 * PI * halton_value(su, prime)
+}
+
+fn simulate_360_elastic_ensemble(
+    lc: ScanLoadCase,
+    p: TolParamBundle,
+    f_eff_n: f64,
+    n_samples: u64,
+) -> ElasticEnsembleResult {
+    let primes: [u32; 18] = [
+        2u32, 3u32, 5u32, 7u32, 11u32, 13u32, 17u32, 19u32, 23u32,
+        29u32, 31u32, 37u32, 41u32, 43u32, 47u32, 53u32, 59u32, 61u32,
+    ]
+
+    let n_seg = clamp_u64(lc.segment_count, 3u64, 6u64)
+    let k_seg = if lc.segment_radial_stiffness_n_per_mm.is_finite() { max_f64(lc.segment_radial_stiffness_n_per_mm, 1_000.0) } else { 1_000.0 }
+    let k_el_nom = if lc.elastomer_stiffness_n_per_mm.is_finite() { max_f64(lc.elastomer_stiffness_n_per_mm, 10.0) } else { 10.0 }
+    let wp_dia = if lc.workpiece_dia_mm.is_finite() { max_f64(lc.workpiece_dia_mm, 5.0) } else { 40.0 }
+    let overhang = if lc.cutting_overhang_mm.is_finite() { max_f64(lc.cutting_overhang_mm, 5.0) } else { 65.0 }
+    let cone_len = if lc.cone_contact_length_mm.is_finite() { max_f64(lc.cone_contact_length_mm, 5.0) } else { 45.0 }
+    let alpha_rad = if lc.cone_half_angle_deg.is_finite() { clamp_f64(lc.cone_half_angle_deg, 1.0, 45.0) * DEG2RAD } else { 6.8428 * DEG2RAD }
+    let mu = if lc.cone_friction_mu.is_finite() { clamp_f64(lc.cone_friction_mu, 0.01, 0.5) } else { 0.12 }
+
+    let f_seg_nom = f_eff_n / n_seg.to_f64()
+    let delta0_um = (f_seg_nom / k_seg) * 1000.0
+    let hertz_homogenization = 1.0 / (1.0 + clamp_f64(delta0_um / 120.0, 0.0, 2.5))
+    let f_normal_n = f_eff_n / max_f64(alpha_rad.cos(), 0.2)
+    let delta_flat_um = max_f64(22.0 * clamp_f64(f_eff_n / 150_000.0, 0.15, 2.2), 3.0)
+    let body_rear_coax_mean_um = 10.5
+
+    let radial_cut_n = if lc.radial_cutting_force_n.is_finite() { max_f64(lc.radial_cutting_force_n, 0.0) } else { 0.0 }
+    let rpm_clean = if lc.spindle_rpm.is_finite() && lc.spindle_rpm >= 0.0 { lc.spindle_rpm } else { 0.0 }
+
+    let runouts: Vec<f64> = Vec.with_capacity(n_samples)
+    let bearing_sum = 0.0f64
+    let wear_sum = 0.0f64
+
+    let s_idx = 1u64
+    while s_idx <= n_samples {
+        let su = s_idx.to_u32()
+
+        let k_xx = 0.0f64
+        let k_xy = 0.0f64
+        let k_yy = 0.0f64
+        let rhs_x = 0.0f64
+        let rhs_y = 0.0f64
+        let seg = 0u64
+        while seg < n_seg {
+            let theta = 2.0 * PI * seg.to_f64() / n_seg.to_f64()
+            let sin_t = theta.sin()
+            let cos_t = theta.cos()
+            let dr_um = halton_z_draw(su, primes[seg]) * p.segment_wall_um * hertz_homogenization
+            let slot_frac = clamp_f64(halton_z_draw(su, primes[6u64 + seg]) * p.elastomer_slot_mm / 2.5, -0.6, 0.6)
+            let k_el_i = k_el_nom / max_f64(1.0 + slot_frac, 0.35)
+            let k_i = k_seg + k_el_i
+            let elastomer_bias_um = (k_el_i - k_el_nom) / k_i * delta0_um * 0.12
+            let eff_dr_um = dr_um + elastomer_bias_um
+
+            k_xx += k_i * cos_t * cos_t
+            k_xy += k_i * cos_t * sin_t
+            k_yy += k_i * sin_t * sin_t
+            rhs_x += k_i * eff_dr_um * cos_t
+            rhs_y += k_i * eff_dr_um * sin_t
+            seg += 1u64
+        }
+
+        let det_k = max_f64(k_xx * k_yy - k_xy * k_xy, 1e-9)
+        let ex_um = (k_yy * rhs_x - k_xy * rhs_y) / det_k
+        let ey_um = (-k_xy * rhs_x + k_xx * rhs_y) / det_k
+
+        let d_alpha_arcmin = halton_z_draw(su, primes[12u64]) * p.cone_angle_arcmin
+        let d_alpha_rad = (d_alpha_arcmin / 60.0) * DEG2RAD
+        let g_cone_um = cone_len * std.f64.tan(d_alpha_rad.abs()) * 1000.0
+        let bearing_frac = clamp_f64(delta_flat_um / (delta_flat_um + 0.45 * g_cone_um), 0.12, 1.0)
+        bearing_sum += bearing_frac * 100.0
+
+        if bearing_frac < 0.999 {
+            let loss = 1.0 - bearing_frac
+            let cone_dir = halton_ang_draw(su, primes[13u64])
+            let amp = loss * loss * g_cone_um * 0.35 + loss * (radial_cut_n / 2500.0) * 1.4
+            ex_um += amp * cone_dir.cos()
+            ey_um += amp * cone_dir.sin()
+        }
+
+        let edge_conc = std.f64.pow(1.0 / bearing_frac, 1.35)
+        wear_sum += mu * f_normal_n * 0.045 * edge_conc
+
+        let endstop_err_um = halton_z_draw(su, primes[14u64]).abs() * p.endstop_flatness_um
+        let endstop_az = halton_ang_draw(su, primes[15u64])
+        let endstop_radial_um = (endstop_err_um / wp_dia) * overhang * 0.24
+        ex_um += endstop_radial_um * endstop_az.cos()
+        ey_um += endstop_radial_um * endstop_az.sin()
+
+        let c_guide_radial_um = 0.5 * p.piston_guide_clearance_um
+        let e_body_um = max_f64(body_rear_coax_mean_um * (0.75 + 0.5 * halton_z_draw(su, primes[16u64]).abs()), 2.0)
+        let guide_az = halton_ang_draw(su, primes[17u64])
+        let binding_um = max_f64(e_body_um - c_guide_radial_um, 0.0)
+        let excess_float_um = max_f64(c_guide_radial_um - e_body_um, 0.0)
+        let guide_radial_um = 0.55 * binding_um + 0.012 * excess_float_um
+        ex_um += guide_radial_um * guide_az.cos()
+        ey_um += guide_radial_um * guide_az.sin()
+
+        let rpm_ratio = rpm_clean / 6_000.0
+        let pocket_unbal_n = p.non_func_pocket_mm * 0.8 * rpm_ratio * rpm_ratio
+        let pocket_radial_um = (pocket_unbal_n / 500_000.0) * 1000.0
+        ex_um += pocket_radial_um * halton_z_draw(su, primes[12u64])
+
+        runouts.push(2.0 * hypot2(ex_um, ey_um))
+        s_idx += 1u64
+    }
+
+    sort_f64_asc(mut runouts)
+    let r_sum = 0.0f64
+    for v in runouts { r_sum += v }
+    let p99_raw = (n_samples.to_f64() * 0.99).ceil().to_u64()
+    let p99_idx = if p99_raw > 0u64 {
+        if p99_raw - 1u64 < n_samples { p99_raw - 1u64 } else { n_samples - 1u64 }
+    } else {
+        0u64
+    }
+
+    ElasticEnsembleResult {
+        mean_runout_um: r_sum / n_samples.to_f64(),
+        p99_runout_um: runouts[p99_idx],
+        mean_bearing_pct: bearing_sum / n_samples.to_f64(),
+        mean_wear_work_mj: wear_sum / n_samples.to_f64(),
+    }
+}
+
+@derive(std.Copy)
+struct BoltedJointGap {
+    min_sf: f64,
+    max_gap_um: f64,
+}
+
+fn evaluate_bolted_joint_gap(lc: ScanLoadCase) -> BoltedJointGap {
+    if lc.bolts.is_empty() {
+        return BoltedJointGap { min_sf: 10.0, max_gap_um: 0.0 }
+    }
+    if !lc.radial_cutting_force_n.is_finite() || !lc.cutting_overhang_mm.is_finite() || !lc.axial_cutting_force_n.is_finite() {
+        return BoltedJointGap { min_sf: 0.0, max_gap_um: INF }
+    }
+    let m_cut_n_mm = lc.radial_cutting_force_n.abs() * max_f64(lc.cutting_overhang_mm, 0.0)
+    let f_ax_ext_n = max_f64(lc.axial_cutting_force_n, 0.0)
+    let min_sf = INF
+    let max_gap_um = 0.0f64
+
+    let bi = 0u64
+    while bi < lc.bolts.len() {
+        let bolt = lc.bolts[bi]
+        if !bolt.bolt_circle_dia_mm.is_finite() || !bolt.bolt_stiffness_n_per_mm.is_finite()
+            || !bolt.flange_stiffness_n_per_mm.is_finite() || !bolt.preload_per_bolt_n.is_finite()
+        {
+            return BoltedJointGap { min_sf: 0.0, max_gap_um: INF }
+        }
+        let n_bolts = (if bolt.bolt_count > 0u64 { bolt.bolt_count } else { 1u64 }).to_f64()
+        let r_b = max_f64(bolt.bolt_circle_dia_mm * 0.5, 5.0)
+        let k_s = max_f64(bolt.bolt_stiffness_n_per_mm, 1_000.0)
+        let k_p = max_f64(bolt.flange_stiffness_n_per_mm, 1_000.0)
+        let phi = k_s / (k_s + k_p)
+
+        let f_ext_bolt = 2.0 * m_cut_n_mm / (n_bolts * r_b) + f_ax_ext_n / n_bolts
+        let unload = (1.0 - phi) * f_ext_bolt
+        let f_preload = max_f64(bolt.preload_per_bolt_n, 1.0)
+        let sf = if unload > 1e-6 { min_f64(f_preload / unload, 999.0) } else { 999.0 }
+        if sf < min_sf { min_sf = sf }
+
+        let f_res = f_preload - unload
+        let gap_um = if f_res < 0.0 {
+            let one_minus_phi = max_f64(1.0 - phi, 1e-6)
+            (-f_res / (one_minus_phi * k_s)) * 1000.0
+        } else {
+            0.0
+        }
+        if gap_um > max_gap_um { max_gap_um = gap_um }
+        bi += 1u64
+    }
+    if min_sf >= INF * 0.5 { min_sf = 10.0 }
+    BoltedJointGap { min_sf: min_sf, max_gap_um: max_gap_um }
+}
+
+fn classify_tolerance_item(
+    category: ToleranceCategory,
+    target_max_runout_um: f64,
+    widened_p99_um: f64,
+    delta_runout_um: f64,
+    overconstrained_relief_um: f64,
+    widened_bearing_pct: f64,
+    delta_bearing_pct: f64,
+) -> TrafficLight {
+    if overconstrained_relief_um > 0.5 {
+        return TrafficLight.RedOverconstrained
+    }
+    let bearing_collapsed = widened_bearing_pct < 65.0 && delta_bearing_pct < -2.0
+    let severe_tir_jump = delta_runout_um > 1.8 || (widened_p99_um > target_max_runout_um && delta_runout_um > 0.6)
+    if bearing_collapsed || severe_tir_jump {
+        if category == ToleranceCategory.ConeAnglePairing
+            && widened_bearing_pct >= 58.0
+            && widened_p99_um <= target_max_runout_um * 1.15
+        {
+            return TrafficLight.YellowControlDirection
+        }
+        if category == ToleranceCategory.EndstopFlatness
+            && widened_p99_um <= target_max_runout_um * 1.15
+            && delta_runout_um <= 3.0
+        {
+            return TrafficLight.YellowControlDirection
+        }
+        return TrafficLight.RedKeepTight
+    }
+    if delta_runout_um <= 0.6 && !bearing_collapsed {
+        return TrafficLight.GreenLoosen
+    }
+    TrafficLight.YellowControlDirection
+}
+
+struct GermanGuidance {
+    recommendation: str,
+    reason: str,
+}
+
+fn build_german_guidance(
+    spec: ToleranceParameterSpec,
+    tl: TrafficLight,
+    base_p99: f64,
+    wide_p99: f64,
+    delta_um: f64,
+    relief_um: f64,
+    wide_bearing: f64,
+    wide_wear: f64,
+    f_eff_n: f64,
+) -> GermanGuidance {
+    let sav_s = cad_core.sha256.fmt_f64_fixed(spec.estimated_cost_saving_pct, 0u64)
+    let bp_s = cad_core.sha256.fmt_f64_fixed(base_p99, 2u64)
+    let wp_s = cad_core.sha256.fmt_f64_fixed(wide_p99, 2u64)
+    let rel_s = cad_core.sha256.fmt_f64_fixed(relief_um, 2u64)
+    let del_s = fmt_signed_2(delta_um)
+    let br_s = cad_core.sha256.fmt_f64_fixed(wide_bearing, 1u64)
+    let wr_s = cad_core.sha256.fmt_f64_fixed(wide_wear, 0u64)
+    let fk_s = cad_core.sha256.fmt_f64_fixed(f_eff_n * 1e-3, 1u64)
+
+    match tl {
+        TrafficLight.RedOverconstrained => GermanGuidance {
+            recommendation: "DOPPELPASSUNG LÖSEN: ${spec.name} auf ${spec.candidate_wider_tol} ${spec.unit} aufweiten (${spec.current_machining_process} -> ${spec.candidate_machining_process}, -${sav_s}% Kosten)",
+            reason: "Statische Überbestimmung erkannt: Die enge Hinterführung (${spec.current_tol} ${spec.unit}) kämpft gegen den selbstzentrierenden Frontkegel. Aufweiten auf ${spec.candidate_wider_tol} ${spec.unit} verbessert den P99-Rundlauf um ${rel_s} µm (${bp_s} -> ${wp_s} µm).",
+        },
+        TrafficLight.GreenLoosen => GermanGuidance {
+            recommendation: "ANGST-TOLERANZ AUFWEITEN: ${spec.current_tol} -> ${spec.candidate_wider_tol} ${spec.unit} (${spec.candidate_machining_process} statt ${spec.current_machining_process}, -${sav_s}% Kosten)",
+            reason: "Unter ${fk_s} kN radialer Spannkraft kompensiert die 360°-elastische Mittelung diese Toleranz nahezu vollständig (ΔTIR = ${del_s} µm, P99 = ${wp_s} µm, Kegeltraganteil ${br_s}%).",
+        },
+        TrafficLight.YellowControlDirection => GermanGuidance {
+            recommendation: "RICHTUNGSTOLERANZ STEUERN: ${spec.name} asymmetrisch einschränken (nicht symmetrisch auf ${spec.candidate_wider_tol} ${spec.unit} öffnen)",
+            reason: "Moderate Rundlauf-Sensitivität (ΔTIR = ${del_s} µm, P99 = ${wp_s} µm, Traganteil ${br_s}%, Reibarbeit ${wr_s} mJ/Zyklus). Vorzeichen/Richtung gezielt steuern.",
+        },
+        TrafficLight.RedKeepTight => GermanGuidance {
+            recommendation: "KRITISCH — ENG HALTEN: ${spec.name} bei ${spec.current_tol} ${spec.unit} belassen (${spec.current_machining_process})",
+            reason: "Aufweiten auf ${spec.candidate_wider_tol} ${spec.unit} führt zu unzulässigem Rundlaufanstieg (ΔTIR = ${del_s} µm, P99 = ${wp_s} µm) bzw. Kegel-Kantentragen (Traganteil ${br_s}% < 65%, Verschleißarbeit ${wr_s} mJ/Zyklus).",
+        },
+    }
+}
+
+/// Runs a deterministic Halton quasi-Monte-Carlo 360° elastic vs. rigid tolerance sensitivity scan.
+pub fn run_assembly_tolerance_scan(
+    assembly_name: str,
+    load_case: ScanLoadCase,
+    specs: Vec<ToleranceParameterSpec>,
+    sample_count: u64,
+) -> ToleranceScanReport {
+    let n_samples = clamp_u64(sample_count, 32u64, 512u64)
+    let active_specs = if specs.is_empty() { default_chuck_tolerance_specs() } else { specs.clone() }
+
+    let cone_angle_deg = if load_case.cone_half_angle_deg.is_finite() { clamp_f64(load_case.cone_half_angle_deg, 1.0, 45.0) } else { 6.8428 }
+    let alpha_rad = cone_angle_deg * DEG2RAD
+    let cone_mu = if load_case.cone_friction_mu.is_finite() { clamp_f64(load_case.cone_friction_mu, 0.0, 0.6) } else { 0.12 }
+    let rho_f_rad = std.f64.atan(cone_mu)
+    let draw_force = if load_case.axial_draw_force_n.is_finite() { max_f64(load_case.axial_draw_force_n, 0.0) } else { 0.0 }
+    let rpm_clean = if load_case.spindle_rpm.is_finite() { max_f64(load_case.spindle_rpm, 0.0) } else { 0.0 }
+    let seg_mass = if load_case.segment_mass_kg.is_finite() { max_f64(load_case.segment_mass_kg, 0.0) } else { 0.0 }
+    let seg_cg_r = if load_case.segment_cg_radius_mm.is_finite() { max_f64(load_case.segment_cg_radius_mm, 0.0) } else { 0.0 }
+
+    let f_rad_nom = draw_force / std.f64.tan(alpha_rad + rho_f_rad)
+    let omega = 2.0 * PI * rpm_clean / 60.0
+    let n_seg = if load_case.segment_count >= 3u64 { load_case.segment_count } else { 3u64 }
+    let centrifugal_loss_n = n_seg.to_f64() * seg_mass * (seg_cg_r * 1e-3) * omega * omega
+    let effective_radial_clamping_force_n = max_f64(f_rad_nom - centrifugal_loss_n, 0.0)
+
+    let bolt_gap = evaluate_bolted_joint_gap(load_case)
+    let chip_coolant_ingress_risk = bolt_gap.max_gap_um > max_f64(load_case.max_allowed_gap_um, 0.0)
+
+    let base_params = extract_tol_params(active_specs)
+    let rigid_worst_case_runout_um = compute_rigid_worst_case_runout_um(load_case, base_params)
+    let base_sim = simulate_360_elastic_ensemble(load_case, base_params, effective_radial_clamping_force_n, n_samples)
+
+    let elastic_averaging_gain_pct = if rigid_worst_case_runout_um > 1e-6 {
+        clamp_f64((rigid_worst_case_runout_um - base_sim.p99_runout_um) / rigid_worst_case_runout_um * 100.0, 0.0, 99.9)
+    } else {
+        0.0
+    }
+
+    let items: Vec<ToleranceSensitivityItem> = Vec.with_capacity(active_specs.len())
+    let overconstraint_detected = false
+    let max_overconstraint_relief_um = 0.0f64
+
+    let idx = 0u64
+    while idx < active_specs.len() {
+        let spec = active_specs[idx]
+        let widened_specs = active_specs.clone()
+        widened_specs[idx].current_tol = spec.candidate_wider_tol
+        let widened_params = extract_tol_params(widened_specs)
+        let wide_sim = simulate_360_elastic_ensemble(load_case, widened_params, effective_radial_clamping_force_n, n_samples)
+
+        let delta_runout_um = wide_sim.p99_runout_um - base_sim.p99_runout_um
+        let overconstrained_relief_um = max_f64(base_sim.p99_runout_um - wide_sim.p99_runout_um, 0.0)
+        let delta_bearing_pct = wide_sim.mean_bearing_pct - base_sim.mean_bearing_pct
+
+        if overconstrained_relief_um > 0.5 {
+            overconstraint_detected = true
+            if overconstrained_relief_um > max_overconstraint_relief_um {
+                max_overconstraint_relief_um = overconstrained_relief_um
+            }
+        }
+
+        let tl = classify_tolerance_item(
+            spec.category,
+            load_case.target_max_runout_um,
+            wide_sim.p99_runout_um,
+            delta_runout_um,
+            overconstrained_relief_um,
+            wide_sim.mean_bearing_pct,
+            delta_bearing_pct,
+        )
+        let guide = build_german_guidance(
+            spec,
+            tl,
+            base_sim.p99_runout_um,
+            wide_sim.p99_runout_um,
+            delta_runout_um,
+            overconstrained_relief_um,
+            wide_sim.mean_bearing_pct,
+            wide_sim.mean_wear_work_mj,
+            effective_radial_clamping_force_n,
+        )
+        items.push(ToleranceSensitivityItem {
+            name: spec.name.clone(),
+            category: spec.category,
+            unit: spec.unit.clone(),
+            current_tol: spec.current_tol,
+            candidate_wider_tol: spec.candidate_wider_tol,
+            traffic_light: tl,
+            baseline_elastic_p99_runout_um: base_sim.p99_runout_um,
+            widened_elastic_p99_runout_um: wide_sim.p99_runout_um,
+            delta_runout_um: delta_runout_um,
+            widened_cone_bearing_pct: wide_sim.mean_bearing_pct,
+            widened_wear_work_mj: wide_sim.mean_wear_work_mj,
+            overconstrained_relief_um: overconstrained_relief_um,
+            estimated_cost_saving_pct: spec.estimated_cost_saving_pct,
+            recommendation_de: guide.recommendation,
+            engineering_reason_de: guide.reason,
+        })
+        idx += 1u64
+    }
+
+    // Sort highest-value safe savings (RedOverconstrained, GreenLoosen) first
+    let si = 1u64
+    while si < items.len() {
+        let key = items[si].clone()
+        let kr = traffic_light_rank(key.traffic_light)
+        let j = si
+        while j > 0u64 {
+            let pr = traffic_light_rank(items[j - 1u64].traffic_light)
+            let before = pr > kr || (pr == kr && items[j - 1u64].estimated_cost_saving_pct < key.estimated_cost_saving_pct)
+            if !before { break }
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        si += 1u64
+    }
+
+    let total_safe_cost_saving_pct = 0.0f64
+    let ti = 0u64
+    while ti < items.len() {
+        let tl = items[ti].traffic_light
+        if tl == TrafficLight.GreenLoosen || tl == TrafficLight.RedOverconstrained {
+            total_safe_cost_saving_pct += items[ti].estimated_cost_saving_pct
+        }
+        ti += 1u64
+    }
+
+    ToleranceScanReport {
+        assembly_name: assembly_name.clone(),
+        sample_count: n_samples,
+        effective_radial_clamping_force_n: effective_radial_clamping_force_n,
+        centrifugal_loss_n: centrifugal_loss_n,
+        rigid_worst_case_runout_um: rigid_worst_case_runout_um,
+        elastic_mean_runout_um: base_sim.mean_runout_um,
+        elastic_p99_runout_um: base_sim.p99_runout_um,
+        elastic_averaging_gain_pct: elastic_averaging_gain_pct,
+        cone_contact_bearing_pct: base_sim.mean_bearing_pct,
+        cone_edge_loading_risk: base_sim.mean_bearing_pct < 65.0,
+        cone_wear_work_mj_per_cycle: base_sim.mean_wear_work_mj,
+        bolt_lift_off_safety_factor: bolt_gap.min_sf,
+        max_joint_gap_opening_um: bolt_gap.max_gap_um,
+        chip_coolant_ingress_risk: chip_coolant_ingress_risk,
+        overconstraint_detected: overconstraint_detected,
+        overconstraint_relief_um: max_overconstraint_relief_um,
+        total_safe_cost_saving_pct: total_safe_cost_saving_pct,
+        items: items,
+    }
+}
+
+// ============================================================================
+// 3. CalculiX C3D4 Exterior Faces, Deck Generator & Strict .inp Validator
+// ============================================================================
+
+/// Exterior triangular boundary face of a CalculiX `C3D4` tetrahedral element.
+pub struct Tet4SurfaceFace {
+    pub elem_id: u64,
+    pub face_label: str,
+    pub centroid: [f64; 3],
+    pub outward_normal: [f64; 3],
+    pub area_mm2: f64,
+    pub node_indices: [u64; 3],
+}
+
+fn sorted_tri_key_str(a_in: u64, b_in: u64, c_in: u64) -> str {
+    let a = a_in
+    let b = b_in
+    let c = c_in
+    if a > b { let t = a; a = b; b = t }
+    if b > c { let t = b; b = c; c = t }
+    if a > b { let t = a; a = b; b = t }
+    "${a}:${b}:${c}"
+}
+
+struct FaceRec {
+    elem_id: u64,
+    face_label: str,
+    tri: [u64; 3],
+    opp: u64,
+}
+
+/// Ensures every Tet4 element has positive Jacobian determinant (swaps nodes 1 & 2 if inverted).
+pub fn ensure_positive_tet4_jacobians(nodes: Vec<[f64; 3]>, mut tets: Vec<[u64; 4]>) {
+    let i = 0u64
+    while i < tets.len() {
+        let t = tets[i]
+        if t[0] < nodes.len() && t[1] < nodes.len() && t[2] < nodes.len() && t[3] < nodes.len() {
+            let p0 = nodes[t[0]]
+            let p1 = nodes[t[1]]
+            let p2 = nodes[t[2]]
+            let p3 = nodes[t[3]]
+            let e1: [f64; 3] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+            let e2: [f64; 3] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+            let e3: [f64; 3] = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]]
+            let det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1])
+                + e1[1] * (e2[2] * e3[0] - e2[0] * e3[2])
+                + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0])
+            if det < 0.0 {
+                tets[i] = [t[0], t[2], t[1], t[3]]
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Extracts every exterior boundary triangular face (shared by exactly 1 tet) with CalculiX `S1..S4` labels.
+pub fn extract_tet4_exterior_element_faces(
+    nodes: Vec<[f64; 3]>,
+    tets: Vec<[u64; 4]>,
+) -> Vec<Tet4SurfaceFace> {
+    let counts: Map<str, u64> = Map.new()
+    let keys: Vec<str> = Vec.with_capacity(tets.len() * 4u64)
+    let recs: Vec<FaceRec> = Vec.with_capacity(tets.len() * 4u64)
+    let labels: [str; 4] = ["S1", "S2", "S3", "S4"]
+
+    let eidx = 0u64
+    while eidx < tets.len() {
+        let tet = tets[eidx]
+        let elem_id = eidx + 1u64
+        let tris: [[u64; 3]; 4] = [
+            [tet[0], tet[1], tet[2]],
+            [tet[0], tet[3], tet[1]],
+            [tet[1], tet[3], tet[2]],
+            [tet[2], tet[3], tet[0]],
+        ]
+        let opps: [u64; 4] = [tet[3], tet[2], tet[0], tet[1]]
+        let fi = 0u64
+        while fi < 4u64 {
+            let tri = tris[fi]
+            let key = sorted_tri_key_str(tri[0], tri[1], tri[2])
+            let prev = counts.lookup_str(key) ?? 0u64
+            let _ = counts.insert(key.clone(), prev + 1u64)
+            if prev == 0u64 {
+                keys.push(key)
+                recs.push(FaceRec { elem_id: elem_id, face_label: labels[fi].clone(), tri: tri, opp: opps[fi] })
+            }
+            fi += 1u64
+        }
+        eidx += 1u64
+    }
+
+    let out: Vec<Tet4SurfaceFace> = Vec.new()
+    let i = 0u64
+    while i < recs.len() {
+        let cnt = counts.lookup_str(keys[i]) ?? 0u64
+        if cnt == 1u64 {
+            let r = recs[i]
+            if r.tri[0] < nodes.len() && r.tri[1] < nodes.len() && r.tri[2] < nodes.len() && r.opp < nodes.len() {
+                let pa = nodes[r.tri[0]]
+                let pb = nodes[r.tri[1]]
+                let pc = nodes[r.tri[2]]
+                let p_opp = nodes[r.opp]
+                let centroid: [f64; 3] = [
+                    (pa[0] + pb[0] + pc[0]) / 3.0,
+                    (pa[1] + pb[1] + pc[1]) / 3.0,
+                    (pa[2] + pb[2] + pc[2]) / 3.0,
+                ]
+                let u: [f64; 3] = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]
+                let v: [f64; 3] = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]
+                let cross: [f64; 3] = [
+                    u[1] * v[2] - u[2] * v[1],
+                    u[2] * v[0] - u[0] * v[2],
+                    u[0] * v[1] - u[1] * v[0],
+                ]
+                let norm = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt()
+                let area_mm2 = 0.5 * norm
+                if norm > 1e-12 {
+                    cross = [cross[0] / norm, cross[1] / norm, cross[2] / norm]
+                } else {
+                    cross = [0.0, 1.0, 0.0]
+                }
+                let dot_opp = cross[0] * (p_opp[0] - centroid[0])
+                    + cross[1] * (p_opp[1] - centroid[1])
+                    + cross[2] * (p_opp[2] - centroid[2])
+                if dot_opp > 0.0 {
+                    cross = [-cross[0], -cross[1], -cross[2]]
+                }
+                out.push(Tet4SurfaceFace {
+                    elem_id: r.elem_id,
+                    face_label: r.face_label.clone(),
+                    centroid: centroid,
+                    outward_normal: cross,
+                    area_mm2: area_mm2,
+                    node_indices: r.tri,
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses nominal metric bolt diameter (mm) from a label such as `"M10 12.9"` -> `10.0`.
+pub fn parse_bolt_diameter_mm(label: str) -> f64 {
+    let upper = to_ascii_upper(label)
+    match find_byte(upper, 77u8) { // 'M'
+        .Some(pos) => {
+            let b = std.bytes.of_str(upper)
+            let end = pos + 1u64
+            while end < b.len() && ((b[end] >= 48u8 && b[end] <= 57u8) || b[end] == 46u8) {
+                end += 1u64
+            }
+            if end > pos + 1u64 {
+                match parse_f64_opt(upper[(pos + 1u64)..end].clone()) {
+                    .Some(d) => {
+                        if d.is_finite() && d >= 3.0 && d <= 36.0 { return d }
+                    }
+                    .None => {}
+                }
+            }
+            10.0
+        }
+        .None => 10.0,
+    }
+}
+
+@derive(std.Json)
+pub struct CalculixExportConfig {
+    pub auto_defeature: bool,
+    pub defeature_config: DefeatureConfig,
+    pub grid_resolution: u64,
+    pub include_bolt_pretension: bool,
+    pub include_contact_pair: bool,
+    pub include_centrifugal: bool,
+}
+
+pub fn CalculixExportConfig.default() -> CalculixExportConfig {
+    CalculixExportConfig {
+        auto_defeature: true,
+        defeature_config: DefeatureConfig.default(),
+        grid_resolution: 8u64,
+        include_bolt_pretension: true,
+        include_contact_pair: true,
+        include_centrifugal: true,
+    }
+}
+
+@derive(std.Json)
+pub struct CalculixDeckResult {
+    pub inp_text: str,
+    pub node_count: u64,
+    pub element_count: u64,
+    pub bolt_pretension_sections: u64,
+}
+
+fn write_nset_block(mut out: std.bytes.Bytes, name: str, ids: Vec<u64>) {
+    out.push_str("*NSET, NSET=${name}\n")
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if i % 10u64 != 0u64 { out.push_str(", ") }
+        out.push_u64(id)
+        if i % 10u64 == 9u64 || i + 1u64 == ids.len() { out.push_str("\n") }
+        i += 1u64
+    }
+}
+
+/// Generates a solver-valid CalculiX `.inp` deck with `C3D4` elements, exact `TYPE=ELEMENT`
+/// exterior faces (`SURF_CONE`), optional 1D `B31` pre-tensioned bolts (`*PRE-TENSION SECTION`),
+/// and 2 `*STEP, NLGEOM` steps (Step 1: preload + draw + cone pressure; Step 2: locked bolts + `CENTRIF` + cutting).
+pub fn generate_calculix_inp_from_tet4(
+    part_name: str,
+    nodes: Vec<[f64; 3]>,
+    tets_in: Vec<[u64; 4]>,
+    youngs_modulus_mpa: f64,
+    poissons_ratio: f64,
+    density_g_cm3: f64,
+    load_case: ScanLoadCase,
+    cfg: CalculixExportConfig,
+) -> CalculixDeckResult {
+    let tets = tets_in.clone()
+    ensure_positive_tet4_jacobians(nodes, mut tets)
+    let ext_faces = extract_tet4_exterior_element_faces(nodes, tets)
+
+    let bmin: [f64; 3] = [INF, INF, INF]
+    let bmax: [f64; 3] = [-INF, -INF, -INF]
+    for p in nodes {
+        let k = 0u64
+        while k < 3u64 {
+            if p[k] < bmin[k] { bmin[k] = p[k] }
+            if p[k] > bmax[k] { bmax[k] = p[k] }
+            k += 1u64
+        }
+    }
+    let cx = 0.5 * (bmin[0] + bmax[0])
+    let cz = 0.5 * (bmin[2] + bmax[2])
+    let dy = max_f64(bmax[1] - bmin[1], 1e-3)
+    let r_max = 1.0f64
+    for p in nodes {
+        let r = hypot2(p[0] - cx, p[2] - cz)
+        if r > r_max { r_max = r }
+    }
+    let tol_y = max_f64(dy * 0.06, 0.5)
+
+    let n_spindle_fix: Vec<u64> = Vec.new()
+    let n_draw_load: Vec<u64> = Vec.new()
+    let fixed_set: Set<u64> = Set.new()
+    let ni = 0u64
+    while ni < nodes.len() {
+        let p = nodes[ni]
+        let nid = ni + 1u64
+        let y_rel = (p[1] - bmin[1]) / dy
+        let r = hypot2(p[0] - cx, p[2] - cz)
+        if p[1] <= bmin[1] + tol_y {
+            n_spindle_fix.push(nid)
+            let _ = fixed_set.insert(nid)
+        } else if y_rel >= 0.18 && y_rel <= 0.55 && r <= 0.68 * r_max {
+            n_draw_load.push(nid)
+        }
+        ni += 1u64
+    }
+    if n_spindle_fix.is_empty() && !nodes.is_empty() {
+        n_spindle_fix.push(1u64)
+        let _ = fixed_set.insert(1u64)
+    }
+    if n_draw_load.is_empty() {
+        let k = 1u64
+        while k <= nodes.len() {
+            if !fixed_set.contains(k) {
+                n_draw_load.push(k)
+                break
+            }
+            k += 1u64
+        }
+    }
+
+    let surf_cone_idx: Vec<u64> = Vec.new()
+    let fi = 0u64
+    while fi < ext_faces.len() {
+        let f = ext_faces[fi]
+        let y_rel = (f.centroid[1] - bmin[1]) / dy
+        if y_rel >= 0.45 { surf_cone_idx.push(fi) }
+        fi += 1u64
+    }
+    if surf_cone_idx.is_empty() && !ext_faces.is_empty() {
+        surf_cone_idx.push(ext_faces.len() - 1u64)
+    }
+
+    let n_cone_set: Set<u64> = Set.new()
+    let surf_cone_area = 0.0f64
+    for sfi in surf_cone_idx {
+        let f = ext_faces[sfi]
+        surf_cone_area += f.area_mm2
+        let vi = 0u64
+        while vi < 3u64 {
+            let nid = f.node_indices[vi] + 1u64
+            if !fixed_set.contains(nid) { let _ = n_cone_set.insert(nid) }
+            vi += 1u64
+        }
+    }
+    let n_cone_contact = n_cone_set.items()
+    sort_u64_asc(mut n_cone_contact)
+    if n_cone_contact.is_empty() && !n_draw_load.is_empty() {
+        n_cone_contact.push(n_draw_load[0])
+    }
+
+    // Build 1D B31 pre-tensioned bolts attached to unique free solid flange nodes
+    let next_node_id = nodes.len() + 1u64
+    let next_elem_id = tets.len() + 1u64
+    let bolt_bot_ids: Vec<u64> = Vec.new()
+    let bolt_mid_ids: Vec<u64> = Vec.new()
+    let bolt_top_ids: Vec<u64> = Vec.new()
+    let bolt_ctrl_ids: Vec<u64> = Vec.new()
+    let bolt_flange_ids: Vec<u64> = Vec.new()
+    let bolt_low_eids: Vec<u64> = Vec.new()
+    let bolt_up_eids: Vec<u64> = Vec.new()
+    let bolt_pos: Vec<[f64; 3]> = Vec.new()
+    let bolt_preloads: Vec<f64> = Vec.new()
+    let bolt_dias: Vec<f64> = Vec.new()
+
+    if cfg.include_bolt_pretension {
+        let specs = if load_case.bolts.is_empty() {
+            let v: Vec<BoltPreloadSpec> = Vec.with_capacity(1u64)
+            v.push(BoltPreloadSpec.default())
+            v
+        } else {
+            load_case.bolts.clone()
+        }
+        let used_flange: Set<u64> = Set.new()
+        let flange_target_y = bmin[1] + clamp_f64(dy * 0.25, 4.0, 28.0)
+        let bi = 0u64
+        while bi < specs.len() {
+            let sp = specs[bi]
+            let nb = clamp_u64(sp.bolt_count, 1u64, 12u64)
+            let rb = clamp_f64(0.5 * sp.bolt_circle_dia_mm, r_max * 0.25, r_max * 0.95)
+            let db = parse_bolt_diameter_mm(sp.bolt_size_label)
+            let pr = max_f64(sp.preload_per_bolt_n, 100.0)
+            let bk = 0u64
+            while bk < nb {
+                let theta = 2.0 * PI * bk.to_f64() / nb.to_f64()
+                let tx = cx + rb * theta.cos()
+                let tz = cz + rb * theta.sin()
+                let best_nid = 0u64
+                let best_d2 = INF
+                let best_p: [f64; 3] = [0.0, 0.0, 0.0]
+                let cand = 0u64
+                while cand < nodes.len() {
+                    let gid = cand + 1u64
+                    if !fixed_set.contains(gid) && !used_flange.contains(gid) {
+                        let p = nodes[cand]
+                        let d2 = (p[0] - tx) * (p[0] - tx) + (p[1] - flange_target_y) * (p[1] - flange_target_y) + (p[2] - tz) * (p[2] - tz)
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_nid = gid
+                            best_p = p
+                        }
+                    }
+                    cand += 1u64
+                }
+                if best_nid == 0u64 { break }
+                let _ = used_flange.insert(best_nid)
+                bolt_bot_ids.push(next_node_id); next_node_id += 1u64
+                bolt_mid_ids.push(next_node_id); next_node_id += 1u64
+                bolt_top_ids.push(next_node_id); next_node_id += 1u64
+                bolt_ctrl_ids.push(next_node_id); next_node_id += 1u64
+                bolt_low_eids.push(next_elem_id); next_elem_id += 1u64
+                bolt_up_eids.push(next_elem_id); next_elem_id += 1u64
+                bolt_flange_ids.push(best_nid)
+                bolt_pos.push(best_p)
+                bolt_preloads.push(pr)
+                bolt_dias.push(db)
+                bk += 1u64
+            }
+            bi += 1u64
+        }
+    }
+
+    let inp = std.bytes.Bytes.with_capacity(nodes.len() * 48u64 + tets.len() * 40u64 + 4096u64)
+    let rho_t = density_g_cm3 * 1e-9
+    let e_s = cad_core.sha256.fmt_f64_fixed(youngs_modulus_mpa, 3u64)
+    let nu_s = cad_core.sha256.fmt_f64_fixed(poissons_ratio, 4u64)
+    let rho_s = cad_core.sha256.fmt_f64_sci(rho_t, 6u64)
+
+    inp.push_str("*HEADING\n")
+    inp.push_str("Hainbuch CAD Blood CalculiX Deck - ${part_name} (Units: mm, N, MPa, tonne, s)\n")
+    inp.push_str("*NODE, NSET=NALL\n")
+    let i = 0u64
+    while i < nodes.len() {
+        let p = nodes[i]
+        let sx = cad_core.sha256.fmt_f64_fixed(p[0], 6u64)
+        let sy = cad_core.sha256.fmt_f64_fixed(p[1], 6u64)
+        let sz = cad_core.sha256.fmt_f64_fixed(p[2], 6u64)
+        inp.push_str("${i + 1u64}, ${sx}, ${sy}, ${sz}\n")
+        i += 1u64
+    }
+    inp.push_str("*ELEMENT, TYPE=C3D4, ELSET=EALL\n")
+    let ei = 0u64
+    while ei < tets.len() {
+        let t = tets[ei]
+        inp.push_str("${ei + 1u64}, ${t[0] + 1u64}, ${t[1] + 1u64}, ${t[2] + 1u64}, ${t[3] + 1u64}\n")
+        ei += 1u64
+    }
+    inp.push_str("*MATERIAL, NAME=MAT_STEEL\n*ELASTIC\n${e_s}, ${nu_s}\n*DENSITY\n${rho_s}\n")
+    inp.push_str("*SOLID SECTION, ELSET=EALL, MATERIAL=MAT_STEEL\n")
+    write_nset_block(mut inp, "N_SPINDLE_FIX", n_spindle_fix)
+    write_nset_block(mut inp, "N_CONE_CONTACT", n_cone_contact)
+    write_nset_block(mut inp, "N_DRAW_LOAD", n_draw_load)
+
+    if !surf_cone_idx.is_empty() {
+        inp.push_str("*SURFACE, TYPE=ELEMENT, NAME=SURF_CONE\n")
+        for sfi in surf_cone_idx {
+            let f = ext_faces[sfi]
+            inp.push_str("${f.elem_id}, ${f.face_label}\n")
+        }
+    }
+
+    let bolt_len = clamp_f64(dy * 0.25, 12.0, 35.0)
+    let n_bolts_gen = bolt_bot_ids.len()
+    if n_bolts_gen > 0u64 {
+        inp.push_str("*NODE, NSET=N_BOLT_BASE\n")
+        let b = 0u64
+        while b < n_bolts_gen {
+            let p = bolt_pos[b]
+            let sx = cad_core.sha256.fmt_f64_fixed(p[0], 6u64)
+            let sy = cad_core.sha256.fmt_f64_fixed(p[1] - bolt_len, 6u64)
+            let sz = cad_core.sha256.fmt_f64_fixed(p[2], 6u64)
+            inp.push_str("${bolt_bot_ids[b]}, ${sx}, ${sy}, ${sz}\n")
+            b += 1u64
+        }
+        inp.push_str("*NODE, NSET=N_BOLT_MID\n")
+        b = 0u64
+        while b < n_bolts_gen {
+            let p = bolt_pos[b]
+            let sx = cad_core.sha256.fmt_f64_fixed(p[0], 6u64)
+            let sy = cad_core.sha256.fmt_f64_fixed(p[1] - 0.5 * bolt_len, 6u64)
+            let sz = cad_core.sha256.fmt_f64_fixed(p[2], 6u64)
+            inp.push_str("${bolt_mid_ids[b]}, ${sx}, ${sy}, ${sz}\n")
+            b += 1u64
+        }
+        inp.push_str("*NODE, NSET=N_BOLT_HEAD\n")
+        b = 0u64
+        while b < n_bolts_gen {
+            let p = bolt_pos[b]
+            let sx = cad_core.sha256.fmt_f64_fixed(p[0], 6u64)
+            let sy = cad_core.sha256.fmt_f64_fixed(p[1], 6u64)
+            let sz = cad_core.sha256.fmt_f64_fixed(p[2], 6u64)
+            inp.push_str("${bolt_top_ids[b]}, ${sx}, ${sy}, ${sz}\n")
+            b += 1u64
+        }
+        inp.push_str("*NODE, NSET=N_PRETENSION_CTRL\n")
+        b = 0u64
+        while b < n_bolts_gen {
+            let p = bolt_pos[b]
+            let sx = cad_core.sha256.fmt_f64_fixed(p[0], 6u64)
+            let sy = cad_core.sha256.fmt_f64_fixed(p[1] - bolt_len - 5.0, 6u64)
+            let sz = cad_core.sha256.fmt_f64_fixed(p[2], 6u64)
+            inp.push_str("${bolt_ctrl_ids[b]}, ${sx}, ${sy}, ${sz}\n")
+            b += 1u64
+        }
+        inp.push_str("*ELEMENT, TYPE=B31, ELSET=E_BOLTS\n")
+        b = 0u64
+        while b < n_bolts_gen {
+            inp.push_str("${bolt_low_eids[b]}, ${bolt_bot_ids[b]}, ${bolt_mid_ids[b]}\n")
+            inp.push_str("${bolt_up_eids[b]}, ${bolt_mid_ids[b]}, ${bolt_top_ids[b]}\n")
+            b += 1u64
+        }
+        let eq_side = bolt_dias[0] * (PI.sqrt() * 0.5)
+        let eqs = cad_core.sha256.fmt_f64_fixed(eq_side, 3u64)
+        inp.push_str("*BEAM SECTION, ELSET=E_BOLTS, MATERIAL=MAT_STEEL, SECTION=RECT\n${eqs}, ${eqs}\n1.0, 0.0, 0.0\n")
+        inp.push_str("*EQUATION\n")
+        b = 0u64
+        while b < n_bolts_gen {
+            let dof = 1u64
+            while dof <= 3u64 {
+                inp.push_str("2\n${bolt_flange_ids[b]}, ${dof}, 1.0, ${bolt_top_ids[b]}, ${dof}, -1.0\n")
+                dof += 1u64
+            }
+            b += 1u64
+        }
+        b = 0u64
+        while b < n_bolts_gen {
+            inp.push_str("*PRE-TENSION SECTION, ELEMENT=${bolt_up_eids[b]}, NODE=${bolt_ctrl_ids[b]}\n0.0, 1.0, 0.0\n")
+            b += 1u64
+        }
+    }
+
+    inp.push_str("*BOUNDARY\nN_SPINDLE_FIX, 1, 3, 0.0\n")
+    if n_bolts_gen > 0u64 { inp.push_str("N_BOLT_BASE, 1, 6, 0.0\n") }
+
+    let alpha_rad = clamp_f64(load_case.cone_half_angle_deg, 1.0, 45.0) * DEG2RAD
+    let rho_f_rad = std.f64.atan(clamp_f64(load_case.cone_friction_mu, 0.0, 0.6))
+    let f_rad_nom = max_f64(load_case.axial_draw_force_n, 0.0) / std.f64.tan(alpha_rad + rho_f_rad)
+    let cone_p = if surf_cone_area > 1e-3 && f_rad_nom > 1.0 { clamp_f64(f_rad_nom / surf_cone_area, 0.5, 180.0) } else { 0.0 }
+    let f_draw_node = -load_case.axial_draw_force_n / (if n_draw_load.len() > 0u64 { n_draw_load.len() } else { 1u64 }).to_f64()
+    let f_draw_s = cad_core.sha256.fmt_f64_fixed(f_draw_node, 4u64)
+
+    inp.push_str("*STEP, NLGEOM\n*STATIC\n0.25, 1.0, 1.0E-5, 0.5\n*CLOAD\n")
+    let b = 0u64
+    while b < n_bolts_gen {
+        let ps = cad_core.sha256.fmt_f64_fixed(bolt_preloads[b], 3u64)
+        inp.push_str("${bolt_ctrl_ids[b]}, 1, ${ps}\n")
+        b += 1u64
+    }
+    for nid in n_draw_load { inp.push_str("${nid}, 2, ${f_draw_s}\n") }
+    if !surf_cone_idx.is_empty() && cone_p > 0.0 {
+        let cps = cad_core.sha256.fmt_f64_fixed(cone_p, 4u64)
+        inp.push_str("*DSLOAD\nSURF_CONE, P, ${cps}\n")
+    }
+    inp.push_str("*NODE FILE, NSET=NALL\nU\n*EL FILE\nS, E\n*END STEP\n")
+
+    inp.push_str("*STEP, NLGEOM\n*STATIC\n0.25, 1.0, 1.0E-5, 0.5\n")
+    if n_bolts_gen > 0u64 { inp.push_str("*BOUNDARY, FIXED\nN_PRETENSION_CTRL, 1, 1\n") }
+    if cfg.include_centrifugal && load_case.spindle_rpm > 0.0 {
+        let omega = 2.0 * PI * load_case.spindle_rpm / 60.0
+        let w2s = cad_core.sha256.fmt_f64_fixed(omega * omega, 4u64)
+        let cxs = cad_core.sha256.fmt_f64_fixed(cx, 4u64)
+        let bys = cad_core.sha256.fmt_f64_fixed(bmin[1], 4u64)
+        let czs = cad_core.sha256.fmt_f64_fixed(cz, 4u64)
+        inp.push_str("*DLOAD\nEALL, CENTRIF, ${w2s}, ${cxs}, ${bys}, ${czs}, 0.0, 1.0, 0.0\n")
+    }
+    let f_rad_node = load_case.radial_cutting_force_n / (if n_cone_contact.len() > 0u64 { n_cone_contact.len() } else { 1u64 }).to_f64()
+    let f_rad_s = cad_core.sha256.fmt_f64_fixed(f_rad_node, 4u64)
+    inp.push_str("*CLOAD, OP=NEW\n")
+    for nid in n_draw_load { inp.push_str("${nid}, 2, ${f_draw_s}\n") }
+    for nid in n_cone_contact { inp.push_str("${nid}, 1, ${f_rad_s}\n") }
+    inp.push_str("*NODE FILE, NSET=NALL\nU\n*EL FILE\nS, E\n*END STEP\n")
+
+    CalculixDeckResult {
+        inp_text: inp.into_str_lossy(),
+        node_count: next_node_id - 1u64,
+        element_count: next_elem_id - 1u64,
+        bolt_pretension_sections: n_bolts_gen,
+    }
+}
+
+fn ccx_element_node_count(elem_type: str) -> Option<u64> {
+    if elem_type == "C3D4" { return Option<u64>.Some(4u64) }
+    if elem_type == "C3D10" { return Option<u64>.Some(10u64) }
+    if elem_type == "C3D6" { return Option<u64>.Some(6u64) }
+    if elem_type == "C3D15" { return Option<u64>.Some(15u64) }
+    if elem_type == "C3D8" || elem_type == "C3D8R" || elem_type == "C3D8I" { return Option<u64>.Some(8u64) }
+    if elem_type == "C3D20" || elem_type == "C3D20R" { return Option<u64>.Some(20u64) }
+    if elem_type == "B31" || elem_type == "T3D2" { return Option<u64>.Some(2u64) }
+    if elem_type == "B32" || elem_type == "T3D3" { return Option<u64>.Some(3u64) }
+    if elem_type == "SPRING1" { return Option<u64>.Some(1u64) }
+    Option<u64>.None
+}
+
+fn ccx_surface_face_valid_for_element(elem_type: str, face_label: str) -> bool {
+    if elem_type == "C3D4" || elem_type == "C3D10" {
+        return face_label == "S1" || face_label == "S2" || face_label == "S3" || face_label == "S4"
+    }
+    if elem_type == "C3D6" || elem_type == "C3D15" {
+        return face_label == "S1" || face_label == "S2" || face_label == "S3" || face_label == "S4" || face_label == "S5"
+    }
+    if elem_type == "C3D8" || elem_type == "C3D8R" || elem_type == "C3D8I" || elem_type == "C3D20" || elem_type == "C3D20R" {
+        return face_label == "S1" || face_label == "S2" || face_label == "S3" || face_label == "S4" || face_label == "S5" || face_label == "S6"
+    }
+    false
+}
+
+fn parse_ccx_kv(header: str, key: str) -> Option<str> {
+    let key_u = to_ascii_upper(key)
+    let parts = split_char(header, 44u8)
+    let i = 1u64
+    while i < parts.len() {
+        let part = parts[i]
+        match find_byte(part, 61u8) {
+            .Some(eq) => {
+                let k = to_ascii_upper(part[0u64..eq].trim())
+                if k == key_u {
+                    return Option<str>.Some(to_ascii_upper(part[(eq + 1u64)..part.len()].trim()))
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    Option<str>.None
+}
+
+enum CcxActiveCard {
+    None,
+    Node { nset: Option<str> },
+    Element { elem_type: str, elset: Option<str> },
+    Nset { name: str },
+    Elset { name: str },
+    Surface { name: str, is_node: bool },
+    Friction,
+    ContactPair { interaction: str, is_s2s: bool },
+    PreTension { line_no: u64 },
+    Boundary,
+    Equation { expected_terms: u64, collected: u64 },
+    Cload,
+    Dsload,
+    Other,
+}
+
+struct SolidBeamRef { line_no: u64, elset: str, mat: str }
+struct ContactPairCheck { line_no: u64, interaction: str, slave: str, master: str, is_s2s: bool }
+struct PretensionCheck { line_no: u64, surf: Option<str>, elem: Option<u64>, ctrl_nid: u64 }
+struct BoundaryEntry { line_no: u64, target: str, dof: u64 }
+@derive(std.Copy)
+struct EqDepDof { line_no: u64, nid: u64, dof: u64 }
+struct CloadTarget { line_no: u64, target: str }
+struct SurfaceInfo { is_node: bool, elems: Set<u64> }
+
+/// Strictly validates a CalculiX `.inp` input deck against real `ccx` solver rules.
+/// Returns an empty `Vec` when the deck passes all checks.
+pub fn validate_calculix_inp(deck: str) -> Vec<str> {
+    let errors: Vec<str> = Vec.new()
+    let nodes: Set<u64> = Set.new()
+    let elem_nodes: Set<u64> = Set.new()
+    let elements: Map<u64, str> = Map.new()
+    let nsets: Map<str, Set<u64>> = Map.new()
+    let elsets: Map<str, Set<u64>> = Map.new()
+    let materials: Set<str> = Set.new()
+    let interactions: Set<str> = Set.new()
+    let surfaces: Map<str, SurfaceInfo> = Map.new()
+
+    let solid_beam_refs: Vec<SolidBeamRef> = Vec.new()
+    let contact_pairs: Vec<ContactPairCheck> = Vec.new()
+    let pretension_checks: Vec<PretensionCheck> = Vec.new()
+    let boundary_entries: Vec<BoundaryEntry> = Vec.new()
+    let equation_dep_dofs: Vec<EqDepDof> = Vec.new()
+    let cload_targets: Vec<CloadTarget> = Vec.new()
+
+    let active = CcxActiveCard.None
+    let step_depth = 0u64
+    let total_steps = 0u64
+    let friction_lines_seen = 0u64
+    let in_friction = false
+    let has_boundary = false
+
+    let lines = split_lines(deck)
+    let li = 0u64
+    while li < lines.len() {
+        let line_no = li + 1u64
+        let trimmed = lines[li].trim()
+        li += 1u64
+        if trimmed.is_empty() || trimmed.starts_with("**") { continue }
+
+        if trimmed.starts_with("*") {
+            if in_friction && friction_lines_seen == 0u64 {
+                errors.push("Line ${line_no}: *FRICTION card had no data line before next keyword")
+            }
+            in_friction = false
+            friction_lines_seen = 0u64
+
+            let upper = to_ascii_upper(trimmed)
+            let kw = match find_byte(upper, 44u8) {
+                .Some(c) => upper[0u64..c].trim(),
+                .None => upper,
+            }
+
+            if kw == "*NODE" {
+                let nset = parse_ccx_kv(trimmed, "NSET")
+                match nset {
+                    .Some(ns) => {
+                        if !nsets.contains_str(ns) { let _ = nsets.insert(ns.clone(), Set.new()) }
+                    }
+                    .None => {}
+                }
+                active = CcxActiveCard.Node { nset: nset }
+            } else if kw == "*ELEMENT" {
+                let elem_type = parse_ccx_kv(trimmed, "TYPE") ?? ""
+                let elset = parse_ccx_kv(trimmed, "ELSET")
+                match elset {
+                    .Some(es) => {
+                        if !elsets.contains_str(es) { let _ = elsets.insert(es.clone(), Set.new()) }
+                    }
+                    .None => {}
+                }
+                if elem_type.is_empty() { errors.push("Line ${line_no}: *ELEMENT missing TYPE=") }
+                active = CcxActiveCard.Element { elem_type: elem_type, elset: elset }
+            } else if kw == "*NSET" {
+                let name = parse_ccx_kv(trimmed, "NSET") ?? ""
+                if name.is_empty() {
+                    errors.push("Line ${line_no}: *NSET missing NSET=")
+                } else if !nsets.contains_str(name) {
+                    let _ = nsets.insert(name.clone(), Set.new())
+                }
+                active = CcxActiveCard.Nset { name: name }
+            } else if kw == "*ELSET" {
+                let name = parse_ccx_kv(trimmed, "ELSET") ?? ""
+                if name.is_empty() {
+                    errors.push("Line ${line_no}: *ELSET missing ELSET=")
+                } else if !elsets.contains_str(name) {
+                    let _ = elsets.insert(name.clone(), Set.new())
+                }
+                active = CcxActiveCard.Elset { name: name }
+            } else if kw == "*MATERIAL" {
+                match parse_ccx_kv(trimmed, "NAME") {
+                    .Some(name) => { let _ = materials.insert(name) }
+                    .None => errors.push("Line ${line_no}: *MATERIAL missing NAME="),
+                }
+                active = CcxActiveCard.Other
+            } else if kw == "*SOLID SECTION" || kw == "*BEAM SECTION" {
+                let es = parse_ccx_kv(trimmed, "ELSET") ?? ""
+                let mat = parse_ccx_kv(trimmed, "MATERIAL") ?? ""
+                if es.is_empty() || mat.is_empty() {
+                    errors.push("Line ${line_no}: ${kw} requires both ELSET= and MATERIAL=")
+                } else {
+                    solid_beam_refs.push(SolidBeamRef { line_no: line_no, elset: es, mat: mat })
+                }
+                active = CcxActiveCard.Other
+            } else if kw == "*SURFACE" {
+                let name = parse_ccx_kv(trimmed, "NAME") ?? ""
+                let stype = parse_ccx_kv(trimmed, "TYPE") ?? "ELEMENT"
+                let is_node = stype == "NODE"
+                if name.is_empty() {
+                    errors.push("Line ${line_no}: *SURFACE missing NAME=")
+                } else if !surfaces.contains_str(name) {
+                    let _ = surfaces.insert(name.clone(), SurfaceInfo { is_node: is_node, elems: Set.new() })
+                }
+                active = CcxActiveCard.Surface { name: name, is_node: is_node }
+            } else if kw == "*SURFACE INTERACTION" {
+                match parse_ccx_kv(trimmed, "NAME") {
+                    .Some(name) => { let _ = interactions.insert(name) }
+                    .None => errors.push("Line ${line_no}: *SURFACE INTERACTION missing NAME="),
+                }
+                active = CcxActiveCard.Other
+            } else if kw == "*FRICTION" {
+                in_friction = true
+                friction_lines_seen = 0u64
+                active = CcxActiveCard.Friction
+            } else if kw == "*CONTACT PAIR" {
+                let interaction = parse_ccx_kv(trimmed, "INTERACTION") ?? ""
+                let ctype = parse_ccx_kv(trimmed, "TYPE") ?? ""
+                let is_s2s = ctype.contains("SURFACE TO SURFACE")
+                if interaction.is_empty() {
+                    errors.push("Line ${line_no}: *CONTACT PAIR missing INTERACTION=")
+                }
+                active = CcxActiveCard.ContactPair { interaction: interaction, is_s2s: is_s2s }
+            } else if kw == "*PRE-TENSION SECTION" {
+                let surf = parse_ccx_kv(trimmed, "SURFACE")
+                let elem = match parse_ccx_kv(trimmed, "ELEMENT") {
+                    .Some(es) => parse_u64_opt(es),
+                    .None => Option<u64>.None,
+                }
+                let ctrl = match parse_ccx_kv(trimmed, "NODE") {
+                    .Some(ns) => parse_u64_opt(ns),
+                    .None => Option<u64>.None,
+                }
+                match ctrl {
+                    .Some(cid) => {
+                        let has_target = match (surf, elem) { (.None, .None) => false, _ => true }
+                        if !has_target {
+                            errors.push("Line ${line_no}: *PRE-TENSION SECTION requires ELEMENT= or SURFACE=")
+                        } else {
+                            pretension_checks.push(PretensionCheck { line_no: line_no, surf: surf, elem: elem, ctrl_nid: cid })
+                        }
+                    }
+                    .None => errors.push("Line ${line_no}: *PRE-TENSION SECTION missing valid NODE="),
+                }
+                active = CcxActiveCard.PreTension { line_no: line_no }
+            } else if kw == "*BOUNDARY" {
+                has_boundary = true
+                active = CcxActiveCard.Boundary
+            } else if kw == "*EQUATION" {
+                active = CcxActiveCard.Equation { expected_terms: 0u64, collected: 0u64 }
+            } else if kw == "*CLOAD" {
+                active = CcxActiveCard.Cload
+            } else if kw == "*DSLOAD" {
+                active = CcxActiveCard.Dsload
+            } else if kw == "*STEP" {
+                if step_depth > 0u64 { errors.push("Line ${line_no}: nested *STEP without *END STEP") }
+                step_depth += 1u64
+                total_steps += 1u64
+                active = CcxActiveCard.Other
+            } else if kw == "*END STEP" {
+                if step_depth == 0u64 { errors.push("Line ${line_no}: *END STEP without matching *STEP") }
+                else { step_depth -= 1u64 }
+                active = CcxActiveCard.Other
+            } else {
+                active = CcxActiveCard.Other
+            }
+            continue
+        }
+
+        // Data line processing
+        match active {
+            CcxActiveCard.Node { nset } => {
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() < 4u64 {
+                    errors.push("Line ${line_no}: malformed *NODE line '${trimmed}'")
+                } else {
+                    match parse_u64_opt(parts[0]) {
+                        .Some(nid) => {
+                            if nid == 0u64 || nodes.contains(nid) {
+                                errors.push("Line ${line_no}: invalid or duplicate node ID ${nid}")
+                            } else {
+                                let _ = nodes.insert(nid)
+                                match nset {
+                                    .Some(ns) => {
+                                        let set_cur = nsets.lookup_str(ns) ?? Set.new()
+                                        let _ = set_cur.insert(nid)
+                                        let _ = nsets.insert(ns.clone(), set_cur)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            let ci = 1u64
+                            while ci < 4u64 {
+                                match parse_f64_opt(parts[ci]) {
+                                    .Some(v) => { if !v.is_finite() { errors.push("Line ${line_no}: non-finite node coordinate '${parts[ci]}'") } }
+                                    .None => errors.push("Line ${line_no}: non-finite node coordinate '${parts[ci]}'"),
+                                }
+                                ci += 1u64
+                            }
+                        }
+                        .None => errors.push("Line ${line_no}: invalid node ID '${parts[0]}'"),
+                    }
+                }
+            }
+            CcxActiveCard.Element { elem_type, elset } => {
+                let raw_parts = split_char(trimmed, 44u8)
+                let parts: Vec<str> = Vec.new()
+                for rp in raw_parts {
+                    let t = rp.trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+                match ccx_element_node_count(elem_type) {
+                    .None => errors.push("Line ${line_no}: unsupported or unknown *ELEMENT TYPE='${elem_type}'"),
+                    .Some(expected_nodes) => {
+                        if parts.len() < 1u64 + expected_nodes {
+                            errors.push("Line ${line_no}: *ELEMENT ${elem_type} expects ${expected_nodes} nodes")
+                        } else {
+                            match parse_u64_opt(parts[0]) {
+                                .Some(eid) => {
+                                    if eid == 0u64 || elements.contains(eid) {
+                                        errors.push("Line ${line_no}: invalid or duplicate element ID ${eid}")
+                                    } else {
+                                        let _ = elements.insert(eid, elem_type.clone())
+                                    }
+                                    match elset {
+                                        .Some(es) => {
+                                            let set_cur = elsets.lookup_str(es) ?? Set.new()
+                                            let _ = set_cur.insert(eid)
+                                            let _ = elsets.insert(es.clone(), set_cur)
+                                        }
+                                        .None => {}
+                                    }
+                                    let seen_local: Set<u64> = Set.new()
+                                    let pi = 1u64
+                                    while pi <= expected_nodes {
+                                        match parse_u64_opt(parts[pi]) {
+                                            .Some(nid) => {
+                                                if !nodes.contains(nid) {
+                                                    errors.push("Line ${line_no}: element ${eid} references undefined node '${parts[pi]}'")
+                                                } else {
+                                                    if seen_local.contains(nid) {
+                                                        errors.push("Line ${line_no}: element ${eid} repeats node ${nid}")
+                                                    } else {
+                                                        let _ = seen_local.insert(nid)
+                                                    }
+                                                    let _ = elem_nodes.insert(nid)
+                                                }
+                                            }
+                                            .None => errors.push("Line ${line_no}: element ${eid} references undefined node '${parts[pi]}'"),
+                                        }
+                                        pi += 1u64
+                                    }
+                                }
+                                .None => errors.push("Line ${line_no}: invalid element ID '${parts[0]}'"),
+                            }
+                        }
+                    }
+                }
+            }
+            CcxActiveCard.Nset { name } => {
+                let raw_parts = split_char(trimmed, 44u8)
+                let set_cur = nsets.lookup_str(name) ?? Set.new()
+                for rp in raw_parts {
+                    let tok = rp.trim()
+                    if tok.is_empty() { continue }
+                    match parse_u64_opt(tok) {
+                        .Some(nid) => {
+                            if !nodes.contains(nid) {
+                                errors.push("Line ${line_no}: *NSET '${name}' references undefined node ${nid}")
+                            } else {
+                                let _ = set_cur.insert(nid)
+                            }
+                        }
+                        .None => {
+                            let ref_u = to_ascii_upper(tok)
+                            match nsets.lookup_str(ref_u) {
+                                .Some(sub) => {
+                                    for sid in sub.items() { let _ = set_cur.insert(sid) }
+                                }
+                                .None => errors.push("Line ${line_no}: *NSET '${name}' references undefined member '${tok}'"),
+                            }
+                        }
+                    }
+                }
+                if !name.is_empty() { let _ = nsets.insert(name.clone(), set_cur) }
+            }
+            CcxActiveCard.Elset { name } => {
+                let raw_parts = split_char(trimmed, 44u8)
+                let set_cur = elsets.lookup_str(name) ?? Set.new()
+                for rp in raw_parts {
+                    let tok = rp.trim()
+                    if tok.is_empty() { continue }
+                    match parse_u64_opt(tok) {
+                        .Some(eid) => {
+                            if !elements.contains(eid) {
+                                errors.push("Line ${line_no}: *ELSET '${name}' references undefined element ${eid}")
+                            } else {
+                                let _ = set_cur.insert(eid)
+                            }
+                        }
+                        .None => {
+                            let ref_u = to_ascii_upper(tok)
+                            match elsets.lookup_str(ref_u) {
+                                .Some(sub) => {
+                                    for sid in sub.items() { let _ = set_cur.insert(sid) }
+                                }
+                                .None => errors.push("Line ${line_no}: *ELSET '${name}' references undefined elset '${tok}'"),
+                            }
+                        }
+                    }
+                }
+                if !name.is_empty() { let _ = elsets.insert(name.clone(), set_cur) }
+            }
+            CcxActiveCard.Surface { name, is_node } => {
+                if !is_node {
+                    let parts = split_char(trimmed, 44u8)
+                    if parts.len() != 2u64 {
+                        errors.push("Line ${line_no}: *SURFACE, TYPE=ELEMENT '${name}' expects '<elem_id>, <S1..Sn>'")
+                    } else {
+                        let flabel = to_ascii_upper(parts[1].trim())
+                        match parse_u64_opt(parts[0]) {
+                            .Some(eid) => {
+                                match elements.lookup(eid) {
+                                    .Some(etype) => {
+                                        if ccx_surface_face_valid_for_element(etype, flabel) {
+                                            let cur = surfaces.lookup_str(name) ?? SurfaceInfo { is_node: false, elems: Set.new() }
+                                            let _ = cur.elems.insert(eid)
+                                            let _ = surfaces.insert(name.clone(), cur)
+                                        } else {
+                                            errors.push("Line ${line_no}: invalid face label '${flabel}' for ${etype} element ${eid} in surface '${name}'")
+                                        }
+                                    }
+                                    .None => errors.push("Line ${line_no}: invalid or undefined element surface face '${trimmed}' in '${name}'"),
+                                }
+                            }
+                            .None => errors.push("Line ${line_no}: invalid or undefined element surface face '${trimmed}' in '${name}'"),
+                        }
+                    }
+                }
+            }
+            CcxActiveCard.Friction => {
+                friction_lines_seen += 1u64
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() < 2u64 {
+                    errors.push("Line ${line_no}: *FRICTION must supply 2 values (mu, stick_slope), found '${trimmed}'")
+                } else {
+                    match (parse_f64_opt(parts[0]), parse_f64_opt(parts[1])) {
+                        (.Some(mu), .Some(lam)) => {
+                            if !mu.is_finite() || mu < 0.0 || !lam.is_finite() || lam <= 0.0 {
+                                errors.push("Line ${line_no}: *FRICTION values invalid in '${trimmed}'")
+                            }
+                        }
+                        _ => errors.push("Line ${line_no}: *FRICTION values invalid in '${trimmed}'"),
+                    }
+                }
+            }
+            CcxActiveCard.ContactPair { interaction, is_s2s } => {
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() < 2u64 {
+                    errors.push("Line ${line_no}: *CONTACT PAIR requires 'SLAVE, MASTER'")
+                } else {
+                    contact_pairs.push(ContactPairCheck {
+                        line_no: line_no,
+                        interaction: interaction.clone(),
+                        slave: to_ascii_upper(parts[0].trim()),
+                        master: to_ascii_upper(parts[1].trim()),
+                        is_s2s: is_s2s,
+                    })
+                }
+            }
+            CcxActiveCard.PreTension { line_no: pt_line } => {
+                let parts = split_char(trimmed, 44u8)
+                let vals: Vec<f64> = Vec.new()
+                for p in parts {
+                    match parse_f64_opt(p) {
+                        .Some(v) => { if v.is_finite() { vals.push(v) } }
+                        .None => {}
+                    }
+                }
+                if vals.len() != 3u64 {
+                    errors.push("Line ${line_no}: *PRE-TENSION SECTION (from line ${pt_line}) requires 3D normal vector")
+                } else {
+                    let norm = (vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2]).sqrt()
+                    if norm < 1e-6 {
+                        errors.push("Line ${line_no}: *PRE-TENSION SECTION normal vector cannot be zero")
+                    }
+                }
+            }
+            CcxActiveCard.Boundary => {
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() >= 2u64 {
+                    let target = to_ascii_upper(parts[0].trim())
+                    let d1 = parse_u64_opt(parts[1]) ?? 1u64
+                    let d2 = if parts.len() >= 3u64 { parse_u64_opt(parts[2]) ?? d1 } else { d1 }
+                    let d = d1
+                    while d <= d2 {
+                        boundary_entries.push(BoundaryEntry { line_no: line_no, target: target.clone(), dof: d })
+                        d += 1u64
+                    }
+                }
+            }
+            CcxActiveCard.Equation { expected_terms, collected } => {
+                if expected_terms == 0u64 {
+                    match parse_u64_opt(trimmed) {
+                        .Some(n) => {
+                            if n >= 2u64 {
+                                active = CcxActiveCard.Equation { expected_terms: n, collected: 0u64 }
+                            } else {
+                                errors.push("Line ${line_no}: *EQUATION term count must be integer >= 2, got '${trimmed}'")
+                            }
+                        }
+                        .None => errors.push("Line ${line_no}: *EQUATION term count must be integer >= 2, got '${trimmed}'"),
+                    }
+                } else {
+                    let raw_parts = split_char(trimmed, 44u8)
+                    let parts: Vec<str> = Vec.new()
+                    for rp in raw_parts {
+                        let t = rp.trim()
+                        if !t.is_empty() { parts.push(t) }
+                    }
+                    if parts.len() % 3u64 != 0u64 {
+                        errors.push("Line ${line_no}: *EQUATION data line must have groups of 3 (node, dof, coeff)")
+                    } else {
+                        let n_chunks = parts.len() / 3u64
+                        let ti = 0u64
+                        while ti < n_chunks {
+                            let c0 = parts[3u64 * ti]
+                            let c1 = parts[3u64 * ti + 1u64]
+                            let c2 = parts[3u64 * ti + 2u64]
+                            match (parse_u64_opt(c0), parse_u64_opt(c1), parse_f64_opt(c2)) {
+                                (.Some(n), .Some(d), .Some(c)) => {
+                                    if nodes.contains(n) && d >= 1u64 && d <= 6u64 && c.is_finite() {
+                                        if collected == 0u64 && ti == 0u64 {
+                                            equation_dep_dofs.push(EqDepDof { line_no: line_no, nid: n, dof: d })
+                                        }
+                                    } else {
+                                        errors.push("Line ${line_no}: invalid *EQUATION term '${c0},${c1},${c2}'")
+                                    }
+                                }
+                                _ => errors.push("Line ${line_no}: invalid *EQUATION term '${c0},${c1},${c2}'"),
+                            }
+                            ti += 1u64
+                        }
+                        let next_coll = collected + n_chunks
+                        if next_coll >= expected_terms {
+                            active = CcxActiveCard.Equation { expected_terms: 0u64, collected: 0u64 }
+                        } else {
+                            active = CcxActiveCard.Equation { expected_terms: expected_terms, collected: next_coll }
+                        }
+                    }
+                }
+            }
+            CcxActiveCard.Cload => {
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() < 3u64 {
+                    errors.push("Line ${line_no}: malformed *CLOAD line '${trimmed}'")
+                } else {
+                    match parse_f64_opt(parts[2]) {
+                        .Some(v) => { if !v.is_finite() { errors.push("Line ${line_no}: *CLOAD has non-finite magnitude '${parts[2]}'") } }
+                        .None => errors.push("Line ${line_no}: *CLOAD has non-finite magnitude '${parts[2]}'"),
+                    }
+                    cload_targets.push(CloadTarget { line_no: line_no, target: to_ascii_upper(parts[0].trim()) })
+                }
+            }
+            CcxActiveCard.Dsload => {
+                let parts = split_char(trimmed, 44u8)
+                if parts.len() < 3u64 {
+                    errors.push("Line ${line_no}: malformed *DSLOAD line '${trimmed}'")
+                } else {
+                    let sname = to_ascii_upper(parts[0].trim())
+                    match surfaces.lookup_str(sname) {
+                        .Some(si) => {
+                            if si.is_node || si.elems.is_empty() {
+                                errors.push("Line ${line_no}: *DSLOAD surface '${sname}' must be a non-empty TYPE=ELEMENT surface")
+                            }
+                        }
+                        .None => errors.push("Line ${line_no}: *DSLOAD surface '${sname}' must be a non-empty TYPE=ELEMENT surface"),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if in_friction && friction_lines_seen == 0u64 { errors.push("*FRICTION card at end of file had no data line") }
+    if nodes.is_empty() { errors.push("Deck has zero *NODE definitions") }
+    if elements.is_empty() { errors.push("Deck has zero *ELEMENT definitions") }
+    if total_steps == 0u64 { errors.push("Deck has no *STEP block") }
+    if step_depth != 0u64 { errors.push("Unbalanced *STEP / *END STEP blocks") }
+    if !has_boundary { errors.push("Deck has no *BOUNDARY constraints") }
+
+    for r in solid_beam_refs {
+        if !elsets.contains_str(r.elset) {
+            errors.push("Line ${r.line_no}: section references undefined ELSET '${r.elset}'")
+        }
+        if !materials.contains(r.mat) {
+            errors.push("Line ${r.line_no}: section references undefined MATERIAL '${r.mat}'")
+        }
+    }
+
+    for cp in contact_pairs {
+        if !interactions.contains(cp.interaction) {
+            errors.push("Line ${cp.line_no}: *CONTACT PAIR references undefined INTERACTION '${cp.interaction}'")
+        }
+        if cp.slave == cp.master {
+            errors.push("Line ${cp.line_no}: *CONTACT PAIR slave and master are identical ('${cp.slave}')")
+        }
+        match surfaces.lookup_str(cp.master) {
+            .None => errors.push("Line ${cp.line_no}: *CONTACT PAIR master surface '${cp.master}' is undefined"),
+            .Some(ms) => {
+                if ms.is_node {
+                    errors.push("Line ${cp.line_no}: *CONTACT PAIR master surface '${cp.master}' MUST NOT be TYPE=NODE")
+                } else if ms.elems.is_empty() {
+                    errors.push("Line ${cp.line_no}: *CONTACT PAIR master surface '${cp.master}' has zero element faces")
+                }
+            }
+        }
+        match surfaces.lookup_str(cp.slave) {
+            .None => errors.push("Line ${cp.line_no}: *CONTACT PAIR slave surface '${cp.slave}' is undefined"),
+            .Some(ss) => {
+                if ss.is_node && cp.is_s2s {
+                    errors.push("Line ${cp.line_no}: SURFACE TO SURFACE *CONTACT PAIR slave '${cp.slave}' MUST NOT be TYPE=NODE")
+                } else if !ss.is_node && ss.elems.is_empty() {
+                    errors.push("Line ${cp.line_no}: *CONTACT PAIR slave surface '${cp.slave}' has zero element faces")
+                }
+            }
+        }
+        match (surfaces.lookup_str(cp.slave), surfaces.lookup_str(cp.master)) {
+            (.Some(ss), .Some(ms)) => {
+                if !ss.is_node && !ms.is_node {
+                    let shared = for e in ss.elems.items() {
+                        if ms.elems.contains(e) { break true }
+                    } else {
+                        false
+                    }
+                    if shared {
+                        errors.push("Line ${cp.line_no}: *CONTACT PAIR '${cp.slave}' and '${cp.master}' share elements (invalid self-contact)")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for pt in pretension_checks {
+        if !nodes.contains(pt.ctrl_nid) {
+            errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION control NODE=${pt.ctrl_nid} is undefined")
+        } else if elem_nodes.contains(pt.ctrl_nid) {
+            errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION control NODE=${pt.ctrl_nid} must not belong to any element")
+        }
+        match pt.surf {
+            .Some(sname) => {
+                match surfaces.lookup_str(sname) {
+                    .None => errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION SURFACE='${sname}' is undefined"),
+                    .Some(si) => {
+                        if si.is_node {
+                            errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION SURFACE='${sname}' MUST NOT be TYPE=NODE")
+                        } else if si.elems.is_empty() {
+                            errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION SURFACE='${sname}' has zero element faces")
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        match pt.elem {
+            .Some(eid) => {
+                match elements.lookup(eid) {
+                    .Some(et) => {
+                        if et != "B31" && et != "T3D2" {
+                            errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION ELEMENT=${eid} has type '${et}', expected 1D B31/T3D2")
+                        }
+                    }
+                    .None => errors.push("Line ${pt.line_no}: *PRE-TENSION SECTION ELEMENT=${eid} is undefined"),
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let constrained_node_dofs: Set<str> = Set.new()
+    for be in boundary_entries {
+        match parse_u64_opt(be.target) {
+            .Some(nid) => {
+                if !nodes.contains(nid) {
+                    errors.push("Line ${be.line_no}: *BOUNDARY references undefined node ${nid}")
+                } else {
+                    let _ = constrained_node_dofs.insert("${nid}:${be.dof}")
+                }
+            }
+            .None => {
+                match nsets.lookup_str(be.target) {
+                    .Some(members) => {
+                        for nid in members.items() { let _ = constrained_node_dofs.insert("${nid}:${be.dof}") }
+                    }
+                    .None => errors.push("Line ${be.line_no}: *BOUNDARY references undefined NSET '${be.target}'"),
+                }
+            }
+        }
+    }
+
+    let seen_eq_dep: Set<str> = Set.new()
+    for eqd in equation_dep_dofs {
+        let dk = "${eqd.nid}:${eqd.dof}"
+        if seen_eq_dep.contains(dk) {
+            errors.push("Line ${eqd.line_no}: duplicate *EQUATION dependent node ${eqd.nid} DOF ${eqd.dof}")
+        } else {
+            let _ = seen_eq_dep.insert(dk.clone())
+        }
+        if constrained_node_dofs.contains(dk) {
+            errors.push("Line ${eqd.line_no}: *EQUATION dependent node ${eqd.nid} DOF ${eqd.dof} conflicts with *BOUNDARY")
+        }
+    }
+
+    for ct in cload_targets {
+        match parse_u64_opt(ct.target) {
+            .Some(nid) => {
+                if !nodes.contains(nid) { errors.push("Line ${ct.line_no}: *CLOAD references undefined node ${nid}") }
+            }
+            .None => {
+                if !nsets.contains_str(ct.target) {
+                    errors.push("Line ${ct.line_no}: *CLOAD references undefined NSET '${ct.target}'")
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+// ============================================================================
+// 4. CalculiX ASCII .frd Results Parser (FORTRAN packed + whitespace)
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub struct CalculixFrdSummary {
+    pub node_count: u64,
+    pub element_count: u64,
+    pub max_displacement_mm: f64,
+    pub max_radial_tir_um: f64,
+    pub max_von_mises_mpa: f64,
+    pub max_contact_pressure_mpa: f64,
+    pub max_gap_opening_um: f64,
+}
+
+struct FrdDataLine {
+    node_id: u64,
+    vals: Vec<f64>,
+}
+
+fn parse_frd_data_line(line: str) -> Option<FrdDataLine> {
+    let ts = line.trim()
+    if !ts.starts_with("-1") { return Option<FrdDataLine>.None }
+    let rest = ts[2u64..ts.len()].clone()
+    let rb = std.bytes.of_str(rest)
+    let i = 0u64
+    while i < rb.len() && (rb[i] == 32u8 || rb[i] == 9u8) { i += 1u64 }
+    let id_start = i
+    while i < rb.len() && rb[i] >= 48u8 && rb[i] <= 57u8 { i += 1u64 }
+    if i == id_start { return Option<FrdDataLine>.None }
+    let node_id = match parse_u64_opt(rest[id_start..i].clone()) {
+        .Some(v) => v,
+        .None => return Option<FrdDataLine>.None,
+    }
+    let tail = rest[i..rb.len()].clone()
+    let tb = std.bytes.of_str(tail)
+    let vals: Vec<f64> = Vec.with_capacity(6u64)
+    let p = 0u64
+    while p < tb.len() {
+        while p < tb.len() && (tb[p] == 32u8 || tb[p] == 9u8) { p += 1u64 }
+        if p >= tb.len() { break }
+        let start = p
+        if tb[p] == 43u8 || tb[p] == 45u8 { p += 1u64 }
+        let has_digit = false
+        while p < tb.len() && tb[p] >= 48u8 && tb[p] <= 57u8 { has_digit = true; p += 1u64 }
+        if p < tb.len() && tb[p] == 46u8 {
+            p += 1u64
+            while p < tb.len() && tb[p] >= 48u8 && tb[p] <= 57u8 { has_digit = true; p += 1u64 }
+        }
+        if !has_digit { p += 1u64; continue }
+        if p < tb.len() && (tb[p] == 101u8 || tb[p] == 69u8 || tb[p] == 100u8 || tb[p] == 68u8) {
+            let exp_mark = p
+            p += 1u64
+            if p < tb.len() && (tb[p] == 43u8 || tb[p] == 45u8) { p += 1u64 }
+            let exp_digits_start = p
+            while p < tb.len() && tb[p] >= 48u8 && tb[p] <= 57u8 { p += 1u64 }
+            if p == exp_digits_start { p = exp_mark }
+        }
+        let tok_raw = tail[start..p].clone()
+        let tb2 = std.bytes.of_str(tok_raw)
+        let tok_buf = std.bytes.Bytes.with_capacity(tb2.len())
+        let ti = 0u64
+        while ti < tb2.len() {
+            let c = tb2[ti]
+            if c == 68u8 || c == 100u8 { tok_buf.push_byte(101u8) } else { tok_buf.push_byte(c) }
+            ti += 1u64
+        }
+        match parse_f64_opt(tok_buf.into_str_lossy()) {
+            .Some(v) => vals.push(v),
+            .None => {}
+        }
+    }
+    Option<FrdDataLine>.Some(FrdDataLine { node_id: node_id, vals: vals })
+}
+
+@derive(std.Copy)
+struct StepDispEntry {
+    nid: u64,
+    u: [f64; 3],
+}
+
+fn flush_frd_disp_step(
+    mut step_disps: Vec<StepDispEntry>,
+    node_coords: Map<u64, [f64; 3]>,
+    mut max_tir_um: f64,
+) {
+    if step_disps.is_empty() { return }
+    let cx = 0.0f64
+    let cz = 0.0f64
+    let n_keys = node_coords.keys()
+    if !n_keys.is_empty() {
+        let sx = 0.0f64
+        let sz = 0.0f64
+        for k in n_keys {
+            let p = node_coords.lookup(k) ?? [0.0, 0.0, 0.0]
+            sx += p[0]
+            sz += p[2]
+        }
+        cx = sx / n_keys.len().to_f64()
+        cz = sz / n_keys.len().to_f64()
+    }
+    let min_ur = INF
+    let max_ur = -INF
+    for entry in step_disps {
+        let ur = match node_coords.lookup(entry.nid) {
+            .Some(p) => {
+                let rx = p[0] - cx
+                let rz = p[2] - cz
+                let r = hypot2(rx, rz)
+                if r > 1e-6 { (entry.u[0] * rx + entry.u[2] * rz) / r } else { hypot2(entry.u[0], entry.u[2]) }
+            }
+            .None => hypot2(entry.u[0], entry.u[2]),
+        }
+        if ur.is_finite() {
+            if ur < min_ur { min_ur = ur }
+            if ur > max_ur { max_ur = ur }
+        }
+    }
+    if min_ur < INF * 0.5 && max_ur > -INF * 0.5 {
+        let tir_um = max_f64(max_ur - min_ur, 0.0) * 1000.0
+        if tir_um > max_tir_um { max_tir_um = tir_um }
+    }
+    step_disps = Vec.new()
+}
+
+@derive(std.Copy, std.Eq)
+enum FrdBlock {
+    None,
+    Nodes,
+    Elements,
+    Disp,
+    Stress,
+    Contact,
+}
+
+/// Parses a CalculiX ASCII `.frd` output file (including packed touching FORTRAN negative numbers).
+pub fn parse_calculix_frd(frd_text: str) -> CalculixFrdSummary {
+    let block = FrdBlock.None
+    let node_coords: Map<u64, [f64; 3]> = Map.new()
+    let element_count = 0u64
+    let max_disp_mm = 0.0f64
+    let max_tir_um = 0.0f64
+    let max_vm_mpa = 0.0f64
+    let max_cpress_mpa = 0.0f64
+    let max_copen_um = 0.0f64
+    let step_disps: Vec<StepDispEntry> = Vec.new()
+
+    let lines = split_lines(frd_text)
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("-3") {
+            if block == FrdBlock.Disp { flush_frd_disp_step(mut step_disps, node_coords, mut max_tir_um) }
+            block = FrdBlock.None
+            continue
+        }
+        if trimmed.starts_with("2C") { block = FrdBlock.Nodes; continue }
+        if trimmed.starts_with("3C") { block = FrdBlock.Elements; continue }
+        if trimmed.starts_with("-4") {
+            if block == FrdBlock.Disp { flush_frd_disp_step(mut step_disps, node_coords, mut max_tir_um) }
+            let up = to_ascii_upper(trimmed)
+            if up.contains("DISP") { block = FrdBlock.Disp }
+            else if up.contains("STRESS") { block = FrdBlock.Stress }
+            else if up.contains("CONTACT") { block = FrdBlock.Contact }
+            else { block = FrdBlock.None }
+            continue
+        }
+        if !trimmed.starts_with("-1") { continue }
+
+        match block {
+            FrdBlock.Nodes => {
+                match parse_frd_data_line(line) {
+                    .Some(dl) => {
+                        if dl.vals.len() >= 3u64 {
+                            let _ = node_coords.insert(dl.node_id, [dl.vals[0], dl.vals[1], dl.vals[2]])
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            FrdBlock.Elements => { element_count += 1u64 }
+            FrdBlock.Disp => {
+                match parse_frd_data_line(line) {
+                    .Some(dl) => {
+                        if dl.vals.len() >= 3u64 {
+                            let mag = (dl.vals[0] * dl.vals[0] + dl.vals[1] * dl.vals[1] + dl.vals[2] * dl.vals[2]).sqrt()
+                            if mag.is_finite() && mag > max_disp_mm { max_disp_mm = mag }
+                            step_disps.push(StepDispEntry { nid: dl.node_id, u: [dl.vals[0], dl.vals[1], dl.vals[2]] })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            FrdBlock.Stress => {
+                match parse_frd_data_line(line) {
+                    .Some(dl) => {
+                        if dl.vals.len() >= 6u64 {
+                            let sxx = dl.vals[0]; let syy = dl.vals[1]; let szz = dl.vals[2]
+                            let sxy = dl.vals[3]; let syz = dl.vals[4]; let szx = dl.vals[5]
+                            let d01 = sxx - syy; let d12 = syy - szz; let d20 = szz - sxx
+                            let vm = (0.5 * (d01 * d01 + d12 * d12 + d20 * d20 + 6.0 * (sxy * sxy + syz * syz + szx * szx))).sqrt()
+                            if vm.is_finite() && vm > max_vm_mpa { max_vm_mpa = vm }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            FrdBlock.Contact => {
+                match parse_frd_data_line(line) {
+                    .Some(dl) => {
+                        if !dl.vals.is_empty() {
+                            let copen_um = max_f64(dl.vals[0], 0.0) * 1000.0
+                            if copen_um.is_finite() && copen_um > max_copen_um { max_copen_um = copen_um }
+                        }
+                        if dl.vals.len() >= 4u64 {
+                            let cpress = max_f64(dl.vals[3], 0.0)
+                            if cpress.is_finite() && cpress > max_cpress_mpa { max_cpress_mpa = cpress }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            FrdBlock.None => {}
+        }
+    }
+
+    if block == FrdBlock.Disp { flush_frd_disp_step(mut step_disps, node_coords, mut max_tir_um) }
+
+    CalculixFrdSummary {
+        node_count: node_coords.len(),
+        element_count: element_count,
+        max_displacement_mm: max_disp_mm,
+        max_radial_tir_um: max_tir_um,
+        max_von_mises_mpa: max_vm_mpa,
+        max_contact_pressure_mpa: max_cpress_mpa,
+        max_gap_opening_um: max_copen_um,
+    }
+}

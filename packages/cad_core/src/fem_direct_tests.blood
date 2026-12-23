@@ -1,0 +1,475 @@
+namespace cad_core.fem_direct_tests
+
+// Exhaustive numerical verification tests for `cad_core.fem_direct` mirroring all tests in
+// Rust `crates/hainbuch-core/src/fem_direct.rs` (NAFEMS FV32-style H8 SRI slender cantilever
+// static + Shift-and-Invert modal, RBE3 remote torque & overturning moment equilibrium,
+// PDF 1.4 Nachweis report, 6x6 Gram-matrix rigid-body stability, Tet4 quality & ZZ error).
+
+struct CantileverAssembly {
+    k: cad_core.fem_direct.SparseSymCsc,
+    red_mass: Vec<f64>,
+    free_dofs: Vec<u64>,
+    tip_nodes: Vec<u64>,
+}
+
+fn eval_hex8_b(dx: f64, dy: f64, dz: f64, xi: f64, eta: f64, zeta: f64) -> [[f64; 24]; 6] {
+    let corners: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ]
+    let b: [[f64; 24]; 6] = [[0.0; 24]; 6]
+    let a = 0u64
+    while a < 8u64 {
+        let cx = corners[a][0]
+        let cy = corners[a][1]
+        let cz = corners[a][2]
+        let dnx = 0.125 * cx * (1.0 + cy * eta) * (1.0 + cz * zeta) * (2.0 / dx)
+        let dny = 0.125 * (1.0 + cx * xi) * cy * (1.0 + cz * zeta) * (2.0 / dy)
+        let dnz = 0.125 * (1.0 + cx * xi) * (1.0 + cy * eta) * cz * (2.0 / dz)
+        let col = 3u64 * a
+        b[0][col] = dnx
+        b[1][col + 1u64] = dny
+        b[2][col + 2u64] = dnz
+        b[3][col] = dny
+        b[3][col + 1u64] = dnx
+        b[4][col + 1u64] = dnz
+        b[4][col + 2u64] = dny
+        b[5][col] = dnz
+        b[5][col + 2u64] = dnx
+        a += 1u64
+    }
+    b
+}
+
+fn assemble_hex8_cantilever(
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    e_mpa: f64,
+    nu: f64,
+    rho_tonne_per_mm3: f64,
+) -> CantileverAssembly {
+    let n_nodes = (nx + 1u64) * (ny + 1u64) * (nz + 1u64)
+    let c0 = e_mpa / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let dmat: [[f64; 6]; 6] = [[0.0; 6]; 6]
+    let di = 0u64
+    while di < 3u64 {
+        let dj = 0u64
+        while dj < 3u64 {
+            dmat[di][dj] = if di == dj { c0 * (1.0 - nu) } else { c0 * nu }
+            dj += 1u64
+        }
+        di += 1u64
+    }
+    let g = e_mpa / (2.0 * (1.0 + nu))
+    dmat[3][3] = g
+    dmat[4][4] = g
+    dmat[5][5] = g
+
+    let dx = lx / nx.to_f64()
+    let dy = ly / ny.to_f64()
+    let dz = lz / nz.to_f64()
+    let g_pt = 1.0 / 3.0f64.sqrt()
+    let gp: [f64; 2] = [-g_pt, g_pt]
+
+    let ke: [[f64; 24]; 24] = [[0.0; 24]; 24]
+    let det_j = 0.125 * dx * dy * dz
+    for xi in gp {
+        for eta in gp {
+            for zeta in gp {
+                let b = eval_hex8_b(dx, dy, dz, xi, eta, zeta)
+                let i = 0u64
+                while i < 24u64 {
+                    let db: [f64; 3] = [0.0; 3]
+                    let r = 0u64
+                    while r < 3u64 {
+                        let s = 0u64
+                        while s < 3u64 {
+                            db[r] += dmat[r][s] * b[s][i]
+                            s += 1u64
+                        }
+                        r += 1u64
+                    }
+                    let j = i
+                    while j < 24u64 {
+                        let val = b[0][j] * db[0] + b[1][j] * db[1] + b[2][j] * db[2]
+                        ke[i][j] += det_j * val
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    let b0 = eval_hex8_b(dx, dy, dz, 0.0, 0.0, 0.0)
+    let vol = dx * dy * dz
+    let si = 0u64
+    while si < 24u64 {
+        let sj = si
+        while sj < 24u64 {
+            let val = dmat[3][3] * b0[3][si] * b0[3][sj]
+                + dmat[4][4] * b0[4][si] * b0[4][sj]
+                + dmat[5][5] * b0[5][si] * b0[5][sj]
+            ke[si][sj] += vol * val
+            sj += 1u64
+        }
+        si += 1u64
+    }
+    let sym_i = 0u64
+    while sym_i < 24u64 {
+        let sym_j = 0u64
+        while sym_j < sym_i {
+            ke[sym_i][sym_j] = ke[sym_j][sym_i]
+            sym_j += 1u64
+        }
+        sym_i += 1u64
+    }
+
+    let ndof = 3u64 * n_nodes
+    let triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.new()
+    let mass_diag: Vec<f64> = Vec.with_capacity(ndof)
+    let mi = 0u64
+    while mi < ndof { mass_diag.push(0.0); mi += 1u64 }
+    let elem_mass = rho_tonne_per_mm3 * dx * dy * dz
+
+    let ny1 = ny + 1u64
+    let nz1 = nz + 1u64
+    let ix = 0u64
+    while ix < nx {
+        let iy = 0u64
+        while iy < ny {
+            let iz = 0u64
+            while iz < nz {
+                let en: [u64; 8] = [
+                    (ix * ny1 + iy) * nz1 + iz,
+                    ((ix + 1u64) * ny1 + iy) * nz1 + iz,
+                    ((ix + 1u64) * ny1 + (iy + 1u64)) * nz1 + iz,
+                    (ix * ny1 + (iy + 1u64)) * nz1 + iz,
+                    (ix * ny1 + iy) * nz1 + (iz + 1u64),
+                    ((ix + 1u64) * ny1 + iy) * nz1 + (iz + 1u64),
+                    ((ix + 1u64) * ny1 + (iy + 1u64)) * nz1 + (iz + 1u64),
+                    (ix * ny1 + (iy + 1u64)) * nz1 + (iz + 1u64),
+                ]
+                let a = 0u64
+                while a < 8u64 {
+                    let d = 0u64
+                    while d < 3u64 {
+                        mass_diag[3u64 * en[a] + d] += elem_mass / 8.0
+                        d += 1u64
+                    }
+                    let b = a
+                    while b < 8u64 {
+                        let da = 0u64
+                        while da < 3u64 {
+                            let row = 3u64 * en[a] + da
+                            let db = 0u64
+                            while db < 3u64 {
+                                if !(a == b && db < da) {
+                                    let col = 3u64 * en[b] + db
+                                    let v = ke[3u64 * a + da][3u64 * b + db]
+                                    if v.abs() > 1e-18 {
+                                        triplets.push(cad_core.fem_direct.SparseTriplet {
+                                            row: row,
+                                            col: col,
+                                            val: v,
+                                        })
+                                    }
+                                }
+                                db += 1u64
+                            }
+                            da += 1u64
+                        }
+                        b += 1u64
+                    }
+                    a += 1u64
+                }
+                iz += 1u64
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+
+    let is_fixed: Vec<bool> = Vec.with_capacity(ndof)
+    let fi = 0u64
+    while fi < ndof { is_fixed.push(false); fi += 1u64 }
+    let tip_nodes: Vec<u64> = Vec.new()
+    let fy = 0u64
+    while fy <= ny {
+        let fz = 0u64
+        while fz <= nz {
+            let fnid = (0u64 * ny1 + fy) * nz1 + fz
+            is_fixed[3u64 * fnid] = true
+            is_fixed[3u64 * fnid + 1u64] = true
+            is_fixed[3u64 * fnid + 2u64] = true
+            tip_nodes.push((nx * ny1 + fy) * nz1 + fz)
+            fz += 1u64
+        }
+        fy += 1u64
+    }
+
+    let none_idx = 18446744073709551615u64
+    let free_map: Vec<u64> = Vec.with_capacity(ndof)
+    let free_dofs: Vec<u64> = Vec.new()
+    let red_mass: Vec<f64> = Vec.new()
+    let gi = 0u64
+    while gi < ndof {
+        if !is_fixed[gi] {
+            free_map.push(free_dofs.len())
+            free_dofs.push(gi)
+            red_mass.push(mass_diag[gi])
+        } else {
+            free_map.push(none_idx)
+        }
+        gi += 1u64
+    }
+    let red_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.new()
+    for t in triplets {
+        let fr = free_map[t.row]
+        let fc = free_map[t.col]
+        if fr != none_idx && fc != none_idx {
+            red_triplets.push(cad_core.fem_direct.SparseTriplet { row: fr, col: fc, val: t.val })
+        }
+    }
+    let k_csc = cad_core.fem_direct.SparseSymCsc.from_triplets(free_dofs.len(), red_triplets.view_of())
+    CantileverAssembly {
+        k: k_csc,
+        red_mass: red_mass,
+        free_dofs: free_dofs,
+        tip_nodes: tip_nodes,
+    }
+}
+
+test "sparse_ldlt_slender_cantilever_exact_and_nafems_modal_benchmark" {
+    let lx = 200.0
+    let ly = 10.0
+    let lz = 10.0
+    let e = 210_000.0
+    let nu = 0.0
+    let rho = 7.85e-9
+    let asm = assemble_hex8_cantilever(20u64, 2u64, 2u64, lx, ly, lz, e, nu, rho)
+
+    let rhs: Vec<f64> = Vec.with_capacity(asm.free_dofs.len())
+    let ri = 0u64
+    while ri < asm.free_dofs.len() { rhs.push(0.0); ri += 1u64 }
+
+    let total_force = -100.0
+    let f_per = total_force / asm.tip_nodes.len().to_f64()
+    for tn in asm.tip_nodes {
+        let target = 3u64 * tn + 1u64
+        let pos = 0u64
+        while pos < asm.free_dofs.len() {
+            if asm.free_dofs[pos] == target {
+                rhs[pos] += f_per
+                break
+            }
+            pos += 1u64
+        }
+    }
+
+    let sol = cad_core.fem_direct.solve_sparse_ldlt_spd(asm.k, rhs.view_of())?
+    assert sol.rel_res < 1e-10
+    assert sol.nnz_l > 0u64
+
+    let i_yy = lz * ly * ly * ly / 12.0
+    let analytical_delta = total_force.abs() * lx * lx * lx / (3.0 * e * i_yy)
+    let tip_y_sum = 0.0f64
+    for tn in asm.tip_nodes {
+        let target = 3u64 * tn + 1u64
+        let pos = 0u64
+        while pos < asm.free_dofs.len() {
+            if asm.free_dofs[pos] == target {
+                tip_y_sum += sol.u[pos].abs()
+                break
+            }
+            pos += 1u64
+        }
+    }
+    let fem_delta = tip_y_sum / asm.tip_nodes.len().to_f64()
+    let rel_err = (fem_delta - analytical_delta).abs() / analytical_delta
+    assert rel_err < 0.08
+
+    // NAFEMS FV32-style Shift-and-Invert Lanczos Modal fundamental frequency
+    let area = ly * lz
+    let exact_f1 = (1.875104 * 1.875104 / (2.0 * std.f64.PI * lx * lx)) * (e * i_yy / (rho * area)).sqrt()
+    let modes = cad_core.fem_direct.solve_modal_shift_invert_ldlt(asm.k, asm.red_mass.view_of(), 3u64)?
+    assert modes.len() == 3u64
+    let f1_err = (modes[0u64].freq_hz - exact_f1).abs() / exact_f1
+    assert f1_err < 0.06
+}
+
+test "rbe3_remote_torque_overturning_equilibrium_and_pdf_nachweis_guards" {
+    // Asymmetric cloud + 150 mm remote lever arm along +Z
+    let asym_nodes: [[f64; 3]; 5] = [
+        [10.0, 0.0, 0.0],
+        [14.0, 3.0, 0.0],
+        [12.0, -2.0, 0.0],
+        [-4.0, 8.0, 0.0],
+        [-3.0, -6.0, 0.0],
+    ]
+    let idxs: [u64; 5] = [0u64, 1u64, 2u64, 3u64, 4u64]
+    let origin: [f64; 3] = [0.0, 0.0, 150.0]
+    let rload = cad_core.fem_direct.RemoteTorqueLoad {
+        face_id: 1u32,
+        axis_origin: origin,
+        axis_dir: [0.0, 0.0, 1.0],
+        torque_nm: 25.0,
+        force_n: [100.0, -40.0, 50.0],
+    }
+    let rhs: [f64; 15] = [0.0; 15]
+    cad_core.fem_direct.assemble_remote_torque_nodal_forces(rload, asym_nodes, idxs, mut rhs)
+
+    let sf0 = 0.0f64
+    let sf1 = 0.0f64
+    let sf2 = 0.0f64
+    let sm0 = 0.0f64
+    let sm1 = 0.0f64
+    let sm2 = 0.0f64
+    let i = 0u64
+    while i < 5u64 {
+        let fx = rhs[3u64 * i]
+        let fy = rhs[3u64 * i + 1u64]
+        let fz = rhs[3u64 * i + 2u64]
+        let rx = asym_nodes[i][0] - origin[0]
+        let ry = asym_nodes[i][1] - origin[1]
+        let rz = asym_nodes[i][2] - origin[2]
+        sf0 += fx
+        sf1 += fy
+        sf2 += fz
+        sm0 += ry * fz - rz * fy
+        sm1 += rz * fx - rx * fz
+        sm2 += rx * fy - ry * fx
+        i += 1u64
+    }
+    assert (sf0 - 100.0).abs() < 1e-8 && (sf1 + 40.0).abs() < 1e-8 && (sf2 - 50.0).abs() < 1e-8
+    assert sm0.abs() < 1e-6 && sm1.abs() < 1e-6 && (sm2 - 25_000.0).abs() < 1e-5
+
+    // Valid Nachweis report generates BESTANDEN + %PDF-1.4 header
+    let rep_ok = cad_core.fem_direct.generate_fem_nachweis_report(
+        cad_core.fem_direct.FemNachweisInput {
+            part_name: "Spannflansch_DN110",
+            material_name: "42CrMo4",
+            yield_mpa: 650.0,
+            max_von_mises_mpa: 185.0,
+            max_displacement_mm: 0.042,
+            solver_label: "Sparse LDL^T (RCM)",
+            quality: Option<cad_core.fem_direct.FemQualityReport>.None,
+        }
+    )
+    assert rep_ok.markdown.contains("BESTANDEN")
+    assert rep_ok.pdf_bytes.len() > 200u64
+    assert rep_ok.pdf_bytes[0u64] == 37u8 && rep_ok.pdf_bytes[1u64] == 80u8
+        && rep_ok.pdf_bytes[2u64] == 68u8 && rep_ok.pdf_bytes[3u64] == 70u8
+
+    // Invalid NaN / 0 MPa Nachweis MUST NEVER pass
+    let rep_bad = cad_core.fem_direct.generate_fem_nachweis_report(
+        cad_core.fem_direct.FemNachweisInput {
+            part_name: "DefektTest",
+            material_name: "42CrMo4",
+            yield_mpa: 650.0,
+            max_von_mises_mpa: 0.0,
+            max_displacement_mm: 0.0,
+            solver_label: "LDL^T",
+            quality: Option<cad_core.fem_direct.FemQualityReport>.None,
+        }
+    )
+    assert rep_bad.markdown.contains("NICHT BESTANDEN / UNGUELTIG")
+}
+
+test "fem_direct_nan_rejection_zero_mass_modal_tet4_quality_and_rigid_body_gram" {
+    let k2 = cad_core.fem_direct.SparseSymCsc.from_triplets(
+        2u64,
+        [
+            cad_core.fem_direct.SparseTriplet { row: 0u64, col: 0u64, val: 4.0 },
+            cad_core.fem_direct.SparseTriplet { row: 0u64, col: 1u64, val: -1.0 },
+            cad_core.fem_direct.SparseTriplet { row: 1u64, col: 1u64, val: 3.0 },
+        ],
+    )
+    let nan_rej = try {
+        let _ = cad_core.fem_direct.solve_sparse_ldlt(k2, [std.f64.NAN, 1.0])?
+        false
+    } catch {
+        cad_core.fem_direct.FemDirectError { .. } => true,
+    }
+    assert nan_rej
+
+    // Zero-mass Dirichlet DOFs must emit ZERO 0.0 Hz ghost modes
+    let k_dir = cad_core.fem_direct.SparseSymCsc.from_triplets(
+        6u64,
+        [
+            cad_core.fem_direct.SparseTriplet { row: 0u64, col: 0u64, val: 1.0 },
+            cad_core.fem_direct.SparseTriplet { row: 1u64, col: 1u64, val: 1.0 },
+            cad_core.fem_direct.SparseTriplet { row: 2u64, col: 2u64, val: 1.0 },
+            cad_core.fem_direct.SparseTriplet { row: 3u64, col: 3u64, val: 4000.0 },
+            cad_core.fem_direct.SparseTriplet { row: 3u64, col: 4u64, val: -500.0 },
+            cad_core.fem_direct.SparseTriplet { row: 4u64, col: 4u64, val: 9000.0 },
+            cad_core.fem_direct.SparseTriplet { row: 5u64, col: 5u64, val: 16000.0 },
+        ],
+    )
+    let modes = cad_core.fem_direct.solve_modal_shift_invert_ldlt(
+        k_dir,
+        [0.0, 0.0, 0.0, 1.0e-3, 1.0e-3, 1.0e-3],
+        6u64,
+    )?
+    assert modes.len() == 3u64
+    for md in modes {
+        assert md.freq_hz > 10.0
+        assert md.shape[0u64].abs() < 1e-12 && md.shape[1u64].abs() < 1e-12 && md.shape[2u64].abs() < 1e-12
+    }
+
+    // Tet4 quality: equilateral > 0.95, inverted < -0.95, OOB safe
+    let tet_nodes: [[f64; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.5, 0.8660254, 0.0],
+        [0.5, 0.2886751, 0.8164966],
+    ]
+    let q_pos = cad_core.fem_direct.compute_tet4_quality_and_zz_error(
+        tet_nodes,
+        [[0u64, 1u64, 2u64, 3u64]],
+        [100.0],
+    )
+    assert q_pos.min_scaled_jacobian > 0.95 && q_pos.degenerate_elements == 0u64 && q_pos.inverted_elements == 0u64
+
+    let q_inv = cad_core.fem_direct.compute_tet4_quality_and_zz_error(
+        tet_nodes,
+        [[0u64, 2u64, 1u64, 3u64]],
+        [100.0],
+    )
+    assert q_inv.min_scaled_jacobian < -0.95 && q_inv.inverted_elements == 1u64 && q_inv.degenerate_elements == 1u64
+
+    let q_oob = cad_core.fem_direct.compute_tet4_quality_and_zz_error(
+        tet_nodes,
+        [[0u64, 1u64, 2u64, 99u64]],
+        [100.0],
+    )
+    assert q_oob.degenerate_elements == 1u64
+
+    // 6x6 Gram matrix rigid-body verification:
+    // Fixing ONLY 2 nodes (6 DOFs along X-axis -> free rotation Rx!) MUST be rejected!
+    let col_fixed: Set<u64> = Set.new()
+    let d = 0u64
+    while d < 6u64 { let _ = col_fixed.insert(d); d += 1u64 }
+    let col_rej = try {
+        cad_core.fem_direct.verify_rigid_body_constraints(tet_nodes, col_fixed, [[0u64, 1u64, 2u64, 3u64]])?
+        false
+    } catch {
+        cad_core.fem_direct.FemDirectError { .. } => true,
+    }
+    assert col_rej
+
+    // Fixing 3 non-collinear nodes (nodes 0, 1, 2 -> 9 DOFs) MUST pass!
+    let stable_fixed: Set<u64> = Set.new()
+    let s = 0u64
+    while s < 9u64 { let _ = stable_fixed.insert(s); s += 1u64 }
+    cad_core.fem_direct.verify_rigid_body_constraints(tet_nodes, stable_fixed, [[0u64, 1u64, 2u64, 3u64]])?
+}

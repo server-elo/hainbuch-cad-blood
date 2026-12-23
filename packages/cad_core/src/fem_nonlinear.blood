@@ -1,0 +1,1841 @@
+namespace cad_core.fem_nonlinear
+
+// Nonlinear & Multi-Body Contact 3D Tet4 FEM Solvers for Hainbuch CAD:
+// 1. J2 von Mises Elastoplasticity (Simo-Hughes radial-return mapping, consistent algorithmic
+//    tangent D_alg, incremental Newton-Raphson with Direct Sparse LDL^T).
+// 2. Multi-Body Assembly Contact FEM (exterior-surface node pairing, Bonded, Signorini
+//    FrictionlessCompressionOnly, Coulomb stick/slip FrictionalCompressionOnly, bolt pretension).
+// 3. Geometric Nonlinearity (NLGEOM) — Total-Lagrangian Green-Lagrange strain, 2nd Piola-Kirchhoff
+//    stress, Cauchy stress recovery, K_T = K_mat + K_geo, det(F) > 1e-4 backtracking & sub-stepping.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/fem_nonlinear.rs`).
+
+@derive(std.Eq, std.Json)
+pub struct FemNonlinearError {
+    pub message: str,
+}
+
+@derive(std.Copy, std.Json)
+pub struct LoadDispPoint {
+    pub load_factor: f64,
+    pub max_displacement_mm: f64,
+}
+
+fn fill_f64(n: u64, val: f64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { v.push(val); i += 1u64 }
+    v
+}
+
+fn fill_bool(n: u64, val: bool) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { v.push(val); i += 1u64 }
+    v
+}
+
+// ============================================================================
+// 1. NONLINEAR ELASTOPLASTIC FEM (J2 VON MISES RADIAL-RETURN + NEWTON-RAPHSON)
+// ============================================================================
+
+pub struct ElastoplasticInput {
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub tangent_modulus_mpa: f64,
+    pub fixed_nodes: Vec<u64>,
+    pub fixed_dofs: Vec<cad_core.fem_physics.FixedDof>,
+    pub nodal_forces_n: Vec<cad_core.fem_physics.NodalForce>,
+    pub num_load_steps: u64,
+}
+
+pub struct ElastoplasticResult {
+    pub displacements_mm: Vec<[f64; 3]>,
+    pub max_displacement_mm: f64,
+    pub element_von_mises_mpa: Vec<f64>,
+    pub element_equiv_plastic_strain: Vec<f64>,
+    pub max_von_mises_mpa: f64,
+    pub max_equiv_plastic_strain: f64,
+    pub yielded_element_count: u64,
+    pub total_element_count: u64,
+    pub converged: bool,
+    pub total_newton_iterations: u64,
+    pub load_disp_curve: Vec<LoadDispPoint>,
+    pub dof_count: u64,
+}
+
+struct J2ReturnState {
+    sig: [f64; 6],
+    eps_p: [f64; 6],
+    eq_p: f64,
+    vm: f64,
+    d_alg: [[f64; 6]; 6],
+}
+
+fn j2_radial_return(
+    eps_total: [f64; 6],
+    eps_p_prev: [f64; 6],
+    eq_p_prev: f64,
+    d_el: [[f64; 6]; 6],
+    k_bulk: f64,
+    g_shear: f64,
+    sigma_y0: f64,
+    h_hard: f64,
+) -> J2ReturnState {
+    let eps_e_tr: [f64; 6] = [
+        eps_total[0] - eps_p_prev[0],
+        eps_total[1] - eps_p_prev[1],
+        eps_total[2] - eps_p_prev[2],
+        eps_total[3] - eps_p_prev[3],
+        eps_total[4] - eps_p_prev[4],
+        eps_total[5] - eps_p_prev[5],
+    ]
+    let sig_tr: [f64; 6] = [0.0; 6]
+    let i = 0u64
+    while i < 6u64 {
+        let s = 0.0f64
+        let j = 0u64
+        while j < 6u64 {
+            s += d_el[i][j] * eps_e_tr[j]
+            j += 1u64
+        }
+        sig_tr[i] = s
+        i += 1u64
+    }
+
+    let p_mean = (sig_tr[0] + sig_tr[1] + sig_tr[2]) / 3.0
+    let s_dev: [f64; 6] = [
+        sig_tr[0] - p_mean,
+        sig_tr[1] - p_mean,
+        sig_tr[2] - p_mean,
+        sig_tr[3],
+        sig_tr[4],
+        sig_tr[5],
+    ]
+    let s_norm_sq = s_dev[0] * s_dev[0]
+        + s_dev[1] * s_dev[1]
+        + s_dev[2] * s_dev[2]
+        + 2.0 * (s_dev[3] * s_dev[3] + s_dev[4] * s_dev[4] + s_dev[5] * s_dev[5])
+    let q_tr = (1.5 * s_norm_sq).sqrt()
+    let sigma_y_cur = sigma_y0 + h_hard * eq_p_prev
+
+    if q_tr <= sigma_y_cur + 1e-10 || q_tr < 1e-12 {
+        return J2ReturnState {
+            sig: sig_tr,
+            eps_p: eps_p_prev,
+            eq_p: eq_p_prev,
+            vm: q_tr,
+            d_alg: d_el,
+        }
+    }
+
+    let d_gamma = (q_tr - sigma_y_cur) / (3.0 * g_shear + h_hard)
+    let eq_p_new = eq_p_prev + d_gamma
+    let th_raw = 1.0 - (3.0 * g_shear * d_gamma) / q_tr
+    let theta = if th_raw > 0.0 { th_raw } else { 0.0 }
+
+    let sig_new: [f64; 6] = [
+        p_mean + theta * s_dev[0],
+        p_mean + theta * s_dev[1],
+        p_mean + theta * s_dev[2],
+        theta * s_dev[3],
+        theta * s_dev[4],
+        theta * s_dev[5],
+    ]
+    let q_new = theta * q_tr
+
+    let flow = 1.5 * d_gamma / q_tr
+    let eps_p_new: [f64; 6] = [
+        eps_p_prev[0] + flow * s_dev[0],
+        eps_p_prev[1] + flow * s_dev[1],
+        eps_p_prev[2] + flow * s_dev[2],
+        eps_p_prev[3] + 2.0 * flow * s_dev[3],
+        eps_p_prev[4] + 2.0 * flow * s_dev[4],
+        eps_p_prev[5] + 2.0 * flow * s_dev[5],
+    ]
+
+    let sn_raw = s_norm_sq.sqrt()
+    let s_norm = if sn_raw > 1e-12 { sn_raw } else { 1e-12 }
+    let n_vec: [f64; 6] = [
+        s_dev[0] / s_norm,
+        s_dev[1] / s_norm,
+        s_dev[2] / s_norm,
+        s_dev[3] / s_norm,
+        s_dev[4] / s_norm,
+        s_dev[5] / s_norm,
+    ]
+    let g_eff = g_shear * theta
+    let theta_bar = 1.0 / (1.0 + h_hard / (3.0 * g_shear)) - (1.0 - theta)
+    let coeff_nn = 2.0 * g_shear * theta_bar
+
+    let d_alg: [[f64; 6]; 6] = [[0.0; 6]; 6]
+    let ri = 0u64
+    while ri < 6u64 {
+        let rj = 0u64
+        while rj < 6u64 {
+            let vol_part = if ri < 3u64 && rj < 3u64 { k_bulk } else { 0.0 }
+            let dev_part = if ri < 3u64 && rj < 3u64 {
+                if ri == rj { 2.0 * g_eff * (2.0 / 3.0) } else { 2.0 * g_eff * (-1.0 / 3.0) }
+            } else if ri == rj {
+                g_eff
+            } else {
+                0.0
+            }
+            d_alg[ri][rj] = vol_part + dev_part - coeff_nn * n_vec[ri] * n_vec[rj]
+            rj += 1u64
+        }
+        ri += 1u64
+    }
+
+    J2ReturnState {
+        sig: sig_new,
+        eps_p: eps_p_new,
+        eq_p: eq_p_new,
+        vm: q_new,
+        d_alg: d_alg,
+    }
+}
+
+struct EpElem {
+    dofs: [u64; 12],
+    vol: f64,
+    b: [[f64; 12]; 6],
+    eps_p: [f64; 6],
+    eq_p: f64,
+}
+
+/// Solves 3D nonlinear J2 von Mises elastoplastic FEM via incremental Newton-Raphson & Sparse LDL^T.
+pub fn solve_elastoplastic_fem(
+    input: ElastoplasticInput,
+) -> ElastoplasticResult fails { FemNonlinearError } {
+    let n_nodes = input.nodes_mm.len()
+    let n_dof = n_nodes * 3u64
+    if n_nodes < 4u64 || input.tets.is_empty() {
+        fail FemNonlinearError { message: "Elastoplastic FEM requires at least 4 nodes and 1 Tet4 element" }
+    }
+    for p in input.nodes_mm {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            fail FemNonlinearError { message: "Elastoplastic mesh contains non-finite node coordinates" }
+        }
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio < 0.0
+        || input.poissons_ratio >= 0.495
+        || !input.yield_strength_mpa.is_finite()
+        || input.yield_strength_mpa <= 0.0
+        || !input.tangent_modulus_mpa.is_finite()
+        || input.tangent_modulus_mpa < 0.0
+        || input.tangent_modulus_mpa >= 0.99 * input.youngs_modulus_mpa
+    {
+        fail FemNonlinearError {
+            message: "Invalid elastic/yield/tangent parameters for elastoplastic FEM (require 0 <= E_t < 0.99 * E)",
+        }
+    }
+
+    let e_mpa = input.youngs_modulus_mpa
+    let nu = input.poissons_ratio
+    let et_mpa = if input.tangent_modulus_mpa == 0.0 { 1e-4 * e_mpa } else { input.tangent_modulus_mpa }
+    let h_hard = (et_mpa * e_mpa) / (e_mpa - et_mpa)
+    let k_bulk = e_mpa / (3.0 * (1.0 - 2.0 * nu))
+    let g_shear = e_mpa / (2.0 * (1.0 + nu))
+    let d_el = cad_core.fem_physics.isotropic_d_matrix(e_mpa, nu)
+
+    let fixed_dof_set: Set<u64> = Set.new()
+    for nid in input.fixed_nodes {
+        if nid >= n_nodes {
+            fail FemNonlinearError { message: "Elastoplastic fixed node index ${nid} out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * nid)
+        let _ = fixed_dof_set.insert(3u64 * nid + 1u64)
+        let _ = fixed_dof_set.insert(3u64 * nid + 2u64)
+    }
+    for fd in input.fixed_dofs {
+        if fd.node >= n_nodes || fd.axis >= 3u64 {
+            fail FemNonlinearError { message: "Elastoplastic fixed DOF (${fd.node}, ${fd.axis}) out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * fd.node + fd.axis)
+    }
+    try {
+        cad_core.fem_direct.verify_rigid_body_constraints(
+            input.nodes_mm.view_of(),
+            fixed_dof_set,
+            input.tets.view_of(),
+        )?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+
+    let f_ext_full = fill_f64(n_dof, 0.0)
+    for nf in input.nodal_forces_n {
+        if nf.node >= n_nodes {
+            fail FemNonlinearError { message: "Elastoplastic force node index ${nf.node} out of bounds" }
+        }
+        let c = 0u64
+        while c < 3u64 {
+            let fc = nf.force[c]
+            if !fc.is_finite() {
+                fail FemNonlinearError { message: "Non-finite elastoplastic force component" }
+            }
+            let d = 3u64 * nf.node + c
+            if !fixed_dof_set.contains(d) {
+                f_ext_full[d] += fc
+            }
+            c += 1u64
+        }
+    }
+    let f_norm_sq = 0.0f64
+    for v in f_ext_full { f_norm_sq += v * v }
+    if !f_norm_sq.is_finite() || f_norm_sq < 1e-24 {
+        fail FemNonlinearError { message: "Elastoplastic FEM requires finite non-zero free nodal forces" }
+    }
+
+    let elems: Vec<EpElem> = Vec.with_capacity(input.tets.len())
+    for tet in input.tets {
+        if tet[0] >= n_nodes || tet[1] >= n_nodes || tet[2] >= n_nodes || tet[3] >= n_nodes {
+            fail FemNonlinearError { message: "Tet4 node index out of bounds" }
+        }
+        let vg = match cad_core.fem_physics.tet4_vol_and_grads(
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ) {
+            .Some(x) => x,
+            .None => fail FemNonlinearError { message: "Degenerate Tet4 element in elastoplastic FEM" },
+        }
+        let b = cad_core.fem_physics.tet4_b_matrix(vg.grads)
+        let dofs: [u64; 12] = [
+            3u64 * tet[0], 3u64 * tet[0] + 1u64, 3u64 * tet[0] + 2u64,
+            3u64 * tet[1], 3u64 * tet[1] + 1u64, 3u64 * tet[1] + 2u64,
+            3u64 * tet[2], 3u64 * tet[2] + 1u64, 3u64 * tet[2] + 2u64,
+            3u64 * tet[3], 3u64 * tet[3] + 1u64, 3u64 * tet[3] + 2u64,
+        ]
+        elems.push(EpElem { dofs: dofs, vol: vg.vol, b: b, eps_p: [0.0; 6], eq_p: 0.0 })
+    }
+
+    let k_el_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(
+        elems.len() * 78u64 + fixed_dof_set.len()
+    )
+    for el in elems {
+        let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+        let i = 0u64
+        while i < 6u64 {
+            let j = 0u64
+            while j < 12u64 {
+                let s = 0.0f64
+                let m = 0u64
+                while m < 6u64 { s += d_el[i][m] * el.b[m][j]; m += 1u64 }
+                db[i][j] = s
+                j += 1u64
+            }
+            i += 1u64
+        }
+        let ri = 0u64
+        while ri < 12u64 {
+            if !fixed_dof_set.contains(el.dofs[ri]) {
+                let rj = ri
+                while rj < 12u64 {
+                    if !fixed_dof_set.contains(el.dofs[rj]) {
+                        let ke = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 { ke += el.b[m][ri] * db[m][rj]; m += 1u64 }
+                        ke *= el.vol
+                        if ke.abs() > 0.0 {
+                            k_el_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                row: el.dofs[ri],
+                                col: el.dofs[rj],
+                                val: ke,
+                            })
+                        }
+                    }
+                    rj += 1u64
+                }
+            }
+            ri += 1u64
+        }
+    }
+    let fixed_list = fixed_dof_set.items()
+    for fd in fixed_list {
+        k_el_triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+    }
+    let k_el = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, k_el_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+    let k_el_factor = try {
+        cad_core.fem_direct.SparseLdltFactor.factorize(k_el)?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+    if !cad_core.fem_direct.SparseLdltFactor.is_spd(k_el_factor) {
+        fail FemNonlinearError { message: "Elastic stiffness matrix is not SPD in elastoplastic FEM" }
+    }
+
+    let n_steps = if input.num_load_steps < 1u64 {
+        1u64
+    } else if input.num_load_steps > 20u64 {
+        20u64
+    } else {
+        input.num_load_steps
+    }
+    let u_vec = fill_f64(n_dof, 0.0)
+    let load_disp_curve: Vec<LoadDispPoint> = Vec.with_capacity(n_steps)
+    let total_iters = 0u64
+    let all_converged = true
+    let final_vm = fill_f64(elems.len(), 0.0)
+
+    let step = 1u64
+    while step <= n_steps {
+        let lam = step.to_f64() / n_steps.to_f64()
+        let fn_raw = f_norm_sq.sqrt() * lam
+        let f_step_norm = if fn_raw > 1e-12 { fn_raw } else { 1e-12 }
+        let u_step_start = u_vec.clone()
+
+        let step_eps_p: Vec<[f64; 6]> = Vec.with_capacity(elems.len())
+        let si0 = 0u64
+        while si0 < elems.len() { step_eps_p.push([0.0; 6]); si0 += 1u64 }
+        let step_eq_p = fill_f64(elems.len(), 0.0)
+        let step_vm = fill_f64(elems.len(), 0.0)
+        let step_converged = false
+
+        let nr = 0u64
+        while nr < 16u64 {
+            let f_int = fill_f64(n_dof, 0.0)
+            let any_plastic = false
+            let elem_d_alg: Vec<Option<[[f64; 6]; 6]>> = Vec.with_capacity(elems.len())
+            let ei0 = 0u64
+            while ei0 < elems.len() {
+                elem_d_alg.push(Option<[[f64; 6]; 6]>.None)
+                ei0 += 1u64
+            }
+
+            let ei = 0u64
+            while ei < elems.len() {
+                let el = elems[ei]
+                let eps: [f64; 6] = [0.0; 6]
+                let i = 0u64
+                while i < 6u64 {
+                    let s = 0.0f64
+                    let j = 0u64
+                    while j < 12u64 { s += el.b[i][j] * u_vec[el.dofs[j]]; j += 1u64 }
+                    eps[i] = s
+                    i += 1u64
+                }
+                let st = j2_radial_return(
+                    eps,
+                    el.eps_p,
+                    el.eq_p,
+                    d_el,
+                    k_bulk,
+                    g_shear,
+                    input.yield_strength_mpa,
+                    h_hard,
+                )
+                if st.eq_p > el.eq_p + 1e-12 {
+                    any_plastic = true
+                    elem_d_alg[ei] = Option<[[f64; 6]; 6]>.Some(st.d_alg)
+                }
+                step_eps_p[ei] = st.eps_p
+                step_eq_p[ei] = st.eq_p
+                step_vm[ei] = st.vm
+
+                let j = 0u64
+                while j < 12u64 {
+                    let d = el.dofs[j]
+                    if !fixed_dof_set.contains(d) {
+                        let fj = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 { fj += el.b[m][j] * st.sig[m]; m += 1u64 }
+                        f_int[d] += el.vol * fj
+                    }
+                    j += 1u64
+                }
+                ei += 1u64
+            }
+
+            let residual = fill_f64(n_dof, 0.0)
+            let res_sq = 0.0f64
+            let d = 0u64
+            while d < n_dof {
+                if !fixed_dof_set.contains(d) {
+                    let r = lam * f_ext_full[d] - f_int[d]
+                    residual[d] = r
+                    res_sq += r * r
+                }
+                d += 1u64
+            }
+            let rel_err = res_sq.sqrt() / f_step_norm
+            if rel_err.is_finite() && rel_err < 1e-5 {
+                step_converged = true
+                break
+            }
+            if nr == 15u64 {
+                break
+            }
+            total_iters += 1u64
+
+            let du: Vec<f64> = if !any_plastic {
+                let d0 = cad_core.fem_direct.SparseLdltFactor.solve(k_el_factor, residual.view_of())
+                let kd = cad_core.fem_direct.SparseSymCsc.matvec(k_el, d0.view_of())
+                let r1 = fill_f64(n_dof, 0.0)
+                let ri = 0u64
+                while ri < n_dof { r1[ri] = residual[ri] - kd[ri]; ri += 1u64 }
+                let dd = cad_core.fem_direct.SparseLdltFactor.solve(k_el_factor, r1.view_of())
+                let ui = 0u64
+                while ui < n_dof { d0[ui] += dd[ui]; ui += 1u64 }
+                d0
+            } else {
+                let kt_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(
+                    elems.len() * 78u64 + fixed_dof_set.len()
+                )
+                let ek = 0u64
+                while ek < elems.len() {
+                    let el = elems[ek]
+                    let d_use = elem_d_alg[ek] ?? d_el
+                    let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+                    let i = 0u64
+                    while i < 6u64 {
+                        let j = 0u64
+                        while j < 12u64 {
+                            let s = 0.0f64
+                            let m = 0u64
+                            while m < 6u64 { s += d_use[i][m] * el.b[m][j]; m += 1u64 }
+                            db[i][j] = s
+                            j += 1u64
+                        }
+                        i += 1u64
+                    }
+                    let ri = 0u64
+                    while ri < 12u64 {
+                        if !fixed_dof_set.contains(el.dofs[ri]) {
+                            let rj = ri
+                            while rj < 12u64 {
+                                if !fixed_dof_set.contains(el.dofs[rj]) {
+                                    let ke = 0.0f64
+                                    let m = 0u64
+                                    while m < 6u64 { ke += el.b[m][ri] * db[m][rj]; m += 1u64 }
+                                    ke *= el.vol
+                                    if ke.abs() > 0.0 {
+                                        kt_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                            row: el.dofs[ri],
+                                            col: el.dofs[rj],
+                                            val: ke,
+                                        })
+                                    }
+                                }
+                                rj += 1u64
+                            }
+                        }
+                        ri += 1u64
+                    }
+                    ek += 1u64
+                }
+                for fd in fixed_list {
+                    kt_triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+                }
+                let k_tan = try {
+                    cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, kt_triplets.view_of())?
+                } catch {
+                    cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+                }
+                let sol = try {
+                    cad_core.fem_direct.solve_sparse_ldlt_spd(k_tan, residual.view_of())?
+                } catch {
+                    cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+                }
+                sol.u
+            }
+
+            let ud = 0u64
+            while ud < n_dof {
+                if !du[ud].is_finite() {
+                    fail FemNonlinearError { message: "Elastoplastic Newton update produced non-finite values" }
+                }
+                if !fixed_dof_set.contains(ud) {
+                    u_vec[ud] += du[ud]
+                }
+                ud += 1u64
+            }
+            nr += 1u64
+        }
+
+        if step_converged {
+            let ci = 0u64
+            while ci < elems.len() {
+                elems[ci].eps_p = step_eps_p[ci]
+                elems[ci].eq_p = step_eq_p[ci]
+                ci += 1u64
+            }
+            final_vm = step_vm
+        } else {
+            u_vec = u_step_start
+            all_converged = false
+            break
+        }
+
+        let step_max = 0.0f64
+        let ni = 0u64
+        while ni < n_nodes {
+            let ux = u_vec[3u64 * ni]
+            let uy = u_vec[3u64 * ni + 1u64]
+            let uz = u_vec[3u64 * ni + 2u64]
+            let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+            if !mag.is_finite() {
+                fail FemNonlinearError { message: "Non-finite displacement in elastoplastic FEM" }
+            }
+            if mag > step_max { step_max = mag }
+            ni += 1u64
+        }
+        load_disp_curve.push(LoadDispPoint { load_factor: lam, max_displacement_mm: step_max })
+        step += 1u64
+    }
+
+    let displacements_mm: Vec<[f64; 3]> = Vec.with_capacity(n_nodes)
+    let max_disp = 0.0f64
+    let ni = 0u64
+    while ni < n_nodes {
+        let ux = u_vec[3u64 * ni]
+        let uy = u_vec[3u64 * ni + 1u64]
+        let uz = u_vec[3u64 * ni + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > max_disp { max_disp = mag }
+        displacements_mm.push([ux, uy, uz])
+        ni += 1u64
+    }
+    let elem_eq_p: Vec<f64> = Vec.with_capacity(elems.len())
+    let max_vm = 0.0f64
+    let max_eq_p = 0.0f64
+    let yielded_count = 0u64
+    let ei = 0u64
+    while ei < elems.len() {
+        let ep = elems[ei].eq_p
+        elem_eq_p.push(ep)
+        if ep > max_eq_p { max_eq_p = ep }
+        if ep > 1e-8 { yielded_count += 1u64 }
+        if final_vm[ei] > max_vm { max_vm = final_vm[ei] }
+        ei += 1u64
+    }
+
+    ElastoplasticResult {
+        displacements_mm: displacements_mm,
+        max_displacement_mm: max_disp,
+        element_von_mises_mpa: final_vm,
+        element_equiv_plastic_strain: elem_eq_p,
+        max_von_mises_mpa: max_vm,
+        max_equiv_plastic_strain: max_eq_p,
+        yielded_element_count: yielded_count,
+        total_element_count: elems.len(),
+        converged: all_converged,
+        total_newton_iterations: total_iters,
+        load_disp_curve: load_disp_curve,
+        dof_count: n_dof,
+    }
+}
+
+// ============================================================================
+// 2. MULTI-BODY ASSEMBLY CONTACT FEM (BONDED / COMPRESSION-ONLY / COULOMB)
+// ============================================================================
+
+@derive(std.Copy, std.Json)
+pub enum ContactMode {
+    Bonded,
+    FrictionlessCompressionOnly,
+    FrictionalCompressionOnly { friction_mu: f64 },
+}
+
+pub struct ContactBodyMesh {
+    pub name: str,
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+}
+
+pub struct MultiBodyContactInput {
+    pub body_a: ContactBodyMesh,
+    pub body_b: ContactBodyMesh,
+    pub contact_mode: ContactMode,
+    pub contact_normal_a_to_b: [f64; 3],
+    pub contact_tolerance_mm: f64,
+    pub contact_area_mm2: f64,
+    pub bolt_pretension_n: f64,
+    pub fixed_nodes_a: Vec<u64>,
+    pub fixed_dofs_a: Vec<cad_core.fem_physics.FixedDof>,
+    pub fixed_dofs_b: Vec<cad_core.fem_physics.FixedDof>,
+    pub nodal_forces_b_n: Vec<cad_core.fem_physics.NodalForce>,
+}
+
+@derive(std.Json)
+pub struct MultiBodyContactResult {
+    pub total_candidate_pairs: u64,
+    pub active_contact_pairs: u64,
+    pub active_set_iterations: u64,
+    pub converged: bool,
+    pub transmitted_normal_force_n: f64,
+    pub transmitted_tangential_force_n: f64,
+    pub sliding_contact_pairs: u64,
+    pub mean_contact_pressure_mpa: f64,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub dof_count: u64,
+}
+
+fn sorted_face_key(a: u64, b: u64, c: u64) -> str {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    "${x}:${y}:${z}"
+}
+
+fn extract_exterior_surface_nodes(body: ContactBodyMesh) -> Vec<bool> {
+    let face_counts: Map<str, u64> = Map.new()
+    let face_tris: Vec<[u64; 3]> = Vec.new()
+    let face_keys: Vec<str> = Vec.new()
+
+    for tet in body.tets {
+        let tris: [[u64; 3]; 4] = [
+            [tet[0], tet[1], tet[2]],
+            [tet[0], tet[1], tet[3]],
+            [tet[0], tet[2], tet[3]],
+            [tet[1], tet[2], tet[3]],
+        ]
+        let i = 0u64
+        while i < 4u64 {
+            let tri = tris[i]
+            let key = sorted_face_key(tri[0], tri[1], tri[2])
+            let prev = face_counts.lookup_str(key) ?? 0u64
+            face_counts.insert(key.clone(), prev + 1u64)
+            face_tris.push(tri)
+            face_keys.push(key)
+            i += 1u64
+        }
+    }
+
+    let is_surf = fill_bool(body.nodes_mm.len(), false)
+    let fi = 0u64
+    while fi < face_tris.len() {
+        let cnt = face_counts.lookup_str(face_keys[fi]) ?? 0u64
+        if cnt == 1u64 {
+            let tri = face_tris[fi]
+            if tri[0] < is_surf.len() { is_surf[tri[0]] = true }
+            if tri[1] < is_surf.len() { is_surf[tri[1]] = true }
+            if tri[2] < is_surf.len() { is_surf[tri[2]] = true }
+        }
+        fi += 1u64
+    }
+    is_surf
+}
+
+@derive(std.Copy)
+struct ContactPair {
+    ia: u64,
+    ib: u64,
+    g0: f64,
+}
+
+struct ContactElemInfo {
+    dofs: [u64; 12],
+    b: [[f64; 12]; 6],
+    d_mat: [[f64; 6]; 6],
+}
+
+fn assemble_contact_body(
+    body: ContactBodyMesh,
+    node_offset: u64,
+    fixed_dof_set: Set<u64>,
+    mut base_triplets: Vec<cad_core.fem_direct.SparseTriplet>,
+    mut all_elems: Vec<ContactElemInfo>,
+    mut max_diag_k: f64,
+) fails { FemNonlinearError } {
+    if !body.youngs_modulus_mpa.is_finite()
+        || body.youngs_modulus_mpa <= 0.0
+        || !body.poissons_ratio.is_finite()
+        || body.poissons_ratio <= -0.95
+        || body.poissons_ratio >= 0.495
+    {
+        fail FemNonlinearError { message: "Invalid elastic constants (E, nu) on body '${body.name}'" }
+    }
+    let n_body = body.nodes_mm.len()
+    let d_mat = cad_core.fem_physics.isotropic_d_matrix(body.youngs_modulus_mpa, body.poissons_ratio)
+    for tet in body.tets {
+        if tet[0] >= n_body || tet[1] >= n_body || tet[2] >= n_body || tet[3] >= n_body {
+            fail FemNonlinearError { message: "Tet4 node index out of bounds on body '${body.name}'" }
+        }
+        match cad_core.fem_physics.tet4_vol_and_grads(
+            body.nodes_mm[tet[0]],
+            body.nodes_mm[tet[1]],
+            body.nodes_mm[tet[2]],
+            body.nodes_mm[tet[3]],
+        ) {
+            .Some(vg) => {
+                let b = cad_core.fem_physics.tet4_b_matrix(vg.grads)
+                let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+                let i = 0u64
+                while i < 6u64 {
+                    let j = 0u64
+                    while j < 12u64 {
+                        let s = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 { s += d_mat[i][m] * b[m][j]; m += 1u64 }
+                        db[i][j] = s
+                        j += 1u64
+                    }
+                    i += 1u64
+                }
+                let dofs: [u64; 12] = [
+                    3u64 * (node_offset + tet[0]), 3u64 * (node_offset + tet[0]) + 1u64, 3u64 * (node_offset + tet[0]) + 2u64,
+                    3u64 * (node_offset + tet[1]), 3u64 * (node_offset + tet[1]) + 1u64, 3u64 * (node_offset + tet[1]) + 2u64,
+                    3u64 * (node_offset + tet[2]), 3u64 * (node_offset + tet[2]) + 1u64, 3u64 * (node_offset + tet[2]) + 2u64,
+                    3u64 * (node_offset + tet[3]), 3u64 * (node_offset + tet[3]) + 1u64, 3u64 * (node_offset + tet[3]) + 2u64,
+                ]
+                let ri = 0u64
+                while ri < 12u64 {
+                    if !fixed_dof_set.contains(dofs[ri]) {
+                        let rj = ri
+                        while rj < 12u64 {
+                            if !fixed_dof_set.contains(dofs[rj]) {
+                                let ke = 0.0f64
+                                let m = 0u64
+                                while m < 6u64 { ke += b[m][ri] * db[m][rj]; m += 1u64 }
+                                ke *= vg.vol
+                                if ri == rj && ke > max_diag_k { max_diag_k = ke }
+                                if ke.abs() > 0.0 {
+                                    base_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                        row: dofs[ri],
+                                        col: dofs[rj],
+                                        val: ke,
+                                    })
+                                }
+                            }
+                            rj += 1u64
+                        }
+                    }
+                    ri += 1u64
+                }
+                all_elems.push(ContactElemInfo { dofs: dofs, b: b, d_mat: d_mat })
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Solves 2-body contact FEM using exterior-surface penalty springs & Signorini/Coulomb active-set.
+pub fn solve_multibody_contact_fem(
+    input: MultiBodyContactInput,
+) -> MultiBodyContactResult fails { FemNonlinearError } {
+    let na = input.body_a.nodes_mm.len()
+    let nb = input.body_b.nodes_mm.len()
+    if na < 4u64 || nb < 4u64 || input.body_a.tets.is_empty() || input.body_b.tets.is_empty() {
+        fail FemNonlinearError { message: "Multi-body contact FEM requires valid Tet4 meshes for both bodies" }
+    }
+    let n_len = (input.contact_normal_a_to_b[0] * input.contact_normal_a_to_b[0]
+        + input.contact_normal_a_to_b[1] * input.contact_normal_a_to_b[1]
+        + input.contact_normal_a_to_b[2] * input.contact_normal_a_to_b[2]).sqrt()
+    if !n_len.is_finite() || n_len < 1e-9 {
+        fail FemNonlinearError { message: "Contact normal must be finite and non-zero" }
+    }
+    match input.contact_mode {
+        ContactMode.FrictionalCompressionOnly { friction_mu } => {
+            if !friction_mu.is_finite() || friction_mu < 0.0 {
+                fail FemNonlinearError { message: "Coulomb friction coefficient friction_mu must be finite and >= 0" }
+            }
+        }
+        _ => {}
+    }
+    if !input.contact_tolerance_mm.is_finite() || input.contact_tolerance_mm <= 0.0 {
+        fail FemNonlinearError { message: "Contact tolerance must be finite and positive" }
+    }
+    if !input.bolt_pretension_n.is_finite() || input.bolt_pretension_n < 0.0 {
+        fail FemNonlinearError { message: "Bolt pretension must be finite and >= 0 N" }
+    }
+
+    let nc: [f64; 3] = [
+        input.contact_normal_a_to_b[0] / n_len,
+        input.contact_normal_a_to_b[1] / n_len,
+        input.contact_normal_a_to_b[2] / n_len,
+    ]
+    let tol = if input.contact_tolerance_mm > 1e-3 { input.contact_tolerance_mm } else { 1e-3 }
+    let tol_sq = tol * tol
+
+    let surf_a = extract_exterior_surface_nodes(input.body_a)
+    let surf_b = extract_exterior_surface_nodes(input.body_b)
+    let pairs: Vec<ContactPair> = Vec.new()
+    let ib = 0u64
+    while ib < nb {
+        if surf_b[ib] {
+            let pb = input.body_b.nodes_mm[ib]
+            let best_d2 = tol_sq
+            let best_ia: Option<u64> = Option<u64>.None
+            let ia = 0u64
+            while ia < na {
+                if surf_a[ia] {
+                    let pa = input.body_a.nodes_mm[ia]
+                    let dx = pb[0] - pa[0]
+                    let dy = pb[1] - pa[1]
+                    let dz = pb[2] - pa[2]
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= best_d2 {
+                        best_d2 = d2
+                        best_ia = Option<u64>.Some(ia)
+                    }
+                }
+                ia += 1u64
+            }
+            match best_ia {
+                .Some(found_ia) => {
+                    let pa = input.body_a.nodes_mm[found_ia]
+                    let raw_g0 = (pb[0] - pa[0]) * nc[0] + (pb[1] - pa[1]) * nc[1] + (pb[2] - pa[2]) * nc[2]
+                    let g0 = if raw_g0.abs() < 1e-12 { 0.0 } else { raw_g0 }
+                    pairs.push(ContactPair { ia: found_ia, ib: ib, g0: g0 })
+                }
+                .None => {}
+            }
+        }
+        ib += 1u64
+    }
+    if pairs.is_empty() {
+        let ts = cad_core.sha256.fmt_f64_fixed(tol, 3u64)
+        fail FemNonlinearError { message: "No mating contact node pairs found within ${ts} mm tolerance" }
+    }
+
+    let total_nodes = na + nb
+    let n_dof = total_nodes * 3u64
+    let fixed_dof_set: Set<u64> = Set.new()
+    for nid in input.fixed_nodes_a {
+        if nid >= na { fail FemNonlinearError { message: "Contact Body A fixed node ${nid} out of bounds" } }
+        let _ = fixed_dof_set.insert(3u64 * nid)
+        let _ = fixed_dof_set.insert(3u64 * nid + 1u64)
+        let _ = fixed_dof_set.insert(3u64 * nid + 2u64)
+    }
+    for fd in input.fixed_dofs_a {
+        if fd.node >= na || fd.axis >= 3u64 {
+            fail FemNonlinearError { message: "Contact Body A fixed DOF out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * fd.node + fd.axis)
+    }
+    for fd in input.fixed_dofs_b {
+        if fd.node >= nb || fd.axis >= 3u64 {
+            fail FemNonlinearError { message: "Contact Body B fixed DOF out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * (na + fd.node) + fd.axis)
+    }
+    if fixed_dof_set.len() < 6u64 {
+        fail FemNonlinearError { message: "Multi-body contact FEM requires at least 6 constrained DOFs" }
+    }
+
+    let base_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.new()
+    let all_elems: Vec<ContactElemInfo> = Vec.with_capacity(input.body_a.tets.len() + input.body_b.tets.len())
+    let max_diag_k = 0.0f64
+    assemble_contact_body(input.body_a, 0u64, fixed_dof_set, mut base_triplets, mut all_elems, mut max_diag_k)?
+    assemble_contact_body(input.body_b, na, fixed_dof_set, mut base_triplets, mut all_elems, mut max_diag_k)?
+    let fixed_list = fixed_dof_set.items()
+    for fd in fixed_list {
+        base_triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+    }
+    if all_elems.is_empty() {
+        fail FemNonlinearError { message: "All Tet4 elements are degenerate in multi-body contact FEM" }
+    }
+
+    let f_vec = fill_f64(n_dof, 0.0)
+    for nf in input.nodal_forces_b_n {
+        if nf.node >= nb { fail FemNonlinearError { message: "Contact Body B force node ${nf.node} out of bounds" } }
+        let axis = 0u64
+        while axis < 3u64 {
+            let fc = nf.force[axis]
+            if !fc.is_finite() { fail FemNonlinearError { message: "Non-finite contact force" } }
+            let d = 3u64 * (na + nf.node) + axis
+            if !fixed_dof_set.contains(d) { f_vec[d] += fc }
+            axis += 1u64
+        }
+    }
+    if input.bolt_pretension_n > 0.0 {
+        let f_per = input.bolt_pretension_n / pairs.len().to_f64()
+        for cp in pairs {
+            let axis = 0u64
+            while axis < 3u64 {
+                let da = 3u64 * cp.ia + axis
+                let db = 3u64 * (na + cp.ib) + axis
+                if !fixed_dof_set.contains(db) { f_vec[db] -= f_per * nc[axis] }
+                if !fixed_dof_set.contains(da) { f_vec[da] += f_per * nc[axis] }
+                axis += 1u64
+            }
+        }
+    }
+
+    let kp_raw = max_diag_k * 200.0
+    let k_pen = if kp_raw > 1e6 { kp_raw } else { 1e6 }
+    let ks_raw = max_diag_k * 1e-6
+    let k_stab = if ks_raw > 1e-2 { ks_raw } else { 1e-2 }
+    let is_bonded = match input.contact_mode {
+        ContactMode.Bonded => true,
+        _ => false,
+    }
+    let is_frictional = match input.contact_mode {
+        ContactMode.FrictionalCompressionOnly { .. } => true,
+        _ => false,
+    }
+    let mu = match input.contact_mode {
+        ContactMode.FrictionalCompressionOnly { friction_mu } => {
+            if friction_mu > 2.0 { 2.0 } else if friction_mu < 0.0 { 0.0 } else { friction_mu }
+        }
+        _ => 0.0,
+    }
+
+    let active: Vec<bool> = Vec.with_capacity(pairs.len())
+    let kt_pair: Vec<f64> = Vec.with_capacity(pairs.len())
+    let sliding = fill_bool(pairs.len(), false)
+    let init_kt = if is_bonded {
+        k_pen
+    } else if is_frictional && mu > 0.0 {
+        k_pen * 0.5
+    } else {
+        k_stab
+    }
+    for cp in pairs {
+        active.push(is_bonded || cp.g0 <= 1e-9)
+        kt_pair.push(init_kt)
+    }
+    let max_as_iters = if is_bonded { 1u64 } else if is_frictional { 48u64 } else { 16u64 }
+
+    let u_vec = fill_f64(n_dof, 0.0)
+    let as_iters = 0u64
+    let converged = false
+
+    let it = 0u64
+    while it < max_as_iters {
+        as_iters += 1u64
+        let triplets = base_triplets.clone()
+        let rhs = f_vec.clone()
+        let pi = 0u64
+        while pi < pairs.len() {
+            let cp = pairs[pi]
+            let da_base = 3u64 * cp.ia
+            let db_base = 3u64 * (na + cp.ib)
+            let kn = if active[pi] { k_pen } else { k_stab }
+            let kt = if is_bonded {
+                k_pen
+            } else if is_frictional && active[pi] {
+                if kt_pair[pi] > k_stab { kt_pair[pi] } else { k_stab }
+            } else {
+                k_stab
+            }
+            let r = 0u64
+            while r < 3u64 {
+                let c = 0u64
+                while c < 3u64 {
+                    let nn = nc[r] * nc[c]
+                    let delta = if r == c { 1.0 } else { 0.0 }
+                    let v = kn * nn + kt * (delta - nn)
+                    if v.abs() >= 1e-18 {
+                        let ra = da_base + r
+                        let ca = da_base + c
+                        let rb = db_base + r
+                        let cb = db_base + c
+                        if !fixed_dof_set.contains(ra) && !fixed_dof_set.contains(ca) && ra <= ca {
+                            triplets.push(cad_core.fem_direct.SparseTriplet { row: ra, col: ca, val: v })
+                        }
+                        if !fixed_dof_set.contains(rb) && !fixed_dof_set.contains(cb) && rb <= cb {
+                            triplets.push(cad_core.fem_direct.SparseTriplet { row: rb, col: cb, val: v })
+                        }
+                        if !fixed_dof_set.contains(ra) && !fixed_dof_set.contains(cb) {
+                            triplets.push(cad_core.fem_direct.SparseTriplet { row: ra, col: cb, val: -v })
+                        }
+                    }
+                    c += 1u64
+                }
+                r += 1u64
+            }
+            if !is_bonded && active[pi] && cp.g0.abs() > 0.0 {
+                let axis = 0u64
+                while axis < 3u64 {
+                    let f_gap = k_pen * cp.g0 * nc[axis]
+                    let da = da_base + axis
+                    let db = db_base + axis
+                    if !fixed_dof_set.contains(db) { rhs[db] -= f_gap }
+                    if !fixed_dof_set.contains(da) { rhs[da] += f_gap }
+                    axis += 1u64
+                }
+            }
+            pi += 1u64
+        }
+
+        let k_mat = try {
+            cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, triplets.view_of())?
+        } catch {
+            cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+        }
+        let sol = try {
+            cad_core.fem_direct.solve_sparse_ldlt_spd(k_mat, rhs.view_of())?
+        } catch {
+            cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+        }
+        u_vec = sol.u
+
+        if is_bonded {
+            converged = true
+            break
+        }
+        let solved_active = active.clone()
+        let solved_kt = kt_pair.clone()
+        let solved_sliding = sliding.clone()
+
+        let changed = false
+        let pj = 0u64
+        while pj < pairs.len() {
+            let cp = pairs[pj]
+            let du0 = u_vec[3u64 * (na + cp.ib)] - u_vec[3u64 * cp.ia]
+            let du1 = u_vec[3u64 * (na + cp.ib) + 1u64] - u_vec[3u64 * cp.ia + 1u64]
+            let du2 = u_vec[3u64 * (na + cp.ib) + 2u64] - u_vec[3u64 * cp.ia + 2u64]
+            let du_n = du0 * nc[0] + du1 * nc[1] + du2 * nc[2]
+            let g = cp.g0 + du_n
+            let should_be_active = g < 0.0
+            if should_be_active != active[pj] {
+                active[pj] = should_be_active
+                changed = true
+            }
+            if is_frictional {
+                if !should_be_active || mu <= 1e-9 {
+                    if sliding[pj] {
+                        sliding[pj] = false
+                        changed = true
+                    }
+                    kt_pair[pj] = k_stab
+                } else {
+                    let ut0 = du0 - du_n * nc[0]
+                    let ut1 = du1 - du_n * nc[1]
+                    let ut2 = du2 - du_n * nc[2]
+                    let ut_mag = (ut0 * ut0 + ut1 * ut1 + ut2 * ut2).sqrt()
+                    let fn_raw = -k_pen * g
+                    let fn_comp = if fn_raw > 0.0 { fn_raw } else { 0.0 }
+                    let ft_limit = mu * fn_comp
+                    let kt_stick = k_pen * 0.5
+                    let ft_trial = kt_stick * ut_mag
+                    let (raw_kt, is_slip): (f64, bool) = if ut_mag > 1e-12 && ft_trial > ft_limit {
+                        let rkt = ft_limit / ut_mag
+                        let cl = if rkt < k_stab { k_stab } else if rkt > kt_stick { kt_stick } else { rkt }
+                        (cl, true)
+                    } else {
+                        (kt_stick, false)
+                    }
+                    let new_kt = if is_slip && sliding[pj] {
+                        let bl = 0.75 * raw_kt + 0.25 * kt_pair[pj]
+                        if bl < k_stab { k_stab } else if bl > kt_stick { kt_stick } else { bl }
+                    } else {
+                        raw_kt
+                    }
+                    let denom = if kt_pair[pj] > 1.0 { kt_pair[pj] } else { 1.0 }
+                    let rel_diff = (new_kt - kt_pair[pj]).abs() / denom
+                    if is_slip != sliding[pj] || rel_diff > 0.03 {
+                        changed = true
+                    }
+                    sliding[pj] = is_slip
+                    kt_pair[pj] = new_kt
+                }
+            }
+            pj += 1u64
+        }
+        if !changed {
+            converged = true
+            break
+        }
+        if it + 1u64 == max_as_iters {
+            active = solved_active
+            kt_pair = solved_kt
+            sliding = solved_sliding
+        }
+        it += 1u64
+    }
+
+    // Post-process transmitted contact normal & tangential forces, pressure, disp, von Mises
+    let active_pairs = 0u64
+    let sliding_pairs = 0u64
+    let transmitted_fn = 0.0f64
+    let transmitted_ft = 0.0f64
+    let pk = 0u64
+    while pk < pairs.len() {
+        let cp = pairs[pk]
+        if active[pk] {
+            active_pairs += 1u64
+            if sliding[pk] { sliding_pairs += 1u64 }
+            let du0 = u_vec[3u64 * (na + cp.ib)] - u_vec[3u64 * cp.ia]
+            let du1 = u_vec[3u64 * (na + cp.ib) + 1u64] - u_vec[3u64 * cp.ia + 1u64]
+            let du2 = u_vec[3u64 * (na + cp.ib) + 2u64] - u_vec[3u64 * cp.ia + 2u64]
+            let du_n = du0 * nc[0] + du1 * nc[1] + du2 * nc[2]
+            let g = if is_bonded { du_n } else { cp.g0 + du_n }
+            let fn_i = if is_bonded { (-k_pen * g).abs() } else if -k_pen * g > 0.0 { -k_pen * g } else { 0.0 }
+            transmitted_fn += fn_i
+            let ut0 = du0 - du_n * nc[0]
+            let ut1 = du1 - du_n * nc[1]
+            let ut2 = du2 - du_n * nc[2]
+            let ut_mag = (ut0 * ut0 + ut1 * ut1 + ut2 * ut2).sqrt()
+            let kt_eff = if is_bonded { k_pen } else if is_frictional { kt_pair[pk] } else { 0.0 }
+            transmitted_ft += kt_eff * ut_mag
+        }
+        pk += 1u64
+    }
+    let area = if input.contact_area_mm2.is_finite() && input.contact_area_mm2 > 0.0 {
+        input.contact_area_mm2
+    } else {
+        1.0
+    }
+    let mean_pressure = transmitted_fn / area
+
+    let max_disp = 0.0f64
+    let ni = 0u64
+    while ni < total_nodes {
+        let ux = u_vec[3u64 * ni]
+        let uy = u_vec[3u64 * ni + 1u64]
+        let uz = u_vec[3u64 * ni + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > max_disp { max_disp = mag }
+        ni += 1u64
+    }
+
+    let max_vm = 0.0f64
+    for el in all_elems {
+        let eps: [f64; 6] = [0.0; 6]
+        let ei = 0u64
+        while ei < 6u64 {
+            let s = 0.0f64
+            let ej = 0u64
+            while ej < 12u64 { s += el.b[ei][ej] * u_vec[el.dofs[ej]]; ej += 1u64 }
+            eps[ei] = s
+            ei += 1u64
+        }
+        let sig: [f64; 6] = [0.0; 6]
+        let si = 0u64
+        while si < 6u64 {
+            let s = 0.0f64
+            let sj = 0u64
+            while sj < 6u64 { s += el.d_mat[si][sj] * eps[sj]; sj += 1u64 }
+            sig[si] = s
+            si += 1u64
+        }
+        let d01 = sig[0] - sig[1]
+        let d12 = sig[1] - sig[2]
+        let d20 = sig[2] - sig[0]
+        let vm = (0.5 * (
+            d01 * d01 + d12 * d12 + d20 * d20
+                + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])
+        )).sqrt()
+        if vm.is_finite() && vm > max_vm { max_vm = vm }
+    }
+
+    MultiBodyContactResult {
+        total_candidate_pairs: pairs.len(),
+        active_contact_pairs: active_pairs,
+        active_set_iterations: as_iters,
+        converged: converged,
+        transmitted_normal_force_n: transmitted_fn,
+        transmitted_tangential_force_n: transmitted_ft,
+        sliding_contact_pairs: sliding_pairs,
+        mean_contact_pressure_mpa: mean_pressure,
+        max_displacement_mm: max_disp,
+        max_von_mises_mpa: max_vm,
+        dof_count: n_dof,
+    }
+}
+
+// ============================================================================
+// 3. GEOMETRIC NONLINEARITY (NLGEOM) — TOTAL-LAGRANGIAN 3D TET4 SOLVER
+// ============================================================================
+
+pub struct NlgeomInput {
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub fixed_nodes: Vec<u64>,
+    pub fixed_dofs: Vec<cad_core.fem_physics.FixedDof>,
+    pub nodal_forces_n: Vec<cad_core.fem_physics.NodalForce>,
+    pub num_load_steps: u64,
+}
+
+pub struct NlgeomResult {
+    pub displacements_mm: Vec<[f64; 3]>,
+    pub max_displacement_mm: f64,
+    pub linear_max_displacement_mm: f64,
+    pub geometric_stiffening_ratio: f64,
+    pub element_cauchy_von_mises_mpa: Vec<f64>,
+    pub max_cauchy_von_mises_mpa: f64,
+    pub converged: bool,
+    pub total_newton_iterations: u64,
+    pub load_disp_curve: Vec<LoadDispPoint>,
+    pub dof_count: u64,
+}
+
+struct NlElem {
+    dofs: [u64; 12],
+    vol: f64,
+    grads: [[f64; 3]; 4],
+}
+
+struct TlAssembly {
+    f_int: Vec<f64>,
+    k_t: cad_core.fem_direct.SparseSymCsc,
+    cauchy_vm: Vec<f64>,
+}
+
+fn tet4_total_lagrangian_bl(f: [[f64; 3]; 3], grads: [[f64; 3]; 4]) -> [[f64; 12]; 6] {
+    let bl: [[f64; 12]; 6] = [[0.0; 12]; 6]
+    let a = 0u64
+    while a < 4u64 {
+        let gx = grads[a][0]
+        let gy = grads[a][1]
+        let gz = grads[a][2]
+        let i = 0u64
+        while i < 3u64 {
+            let col = 3u64 * a + i
+            let fi0 = f[i][0]
+            let fi1 = f[i][1]
+            let fi2 = f[i][2]
+            bl[0][col] = fi0 * gx
+            bl[1][col] = fi1 * gy
+            bl[2][col] = fi2 * gz
+            bl[3][col] = fi0 * gy + fi1 * gx
+            bl[4][col] = fi1 * gz + fi2 * gy
+            bl[5][col] = fi0 * gz + fi2 * gx
+            i += 1u64
+        }
+        a += 1u64
+    }
+    bl
+}
+
+fn assemble_total_lagrangian(
+    u: [f64],
+    diag_reg: f64,
+    n_dof: u64,
+    elems: [NlElem],
+    d_mat: [[f64; 6]; 6],
+    fixed_dof_set: Set<u64>,
+    fixed_list: [u64],
+) -> TlAssembly fails { FemNonlinearError } {
+    for v in u {
+        if !v.is_finite() {
+            fail FemNonlinearError { message: "Non-finite displacement vector encountered in NLGEOM FEM" }
+        }
+    }
+    let f_int = fill_f64(n_dof, 0.0)
+    let triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(elems.len() * 78u64)
+    let cauchy_vm: Vec<f64> = Vec.with_capacity(elems.len())
+
+    let e_idx = 0u64
+    while e_idx < elems.len() {
+        let el = elems[e_idx]
+        let f: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        let a = 0u64
+        while a < 4u64 {
+            let ua: [f64; 3] = [
+                u[el.dofs[3u64 * a]],
+                u[el.dofs[3u64 * a + 1u64]],
+                u[el.dofs[3u64 * a + 2u64]],
+            ]
+            let ga = el.grads[a]
+            let i = 0u64
+            while i < 3u64 {
+                let j = 0u64
+                while j < 3u64 {
+                    f[i][j] += ua[i] * ga[j]
+                    j += 1u64
+                }
+                i += 1u64
+            }
+            a += 1u64
+        }
+        let det_f = f[0][0] * (f[1][1] * f[2][2] - f[1][2] * f[2][1])
+            - f[0][1] * (f[1][0] * f[2][2] - f[1][2] * f[2][0])
+            + f[0][2] * (f[1][0] * f[2][1] - f[1][1] * f[2][0])
+        if !det_f.is_finite() || det_f <= 1e-4 {
+            let dfs = cad_core.sha256.fmt_f64_sci(det_f, 4u64)
+            fail FemNonlinearError {
+                message: "NLGEOM element #${e_idx} inversion detected: det(F) = ${dfs} <= 1e-4",
+            }
+        }
+
+        let c: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        let ci = 0u64
+        while ci < 3u64 {
+            let cj = 0u64
+            while cj < 3u64 {
+                c[ci][cj] = f[0][ci] * f[0][cj] + f[1][ci] * f[1][cj] + f[2][ci] * f[2][cj]
+                cj += 1u64
+            }
+            ci += 1u64
+        }
+        let e_voigt: [f64; 6] = [
+            0.5 * (c[0][0] - 1.0),
+            0.5 * (c[1][1] - 1.0),
+            0.5 * (c[2][2] - 1.0),
+            c[0][1],
+            c[1][2],
+            c[0][2],
+        ]
+        let s_voigt: [f64; 6] = [0.0; 6]
+        let si = 0u64
+        while si < 6u64 {
+            let sum = 0.0f64
+            let sj = 0u64
+            while sj < 6u64 { sum += d_mat[si][sj] * e_voigt[sj]; sj += 1u64 }
+            s_voigt[si] = sum
+            si += 1u64
+        }
+        let s_mat: [[f64; 3]; 3] = [
+            [s_voigt[0], s_voigt[3], s_voigt[5]],
+            [s_voigt[3], s_voigt[1], s_voigt[4]],
+            [s_voigt[5], s_voigt[4], s_voigt[2]],
+        ]
+
+        let inv_j = 1.0 / det_f
+        let fs: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        let fi_r = 0u64
+        while fi_r < 3u64 {
+            let fi_c = 0u64
+            while fi_c < 3u64 {
+                fs[fi_r][fi_c] = f[fi_r][0] * s_mat[0][fi_c] + f[fi_r][1] * s_mat[1][fi_c] + f[fi_r][2] * s_mat[2][fi_c]
+                fi_c += 1u64
+            }
+            fi_r += 1u64
+        }
+        let sig: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        let sg_r = 0u64
+        while sg_r < 3u64 {
+            let sg_c = 0u64
+            while sg_c < 3u64 {
+                sig[sg_r][sg_c] = inv_j * (fs[sg_r][0] * f[sg_c][0] + fs[sg_r][1] * f[sg_c][1] + fs[sg_r][2] * f[sg_c][2])
+                sg_c += 1u64
+            }
+            sg_r += 1u64
+        }
+        let d01 = sig[0][0] - sig[1][1]
+        let d12 = sig[1][1] - sig[2][2]
+        let d20 = sig[2][2] - sig[0][0]
+        let vm = (0.5 * (
+            d01 * d01 + d12 * d12 + d20 * d20
+                + 6.0 * (sig[0][1] * sig[0][1] + sig[1][2] * sig[1][2] + sig[0][2] * sig[0][2])
+        )).sqrt()
+        cauchy_vm.push(vm)
+
+        let bl = tet4_total_lagrangian_bl(f, el.grads)
+        let fj = 0u64
+        while fj < 12u64 {
+            let dj = el.dofs[fj]
+            if !fixed_dof_set.contains(dj) {
+                let acc = 0.0f64
+                let m = 0u64
+                while m < 6u64 { acc += bl[m][fj] * s_voigt[m]; m += 1u64 }
+                f_int[dj] += el.vol * acc
+            }
+            fj += 1u64
+        }
+
+        let d_bl: [[f64; 12]; 6] = [[0.0; 12]; 6]
+        let di_r = 0u64
+        while di_r < 6u64 {
+            let di_c = 0u64
+            while di_c < 12u64 {
+                let sum = 0.0f64
+                let m = 0u64
+                while m < 6u64 { sum += d_mat[di_r][m] * bl[m][di_c]; m += 1u64 }
+                d_bl[di_r][di_c] = sum
+                di_c += 1u64
+            }
+            di_r += 1u64
+        }
+        let g_ab: [[f64; 4]; 4] = [[0.0; 4]; 4]
+        let ga_i = 0u64
+        while ga_i < 4u64 {
+            let ga = el.grads[ga_i]
+            let sga0 = s_mat[0][0] * ga[0] + s_mat[0][1] * ga[1] + s_mat[0][2] * ga[2]
+            let sga1 = s_mat[1][0] * ga[0] + s_mat[1][1] * ga[1] + s_mat[1][2] * ga[2]
+            let sga2 = s_mat[2][0] * ga[0] + s_mat[2][1] * ga[1] + s_mat[2][2] * ga[2]
+            let gb_i = ga_i
+            while gb_i < 4u64 {
+                let gb = el.grads[gb_i]
+                let val = el.vol * (gb[0] * sga0 + gb[1] * sga1 + gb[2] * sga2)
+                g_ab[ga_i][gb_i] = val
+                g_ab[gb_i][ga_i] = val
+                gb_i += 1u64
+            }
+            ga_i += 1u64
+        }
+
+        let ki = 0u64
+        while ki < 12u64 {
+            let d_i = el.dofs[ki]
+            if !fixed_dof_set.contains(d_i) {
+                let na_i = ki / 3u64
+                let ci_i = ki % 3u64
+                let kj = ki
+                while kj < 12u64 {
+                    let d_j = el.dofs[kj]
+                    if !fixed_dof_set.contains(d_j) {
+                        let ke = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 { ke += bl[m][ki] * d_bl[m][kj]; m += 1u64 }
+                        ke *= el.vol
+                        let nb_i = kj / 3u64
+                        let cj_i = kj % 3u64
+                        if ci_i == cj_i { ke += g_ab[na_i][nb_i] }
+                        if ke.abs() > 0.0 {
+                            let lo = if d_i <= d_j { d_i } else { d_j }
+                            let hi = if d_i <= d_j { d_j } else { d_i }
+                            triplets.push(cad_core.fem_direct.SparseTriplet { row: lo, col: hi, val: ke })
+                        }
+                    }
+                    kj += 1u64
+                }
+            }
+            ki += 1u64
+        }
+        e_idx += 1u64
+    }
+
+    if diag_reg > 0.0 {
+        let max_d = 0.0f64
+        for t in triplets {
+            if t.row == t.col && t.val.abs() > max_d { max_d = t.val.abs() }
+        }
+        let sr = diag_reg * max_d
+        let scaled_reg = if sr > 1e-6 { sr } else { 1e-6 }
+        let d = 0u64
+        while d < n_dof {
+            if !fixed_dof_set.contains(d) {
+                triplets.push(cad_core.fem_direct.SparseTriplet { row: d, col: d, val: scaled_reg })
+            }
+            d += 1u64
+        }
+    }
+    for fd in fixed_list {
+        triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+    }
+    let k_t = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+    TlAssembly { f_int: f_int, k_t: k_t, cauchy_vm: cauchy_vm }
+}
+
+/// Solves 3D Total-Lagrangian large-deformation (`NLGEOM`) FEM via incremental Newton-Raphson.
+pub fn solve_nlgeom_fem(input: NlgeomInput) -> NlgeomResult fails { FemNonlinearError } {
+    let n_nodes = input.nodes_mm.len()
+    if n_nodes < 4u64 || input.tets.is_empty() {
+        fail FemNonlinearError { message: "NLGEOM FEM requires at least 4 nodes and 1 Tet4 element" }
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio <= -0.9
+        || input.poissons_ratio >= 0.495
+    {
+        fail FemNonlinearError { message: "Invalid elastic constants for NLGEOM FEM" }
+    }
+    let n_dof = n_nodes * 3u64
+    for p in input.nodes_mm {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            fail FemNonlinearError { message: "NLGEOM mesh contains non-finite node coordinates" }
+        }
+    }
+    let fixed_dof_set: Set<u64> = Set.new()
+    for nid in input.fixed_nodes {
+        if nid >= n_nodes { fail FemNonlinearError { message: "NLGEOM fixed node ${nid} out of bounds" } }
+        let _ = fixed_dof_set.insert(3u64 * nid)
+        let _ = fixed_dof_set.insert(3u64 * nid + 1u64)
+        let _ = fixed_dof_set.insert(3u64 * nid + 2u64)
+    }
+    for fd in input.fixed_dofs {
+        if fd.node >= n_nodes || fd.axis >= 3u64 {
+            fail FemNonlinearError { message: "NLGEOM fixed DOF out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * fd.node + fd.axis)
+    }
+    try {
+        cad_core.fem_direct.verify_rigid_body_constraints(
+            input.nodes_mm.view_of(),
+            fixed_dof_set,
+            input.tets.view_of(),
+        )?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+    let fixed_list = fixed_dof_set.items()
+
+    let f_ext_full = fill_f64(n_dof, 0.0)
+    for nf in input.nodal_forces_n {
+        if nf.node >= n_nodes { fail FemNonlinearError { message: "NLGEOM force node ${nf.node} out of bounds" } }
+        let axis = 0u64
+        while axis < 3u64 {
+            let fc = nf.force[axis]
+            if !fc.is_finite() { fail FemNonlinearError { message: "Non-finite NLGEOM force component" } }
+            let d = 3u64 * nf.node + axis
+            if !fixed_dof_set.contains(d) { f_ext_full[d] += fc }
+            axis += 1u64
+        }
+    }
+    let f_sq = 0.0f64
+    for v in f_ext_full { f_sq += v * v }
+    let f_full_norm = f_sq.sqrt()
+    if !f_full_norm.is_finite() || f_full_norm < 1e-12 {
+        fail FemNonlinearError { message: "NLGEOM FEM requires finite non-zero external load on free DOFs" }
+    }
+
+    let d_mat = cad_core.fem_physics.isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio)
+    let elems: Vec<NlElem> = Vec.with_capacity(input.tets.len())
+    for tet in input.tets {
+        if tet[0] >= n_nodes || tet[1] >= n_nodes || tet[2] >= n_nodes || tet[3] >= n_nodes {
+            fail FemNonlinearError { message: "Tet4 node index out of bounds in NLGEOM FEM" }
+        }
+        let vg = match cad_core.fem_physics.tet4_vol_and_grads(
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ) {
+            .Some(x) => x,
+            .None => fail FemNonlinearError { message: "Degenerate Tet4 element in NLGEOM FEM" },
+        }
+        let dofs: [u64; 12] = [
+            3u64 * tet[0], 3u64 * tet[0] + 1u64, 3u64 * tet[0] + 2u64,
+            3u64 * tet[1], 3u64 * tet[1] + 1u64, 3u64 * tet[1] + 2u64,
+            3u64 * tet[2], 3u64 * tet[2] + 1u64, 3u64 * tet[2] + 2u64,
+            3u64 * tet[3], 3u64 * tet[3] + 1u64, 3u64 * tet[3] + 2u64,
+        ]
+        elems.push(NlElem { dofs: dofs, vol: vg.vol, grads: vg.grads })
+    }
+
+    // 1. Small-strain linear baseline at u = 0
+    let u_zero = fill_f64(n_dof, 0.0)
+    let tl0 = assemble_total_lagrangian(
+        u_zero.view_of(), 0.0, n_dof, elems.view_of(), d_mat, fixed_dof_set, fixed_list.view_of(),
+    )?
+    let sol_lin = try {
+        cad_core.fem_direct.solve_sparse_ldlt_spd(tl0.k_t, f_ext_full.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemNonlinearError { message: message },
+    }
+    let linear_max_disp = 0.0f64
+    let li = 0u64
+    while li < n_nodes {
+        let ux = sol_lin.u[3u64 * li]
+        let uy = sol_lin.u[3u64 * li + 1u64]
+        let uz = sol_lin.u[3u64 * li + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > linear_max_disp { linear_max_disp = mag }
+        li += 1u64
+    }
+
+    // 2. Incremental Total-Lagrangian Newton-Raphson with backtracking & adaptive sub-stepping
+    let steps = if input.num_load_steps < 1u64 {
+        1u64
+    } else if input.num_load_steps > 24u64 {
+        24u64
+    } else {
+        input.num_load_steps
+    }
+    let u = fill_f64(n_dof, 0.0)
+    let all_converged = true
+    let total_iters = 0u64
+    let load_disp_curve: Vec<LoadDispPoint> = Vec.with_capacity(steps)
+    let final_vm = fill_f64(elems.len(), 0.0)
+    let lam_cur = 0.0f64
+
+    let step = 1u64
+    while step <= steps {
+        let lam_goal = step.to_f64() / steps.to_f64()
+        let min_d_lam = (1.0 / steps.to_f64()) / 64.0
+        let d_lam = lam_goal - lam_cur
+
+        while lam_cur + 1e-12 < lam_goal {
+            let rem = lam_goal - lam_cur
+            if d_lam > rem { d_lam = rem }
+            let lam = lam_cur + d_lam
+            let tn_raw = f_full_norm * lam
+            let target_norm = if tn_raw > 1e-6 { tn_raw } else { 1e-6 }
+            let u_sub = u.clone()
+            let vm_sub = final_vm.clone()
+            let step_conv = false
+            let inversion_blocked = false
+            let last_inv_err: Option<str> = Option<str>.None
+
+            let iter = 0u64
+            while iter < 19u64 {
+                let tl = assemble_total_lagrangian(
+                    u_sub.view_of(), 0.0, n_dof, elems.view_of(), d_mat, fixed_dof_set, fixed_list.view_of(),
+                )?
+                vm_sub = tl.cauchy_vm
+                let rhs = fill_f64(n_dof, 0.0)
+                let r_norm_sq = 0.0f64
+                let d = 0u64
+                while d < n_dof {
+                    if !fixed_dof_set.contains(d) {
+                        let r = lam * f_ext_full[d] - tl.f_int[d]
+                        rhs[d] = r
+                        r_norm_sq += r * r
+                    }
+                    d += 1u64
+                }
+                let r0 = r_norm_sq.sqrt()
+                if r0.is_finite() && r0 <= 1e-4 * target_norm {
+                    step_conv = true
+                    break
+                }
+                if iter == 18u64 {
+                    break
+                }
+                total_iters += 1u64
+
+                let du_opt: Option<Vec<f64>> = try {
+                    let s = cad_core.fem_direct.solve_sparse_ldlt_spd(tl.k_t, rhs.view_of())?
+                    Option<Vec<f64>>.Some(s.u)
+                } catch {
+                    cad_core.fem_direct.FemDirectError { .. } => Option<Vec<f64>>.None,
+                }
+                let du: Vec<f64> = match du_opt {
+                    .Some(s) => s,
+                    .None => {
+                        let tl_reg = assemble_total_lagrangian(
+                            u_sub.view_of(), 1e-3, n_dof, elems.view_of(), d_mat, fixed_dof_set, fixed_list.view_of(),
+                        )?
+                        try {
+                            let s2 = cad_core.fem_direct.solve_sparse_ldlt_spd(tl_reg.k_t, rhs.view_of())?
+                            s2.u
+                        } catch {
+                            cad_core.fem_direct.FemDirectError { message } => {
+                                last_inv_err = Option<str>.Some(message)
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // Backtracking line search guarding det(F) > 1e-4 and residual non-divergence
+                let alpha = 1.0f64
+                let accepted = false
+                let ls = 0u64
+                while ls < 12u64 {
+                    let u_try = u_sub.clone()
+                    let td = 0u64
+                    while td < n_dof {
+                        if !fixed_dof_set.contains(td) {
+                            u_try[td] += alpha * du[td]
+                        }
+                        td += 1u64
+                    }
+                    let tl_try_opt: Option<TlAssembly> = try {
+                        Option<TlAssembly>.Some(
+                            assemble_total_lagrangian(
+                                u_try.view_of(), 0.0, n_dof, elems.view_of(), d_mat, fixed_dof_set, fixed_list.view_of(),
+                            )?
+                        )
+                    } catch {
+                        FemNonlinearError { message } => {
+                            last_inv_err = Option<str>.Some(message)
+                            Option<TlAssembly>.None
+                        }
+                    }
+                    match tl_try_opt {
+                        .Some(tl_try) => {
+                            let r_try_sq = 0.0f64
+                            let rd = 0u64
+                            while rd < n_dof {
+                                if !fixed_dof_set.contains(rd) {
+                                    let r = lam * f_ext_full[rd] - tl_try.f_int[rd]
+                                    r_try_sq += r * r
+                                }
+                                rd += 1u64
+                            }
+                            let r_try = r_try_sq.sqrt()
+                            if r_try.is_finite() && (r_try <= r0 * 1.02 || r_try <= 1e-4 * target_norm) {
+                                u_sub = u_try
+                                vm_sub = tl_try.cauchy_vm
+                                accepted = true
+                                break
+                            }
+                        }
+                        .None => {}
+                    }
+                    alpha *= 0.5
+                    ls += 1u64
+                }
+                if !accepted {
+                    if last_inv_err.is_some() { inversion_blocked = true }
+                    break
+                }
+                iter += 1u64
+            }
+
+            if step_conv {
+                u = u_sub
+                final_vm = vm_sub
+                lam_cur = lam
+                let next_d = d_lam * 1.5
+                let rem_after = lam_goal - lam_cur
+                d_lam = if next_d < rem_after { next_d } else { rem_after }
+            } else if d_lam > min_d_lam * 1.01 {
+                d_lam *= 0.5
+            } else if inversion_blocked || last_inv_err.is_some() {
+                let msg = last_inv_err ?? "NLGEOM solver aborted: element inversion det(F) <= 1e-4"
+                fail FemNonlinearError { message: msg }
+            } else {
+                all_converged = false
+                break
+            }
+        }
+
+        if !all_converged {
+            break
+        }
+        let step_max = 0.0f64
+        let si = 0u64
+        while si < n_nodes {
+            let ux = u[3u64 * si]
+            let uy = u[3u64 * si + 1u64]
+            let uz = u[3u64 * si + 2u64]
+            let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+            if mag > step_max { step_max = mag }
+            si += 1u64
+        }
+        load_disp_curve.push(LoadDispPoint { load_factor: lam_goal, max_displacement_mm: step_max })
+        step += 1u64
+    }
+
+    let displacements_mm: Vec<[f64; 3]> = Vec.with_capacity(n_nodes)
+    let max_disp = 0.0f64
+    let ni = 0u64
+    while ni < n_nodes {
+        let ux = u[3u64 * ni]
+        let uy = u[3u64 * ni + 1u64]
+        let uz = u[3u64 * ni + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > max_disp { max_disp = mag }
+        displacements_mm.push([ux, uy, uz])
+        ni += 1u64
+    }
+    let max_vm = 0.0f64
+    for v in final_vm { if v > max_vm { max_vm = v } }
+    let stiffening = if max_disp > 1e-12 { linear_max_disp / max_disp } else { 1.0 }
+
+    NlgeomResult {
+        displacements_mm: displacements_mm,
+        max_displacement_mm: max_disp,
+        linear_max_displacement_mm: linear_max_disp,
+        geometric_stiffening_ratio: stiffening,
+        element_cauchy_von_mises_mpa: final_vm,
+        max_cauchy_von_mises_mpa: max_vm,
+        converged: all_converged,
+        total_newton_iterations: total_iters,
+        load_disp_curve: load_disp_curve,
+        dof_count: n_dof,
+    }
+}

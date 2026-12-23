@@ -1,0 +1,1609 @@
+namespace cad_core.fem_physics
+
+// Advanced Multiphysics 3D Tet4 FEM Solvers for Hainbuch CAD:
+// 1. 3D Steady-State Heat Conduction (Dirichlet, Neumann heat flux, Robin convection,
+//    volumetric heat generation, per-component thermal anchoring, First-Law energy balance).
+// 2. 3D Linear Eigenvalue Buckling (K * phi = -lambda * K_G * phi with K-orthonormal Krylov
+//    subspace + Rayleigh-Ritz Jacobi eigendecomposition + residual verification).
+// 3. Coupled 3D Thermo-Mechanical Elasticity (3D temperature field -> thermal strain
+//    eps_th = alpha*(T - T_ref)*I -> Sparse LDL^T -> true Cauchy & von Mises stress recovery).
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/fem_physics.rs`).
+
+pub const THERMAL_BALANCE_STRICT_LIMIT: f64 = 0.01
+pub const THERMAL_BALANCE_FAIL_LIMIT: f64 = 0.05
+
+/// Structured error returned by thermal, buckling, or thermo-mechanical FEM solvers.
+@derive(std.Eq, std.Json)
+pub struct FemPhysicsError {
+    pub message: str,
+}
+
+/// Tet4 positive volume (mm^3) and 4 spatial shape-function gradients (1/mm).
+pub struct Tet4VolGrads {
+    pub vol: f64,
+    pub grads: [[f64; 3]; 4],
+}
+
+/// Nodal point force `(node_index, [fx, fy, fz] in N)`.
+@derive(std.Copy)
+pub struct NodalForce {
+    pub node: u64,
+    pub force: [f64; 3],
+}
+
+/// Single-axis roller Dirichlet constraint `(node_index, axis in 0..=2)`.
+@derive(std.Copy, std.Eq, std.Json)
+pub struct FixedDof {
+    pub node: u64,
+    pub axis: u64,
+}
+
+/// Computes Tet4 positive volume `V` (mm^3) and spatial shape-function gradients `dN/dx, dN/dy, dN/dz`
+/// using a scale-invariant degeneracy test (`|det| > 1e-10 * l_rms^3`).
+pub fn tet4_vol_and_grads(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Option<Tet4VolGrads> {
+    let e1: [f64; 3] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+    let e2: [f64; 3] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+    let e3: [f64; 3] = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]]
+    let e12: [f64; 3] = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]]
+    let e13: [f64; 3] = [p3[0] - p1[0], p3[1] - p1[1], p3[2] - p1[2]]
+    let e23: [f64; 3] = [p3[0] - p2[0], p3[1] - p2[1], p3[2] - p2[2]]
+
+    let sum_l2 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2])
+        + (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2])
+        + (e3[0] * e3[0] + e3[1] * e3[1] + e3[2] * e3[2])
+        + (e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2])
+        + (e13[0] * e13[0] + e13[1] * e13[1] + e13[2] * e13[2])
+        + (e23[0] * e23[0] + e23[1] * e23[1] + e23[2] * e23[2])
+    let l_rms = (sum_l2 / 6.0).sqrt()
+    if !l_rms.is_finite() || l_rms <= 0.0 {
+        return Option<Tet4VolGrads>.None
+    }
+
+    let c00 = e2[1] * e3[2] - e2[2] * e3[1]
+    let c01 = e2[2] * e3[0] - e2[0] * e3[2]
+    let c02 = e2[0] * e3[1] - e2[1] * e3[0]
+    let det = e1[0] * c00 + e1[1] * c01 + e1[2] * c02
+    let sf_raw = 1e-10 * l_rms * l_rms * l_rms
+    let scale_floor = if sf_raw > 1e-300 { sf_raw } else { 1e-300 }
+    if !det.is_finite() || det.abs() <= scale_floor {
+        return Option<Tet4VolGrads>.None
+    }
+    let inv_det = 1.0 / det
+    let vol = det.abs() / 6.0
+
+    let g1: [f64; 3] = [c00 * inv_det, c01 * inv_det, c02 * inv_det]
+    let g2: [f64; 3] = [
+        (e3[1] * e1[2] - e3[2] * e1[1]) * inv_det,
+        (e3[2] * e1[0] - e3[0] * e1[2]) * inv_det,
+        (e3[0] * e1[1] - e3[1] * e1[0]) * inv_det,
+    ]
+    let g3: [f64; 3] = [
+        (e1[1] * e2[2] - e1[2] * e2[1]) * inv_det,
+        (e1[2] * e2[0] - e1[0] * e2[2]) * inv_det,
+        (e1[0] * e2[1] - e1[1] * e2[0]) * inv_det,
+    ]
+    let g0: [f64; 3] = [
+        -(g1[0] + g2[0] + g3[0]),
+        -(g1[1] + g2[1] + g3[1]),
+        -(g1[2] + g2[2] + g3[2]),
+    ]
+    Option<Tet4VolGrads>.Some(Tet4VolGrads {
+        vol: vol,
+        grads: [g0, g1, g2, g3],
+    })
+}
+
+fn tri_area_checked_mm2(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Option<f64> {
+    let ax = p1[0] - p0[0]
+    let ay = p1[1] - p0[1]
+    let az = p1[2] - p0[2]
+    let bx = p2[0] - p0[0]
+    let by = p2[1] - p0[1]
+    let bz = p2[2] - p0[2]
+    let cx = p2[0] - p1[0]
+    let cy = p2[1] - p1[1]
+    let cz = p2[2] - p1[2]
+
+    let la = ax * ax + ay * ay + az * az
+    let lb = bx * bx + by * by + bz * bz
+    let lc = cx * cx + cy * cy + cz * cz
+    let e_max_sq = if la > lb { la } else { lb }
+    if lc > e_max_sq { e_max_sq = lc }
+    if !e_max_sq.is_finite() || e_max_sq <= 0.0 {
+        return Option<f64>.None
+    }
+    let nx = ay * bz - az * by
+    let ny = az * bx - ax * bz
+    let nz = ax * by - ay * bx
+    let two_area = (nx * nx + ny * ny + nz * nz).sqrt()
+    if !two_area.is_finite() || two_area <= 1e-10 * e_max_sq {
+        return Option<f64>.None
+    }
+    Option<f64>.Some(0.5 * two_area)
+}
+
+/// 6x6 isotropic linear-elastic constitutive stiffness matrix `D` in Voigt order `[xx, yy, zz, xy, yz, xz]`.
+pub fn isotropic_d_matrix(e_mpa: f64, nu: f64) -> [[f64; 6]; 6] {
+    let c = e_mpa / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let d11 = c * (1.0 - nu)
+    let d12 = c * nu
+    let g = c * (1.0 - 2.0 * nu) * 0.5
+    [
+        [d11, d12, d12, 0.0, 0.0, 0.0],
+        [d12, d11, d12, 0.0, 0.0, 0.0],
+        [d12, d12, d11, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, g, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, g, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, g],
+    ]
+}
+
+/// 6x12 Tet4 strain-displacement matrix `B` from the 4 spatial shape-function gradients.
+pub fn tet4_b_matrix(grads: [[f64; 3]; 4]) -> [[f64; 12]; 6] {
+    let b: [[f64; 12]; 6] = [[0.0; 12]; 6]
+    let a = 0u64
+    while a < 4u64 {
+        let gx = grads[a][0]
+        let gy = grads[a][1]
+        let gz = grads[a][2]
+        let c = 3u64 * a
+        b[0][c] = gx
+        b[1][c + 1u64] = gy
+        b[2][c + 2u64] = gz
+        b[3][c] = gy
+        b[3][c + 1u64] = gx
+        b[4][c + 1u64] = gz
+        b[4][c + 2u64] = gy
+        b[5][c] = gz
+        b[5][c + 2u64] = gx
+        a += 1u64
+    }
+    b
+}
+
+// ============================================================================
+// 1. 3D STEADY-STATE THERMAL ANALYSIS
+// ============================================================================
+
+pub struct ThermalDirichletBc {
+    pub node_indices: Vec<u64>,
+    pub temperature_c: f64,
+}
+
+pub struct ThermalConvectionBc {
+    pub surface_tris: Vec<[u64; 3]>,
+    pub h_w_m2k: f64,
+    pub t_ambient_c: f64,
+}
+
+pub struct ThermalHeatFluxBc {
+    pub surface_tris: Vec<[u64; 3]>,
+    pub flux_w_m2: f64,
+}
+
+pub struct ThermalAnalysisInput {
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+    pub conductivity_w_mk: f64,
+    pub internal_heat_w_m3: f64,
+    pub dirichlet_bcs: Vec<ThermalDirichletBc>,
+    pub convection_bcs: Vec<ThermalConvectionBc>,
+    pub heat_flux_bcs: Vec<ThermalHeatFluxBc>,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ThermalBalanceStatus {
+    Balanced,
+    Warning,
+    Imbalanced,
+}
+
+pub fn classify_thermal_balance(heat_balance_error_rel: f64) -> ThermalBalanceStatus {
+    if !heat_balance_error_rel.is_finite() || heat_balance_error_rel > THERMAL_BALANCE_FAIL_LIMIT {
+        ThermalBalanceStatus.Imbalanced
+    } else if heat_balance_error_rel > THERMAL_BALANCE_STRICT_LIMIT {
+        ThermalBalanceStatus.Warning
+    } else {
+        ThermalBalanceStatus.Balanced
+    }
+}
+
+pub struct ThermalAnalysisResult {
+    pub temperatures_c: Vec<f64>,
+    pub min_temp_c: f64,
+    pub max_temp_c: f64,
+    pub element_flux_w_m2: Vec<[f64; 3]>,
+    pub max_heat_flux_w_m2: f64,
+    pub relative_residual: f64,
+    pub dof_count: u64,
+    pub applied_dirichlet_nodes: u64,
+    pub applied_convection_tris: u64,
+    pub applied_heat_flux_tris: u64,
+    pub heat_balance_error_rel: f64,
+    pub balance_status: ThermalBalanceStatus,
+    pub energy_balance_passed: bool,
+    pub quality: Option<cad_core.fem_direct.FemQualityReport>,
+    pub warnings: Vec<str>,
+}
+
+fn fill_f64(n: u64, val: f64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { v.push(val); i += 1u64 }
+    v
+}
+
+fn fill_bool(n: u64, val: bool) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { v.push(val); i += 1u64 }
+    v
+}
+
+/// Solves 3D steady-state heat conduction `K_th * T = Q` on a Tet4 mesh via Direct Sparse LDL^T
+/// with strict BC validation, per-component thermal anchoring, and First-Law energy balance check.
+pub fn solve_steady_state_thermal(
+    input: ThermalAnalysisInput,
+) -> ThermalAnalysisResult fails { FemPhysicsError } {
+    let n = input.nodes_mm.len()
+    if n < 4u64 || input.tets.is_empty() {
+        fail FemPhysicsError { message: "Thermal FEM requires at least 4 nodes and 1 Tet4 element" }
+    }
+    if !input.conductivity_w_mk.is_finite() || input.conductivity_w_mk <= 0.0 {
+        fail FemPhysicsError { message: "Thermal conductivity must be finite and > 0 W/(m*K)" }
+    }
+    if !input.internal_heat_w_m3.is_finite() {
+        fail FemPhysicsError { message: "Thermal internal heat generation must be finite" }
+    }
+    for p in input.nodes_mm {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            fail FemPhysicsError { message: "Thermal mesh contains non-finite node coordinates" }
+        }
+    }
+
+    let warnings: Vec<str> = Vec.new()
+    let k_mm = input.conductivity_w_mk * 1e-3
+    let q_dot_mm = input.internal_heat_w_m3 * 1e-9
+
+    let fixed_t: Map<u64, f64> = Map.new()
+    let dup_dirichlet = 0u64
+    for bc in input.dirichlet_bcs {
+        if !bc.temperature_c.is_finite() || bc.temperature_c < -273.15 {
+            fail FemPhysicsError {
+                message: "Thermal Dirichlet temperature must be finite and >= -273.15 C",
+            }
+        }
+        for nid in bc.node_indices {
+            if nid >= n {
+                fail FemPhysicsError {
+                    message: "Thermal Dirichlet node index ${nid} out of bounds (num_nodes=${n})",
+                }
+            }
+            match fixed_t.lookup(nid) {
+                .Some(prev) => {
+                    if (prev - bc.temperature_c).abs() > 1e-6 {
+                        let ps = cad_core.sha256.fmt_f64_fixed(prev, 4u64)
+                        let ns = cad_core.sha256.fmt_f64_fixed(bc.temperature_c, 4u64)
+                        fail FemPhysicsError {
+                            message: "Conflicting thermal Dirichlet temperatures on node ${nid}: ${ps} C vs ${ns} C",
+                        }
+                    }
+                    dup_dirichlet += 1u64
+                }
+                .None => {
+                    fixed_t.insert(nid, bc.temperature_c)
+                }
+            }
+        }
+    }
+    if dup_dirichlet > 0u64 {
+        warnings.push("${dup_dirichlet} identische doppelte Dirichlet-Temperaturbedingungen dedupliziert")
+    }
+
+    let conv_nodes: Set<u64> = Set.new()
+    let applied_conv_tris = 0u64
+    for conv in input.convection_bcs {
+        if !conv.h_w_m2k.is_finite()
+            || conv.h_w_m2k < 0.0
+            || !conv.t_ambient_c.is_finite()
+            || conv.t_ambient_c < -273.15
+        {
+            fail FemPhysicsError {
+                message: "Invalid thermal convection parameters (h >= 0, T_amb >= -273.15 C)",
+            }
+        }
+        for tri in conv.surface_tris {
+            if tri[0] >= n || tri[1] >= n || tri[2] >= n {
+                fail FemPhysicsError { message: "Thermal convection triangle references node index >= ${n}" }
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                fail FemPhysicsError { message: "Thermal convection triangle contains duplicate vertices" }
+            }
+            if conv.h_w_m2k > 0.0
+                && tri_area_checked_mm2(input.nodes_mm[tri[0]], input.nodes_mm[tri[1]], input.nodes_mm[tri[2]]).is_some()
+            {
+                applied_conv_tris += 1u64
+                let _ = conv_nodes.insert(tri[0])
+                let _ = conv_nodes.insert(tri[1])
+                let _ = conv_nodes.insert(tri[2])
+            }
+        }
+    }
+
+    let applied_hf_tris = 0u64
+    for hf in input.heat_flux_bcs {
+        if !hf.flux_w_m2.is_finite() {
+            fail FemPhysicsError { message: "Invalid thermal heat flux (must be finite)" }
+        }
+        for tri in hf.surface_tris {
+            if tri[0] >= n || tri[1] >= n || tri[2] >= n {
+                fail FemPhysicsError { message: "Thermal heat flux triangle references node index >= ${n}" }
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                fail FemPhysicsError { message: "Thermal heat flux triangle contains duplicate vertices" }
+            }
+            if tri_area_checked_mm2(input.nodes_mm[tri[0]], input.nodes_mm[tri[1]], input.nodes_mm[tri[2]]).is_some() {
+                applied_hf_tris += 1u64
+            }
+        }
+    }
+
+    if fixed_t.is_empty() && applied_conv_tris == 0u64 {
+        fail FemPhysicsError {
+            message: "Thermal problem is singular: specify at least one fixed temperature or positive-area convection BC",
+        }
+    }
+
+    // Per-component thermal anchoring check
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let ai = 0u64
+    while ai < n { adj.push(Vec.new()); ai += 1u64 }
+    let active_node = fill_bool(n, false)
+    for tet in input.tets {
+        if tet[0] >= n || tet[1] >= n || tet[2] >= n || tet[3] >= n {
+            fail FemPhysicsError { message: "Tet4 node index out of bounds" }
+        }
+        let a = 0u64
+        while a < 4u64 {
+            active_node[tet[a]] = true
+            let b = a + 1u64
+            while b < 4u64 {
+                adj[tet[a]].push(tet[b])
+                adj[tet[b]].push(tet[a])
+                b += 1u64
+            }
+            a += 1u64
+        }
+    }
+    let visited = fill_bool(n, false)
+    let comp_id = 0u64
+    let start = 0u64
+    while start < n {
+        if !active_node[start] || visited[start] {
+            start += 1u64
+            continue
+        }
+        comp_id += 1u64
+        visited[start] = true
+        let queue: Vec<u64> = Vec.new()
+        queue.push(start)
+        let head = 0u64
+        let anchored = false
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1u64
+            if fixed_t.contains(u) || conv_nodes.contains(u) {
+                anchored = true
+            }
+            for v in adj[u] {
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        if !anchored {
+            fail FemPhysicsError {
+                message: "Thermal problem is singular on disconnected component #${comp_id}: no fixed temperature or convection BC on component",
+            }
+        }
+        start += 1u64
+    }
+
+    let raw_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(input.tets.len() * 10u64)
+    let rhs = fill_f64(n, 0.0)
+    let q_gen_total_w = 0.0f64
+
+    for tet in input.tets {
+        let vg = match tet4_vol_and_grads(
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ) {
+            .Some(x) => x,
+            .None => fail FemPhysicsError { message: "Degenerate Tet4 element encountered in thermal FEM" },
+        }
+        let a = 0u64
+        while a < 4u64 {
+            let b = a
+            while b < 4u64 {
+                let dot = vg.grads[a][0] * vg.grads[b][0]
+                    + vg.grads[a][1] * vg.grads[b][1]
+                    + vg.grads[a][2] * vg.grads[b][2]
+                raw_triplets.push(cad_core.fem_direct.SparseTriplet {
+                    row: tet[a],
+                    col: tet[b],
+                    val: k_mm * vg.vol * dot,
+                })
+                b += 1u64
+            }
+            if q_dot_mm != 0.0 {
+                rhs[tet[a]] += q_dot_mm * vg.vol * 0.25
+            }
+            a += 1u64
+        }
+        q_gen_total_w += q_dot_mm * vg.vol
+    }
+
+    // Robin convective surface triangles
+    for conv in input.convection_bcs {
+        let h_mm = conv.h_w_m2k * 1e-6
+        if h_mm == 0.0 {
+            continue
+        }
+        for tri in conv.surface_tris {
+            match tri_area_checked_mm2(input.nodes_mm[tri[0]], input.nodes_mm[tri[1]], input.nodes_mm[tri[2]]) {
+                .Some(area) => {
+                    let diag = h_mm * area / 6.0
+                    let off = h_mm * area / 12.0
+                    let load = h_mm * area * conv.t_ambient_c / 3.0
+                    let a = 0u64
+                    while a < 3u64 {
+                        rhs[tri[a]] += load
+                        raw_triplets.push(cad_core.fem_direct.SparseTriplet { row: tri[a], col: tri[a], val: diag })
+                        let b = a + 1u64
+                        while b < 3u64 {
+                            raw_triplets.push(cad_core.fem_direct.SparseTriplet { row: tri[a], col: tri[b], val: off })
+                            b += 1u64
+                        }
+                        a += 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // Neumann heat flux triangles
+    let q_flux_total_w = 0.0f64
+    for hf in input.heat_flux_bcs {
+        let q_mm = hf.flux_w_m2 * 1e-6
+        for tri in hf.surface_tris {
+            match tri_area_checked_mm2(input.nodes_mm[tri[0]], input.nodes_mm[tri[1]], input.nodes_mm[tri[2]]) {
+                .Some(area) => {
+                    let load = q_mm * area / 3.0
+                    rhs[tri[0]] += load
+                    rhs[tri[1]] += load
+                    rhs[tri[2]] += load
+                    q_flux_total_w += q_mm * area
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let k_raw = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n, raw_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    let rhs_raw = rhs.clone()
+
+    // Exact symmetric Dirichlet elimination
+    let final_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(raw_triplets.len() + n)
+    for t in raw_triplets {
+        let rf = fixed_t.lookup(t.row)
+        let cf = fixed_t.lookup(t.col)
+        match rf {
+            .None => {
+                match cf {
+                    .None => final_triplets.push(t),
+                    .Some(tc) => { rhs[t.row] -= t.val * tc }
+                }
+            }
+            .Some(tr) => {
+                match cf {
+                    .None => { rhs[t.col] -= t.val * tr }
+                    .Some(_) => {}
+                }
+            }
+        }
+    }
+    let fkeys = fixed_t.keys()
+    for nid in fkeys {
+        let t_val = fixed_t.lookup(nid) ?? 0.0
+        final_triplets.push(cad_core.fem_direct.SparseTriplet { row: nid, col: nid, val: 1.0 })
+        rhs[nid] = t_val
+    }
+
+    let k_mat = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n, final_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    let sol = try {
+        cad_core.fem_direct.solve_sparse_ldlt_spd(k_mat, rhs.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    if !sol.rel_res.is_finite() || sol.rel_res > 1e-5 {
+        let rrs = cad_core.sha256.fmt_f64_sci(sol.rel_res, 3u64)
+        fail FemPhysicsError { message: "Thermal FEM solver residual too large (rel_res=${rrs} > 1e-5)" }
+    }
+    let temps = sol.u
+
+    // Global First-Law steady-state energy balance check
+    let kt_raw = cad_core.fem_direct.SparseSymCsc.matvec(k_raw, temps.view_of())
+    let q_dir_in_w = 0.0f64
+    let q_dir_abs_w = 0.0f64
+    for nid in fkeys {
+        let r_i = kt_raw[nid] - rhs_raw[nid]
+        q_dir_in_w += r_i
+        q_dir_abs_w += r_i.abs()
+    }
+    let q_conv_in_w = 0.0f64
+    let q_conv_abs_w = 0.0f64
+    for conv in input.convection_bcs {
+        let h_mm = conv.h_w_m2k * 1e-6
+        if h_mm == 0.0 { continue }
+        for tri in conv.surface_tris {
+            match tri_area_checked_mm2(input.nodes_mm[tri[0]], input.nodes_mm[tri[1]], input.nodes_mm[tri[2]]) {
+                .Some(area) => {
+                    let t_avg = (temps[tri[0]] + temps[tri[1]] + temps[tri[2]]) / 3.0
+                    let dq = h_mm * area * (conv.t_ambient_c - t_avg)
+                    q_conv_in_w += dq
+                    q_conv_abs_w += dq.abs()
+                }
+                .None => {}
+            }
+        }
+    }
+    let q_net_w = q_gen_total_w + q_flux_total_w + q_conv_in_w + q_dir_in_w
+    let q_scale_w = q_gen_total_w.abs() + q_flux_total_w.abs() + q_conv_abs_w + q_dir_abs_w
+    let t_abs_max = 1.0f64
+    for t in temps {
+        if t.abs() > t_abs_max { t_abs_max = t.abs() }
+    }
+    let k_diag_sum = 0.0f64
+    for t in raw_triplets {
+        if t.row == t.col { k_diag_sum += t.val.abs() }
+    }
+    let rf_raw = k_diag_sum * t_abs_max * 1e-11
+    let q_roundoff_floor_w = if rf_raw > 1e-9 { rf_raw } else { 1e-9 }
+    let heat_balance_error_rel = if q_scale_w > q_roundoff_floor_w {
+        q_net_w.abs() / q_scale_w
+    } else {
+        0.0
+    }
+    let balance_status = classify_thermal_balance(heat_balance_error_rel)
+    let energy_balance_passed = balance_status != ThermalBalanceStatus.Imbalanced
+    if balance_status == ThermalBalanceStatus.Imbalanced {
+        let es = cad_core.sha256.fmt_f64_sci(heat_balance_error_rel, 3u64)
+        let qns = cad_core.sha256.fmt_f64_sci(q_net_w, 3u64)
+        fail FemPhysicsError {
+            message: "Thermal FEM energy balance violated: rel_err=${es} > 0.05 (net Q=${qns} W)",
+        }
+    }
+    if balance_status == ThermalBalanceStatus.Warning {
+        let es = cad_core.sha256.fmt_f64_sci(heat_balance_error_rel, 3u64)
+        let qns = cad_core.sha256.fmt_f64_sci(q_net_w, 3u64)
+        warnings.push("Wärmebilanz-Residuum erhöht: ${es} > 0.01 (Netto=${qns} W)")
+    }
+
+    let min_t = std.f64.INFINITY
+    let max_t = std.f64.NEG_INFINITY
+    for t in temps {
+        if t < min_t { min_t = t }
+        if t > max_t { max_t = t }
+    }
+
+    let elem_flux: Vec<[f64; 3]> = Vec.with_capacity(input.tets.len())
+    let max_flux = 0.0f64
+    let fscale = -input.conductivity_w_mk * 1000.0
+    for tet in input.tets {
+        match tet4_vol_and_grads(
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ) {
+            .Some(vg) => {
+                let gx = 0.0f64
+                let gy = 0.0f64
+                let gz = 0.0f64
+                let a = 0u64
+                while a < 4u64 {
+                    let ta = temps[tet[a]]
+                    gx += vg.grads[a][0] * ta
+                    gy += vg.grads[a][1] * ta
+                    gz += vg.grads[a][2] * ta
+                    a += 1u64
+                }
+                let qx = fscale * gx
+                let qy = fscale * gy
+                let qz = fscale * gz
+                let qmag = (qx * qx + qy * qy + qz * qz).sqrt()
+                if qmag > max_flux { max_flux = qmag }
+                elem_flux.push([qx, qy, qz])
+            }
+            .None => elem_flux.push([0.0, 0.0, 0.0]),
+        }
+    }
+
+    let empty_vm: [f64; 0] = []
+    let quality = cad_core.fem_direct.compute_tet4_quality_and_zz_error(
+        input.nodes_mm.view_of(),
+        input.tets.view_of(),
+        empty_vm,
+    )
+    for w in quality.warnings {
+        warnings.push(w.clone())
+    }
+
+    ThermalAnalysisResult {
+        temperatures_c: temps,
+        min_temp_c: min_t,
+        max_temp_c: max_t,
+        element_flux_w_m2: elem_flux,
+        max_heat_flux_w_m2: max_flux,
+        relative_residual: sol.rel_res,
+        dof_count: n,
+        applied_dirichlet_nodes: fixed_t.len(),
+        applied_convection_tris: applied_conv_tris,
+        applied_heat_flux_tris: applied_hf_tris,
+        heat_balance_error_rel: heat_balance_error_rel,
+        balance_status: balance_status,
+        energy_balance_passed: energy_balance_passed,
+        quality: Option<cad_core.fem_direct.FemQualityReport>.Some(quality),
+        warnings: warnings,
+    }
+}
+
+// ============================================================================
+// 2. 3D LINEAR EIGENVALUE BUCKLING ANALYSIS (K * phi = -lambda * K_G * phi)
+// ============================================================================
+
+pub struct BucklingAnalysisInput {
+    pub nodes_mm: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub fixed_nodes: Vec<u64>,
+    pub nodal_forces_n: Vec<NodalForce>,
+    pub num_modes: u64,
+}
+
+@derive(std.Json)
+pub struct BucklingMode {
+    pub load_factor: f64,
+    pub mode_shape: Vec<f64>,
+}
+
+@derive(std.Json)
+pub struct BucklingAnalysisResult {
+    pub critical_load_factor: f64,
+    pub buckling_safe: bool,
+    pub pre_buckling_max_disp_mm: f64,
+    pub modes: Vec<BucklingMode>,
+    pub dof_count: u64,
+    pub max_eigen_residual: f64,
+}
+
+struct BucklingElemCache {
+    tet: [u64; 4],
+    vol: f64,
+    grads: [[f64; 3]; 4],
+    b: [[f64; 12]; 6],
+}
+
+@derive(std.Copy)
+struct PosEigPair {
+    mu: f64,
+    col: u64,
+}
+
+fn k_orth_normalize(
+    mut vec_v: Vec<f64>,
+    prev_v: [Vec<f64>],
+    prev_kv: [Vec<f64>],
+    fixed_dofs: Set<u64>,
+    k_mat: cad_core.fem_direct.SparseSymCsc,
+) -> Option<Vec<f64>> {
+    let n = vec_v.len()
+    let pass = 0u64
+    while pass < 2u64 {
+        let pi = 0u64
+        while pi < prev_v.len() {
+            let proj = 0.0f64
+            let i = 0u64
+            while i < n {
+                proj += vec_v[i] * prev_kv[pi][i]
+                i += 1u64
+            }
+            let j = 0u64
+            while j < n {
+                vec_v[j] -= proj * prev_v[pi][j]
+                j += 1u64
+            }
+            pi += 1u64
+        }
+        let fitems = fixed_dofs.items()
+        for fd in fitems {
+            vec_v[fd] = 0.0
+        }
+        pass += 1u64
+    }
+    let kv = cad_core.fem_direct.SparseSymCsc.matvec(k_mat, vec_v.view_of())
+    let knorm_sq = 0.0f64
+    let i = 0u64
+    while i < n {
+        knorm_sq += vec_v[i] * kv[i]
+        i += 1u64
+    }
+    if !knorm_sq.is_finite() || knorm_sq <= 1e-28 {
+        return Option<Vec<f64>>.None
+    }
+    let inv = 1.0 / knorm_sq.sqrt()
+    let k = 0u64
+    while k < n {
+        vec_v[k] *= inv
+        kv[k] *= inv
+        k += 1u64
+    }
+    Option<Vec<f64>>.Some(move kv)
+}
+
+fn gen_deterministic_vec(n_dof: u64, fixed_dofs: Set<u64>, mut seed: u64) -> Vec<f64> {
+    let v = fill_f64(n_dof, 0.0)
+    let denom = 9007199254740992.0f64
+    let i = 0u64
+    while i < n_dof {
+        if !fixed_dofs.contains(i) {
+            seed = std.u64.wrapping_add(
+                std.u64.wrapping_mul(seed, 6364136223846793005u64),
+                1442695040888963407u64,
+            )
+            v[i] = (seed >> 11u64).to_f64() / denom - 0.5
+        }
+        i += 1u64
+    }
+    v
+}
+
+/// Solves 3D linear eigenvalue buckling `K * phi = -lambda * K_G * phi` on a Tet4 mesh.
+pub fn solve_linear_buckling(
+    input: BucklingAnalysisInput,
+) -> BucklingAnalysisResult fails { FemPhysicsError } {
+    let n_nodes = input.nodes_mm.len()
+    let n_dof = n_nodes * 3u64
+    if n_nodes < 4u64 || input.tets.is_empty() {
+        fail FemPhysicsError { message: "Buckling FEM requires at least 4 nodes and 1 Tet4 element" }
+    }
+    for p in input.nodes_mm {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            fail FemPhysicsError { message: "Buckling mesh contains non-finite node coordinates" }
+        }
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio < 0.0
+        || input.poissons_ratio >= 0.495
+    {
+        fail FemPhysicsError { message: "Invalid Young's modulus or Poisson's ratio for buckling analysis" }
+    }
+    if input.fixed_nodes.is_empty() {
+        fail FemPhysicsError { message: "Buckling FEM requires at least one fixed support node" }
+    }
+    if input.nodal_forces_n.is_empty() {
+        fail FemPhysicsError { message: "Buckling FEM requires non-zero applied loads" }
+    }
+
+    let fixed_dofs: Set<u64> = Set.new()
+    for nid in input.fixed_nodes {
+        if nid >= n_nodes {
+            fail FemPhysicsError { message: "Buckling fixed node index ${nid} out of bounds (num_nodes=${n_nodes})" }
+        }
+        let _ = fixed_dofs.insert(3u64 * nid)
+        let _ = fixed_dofs.insert(3u64 * nid + 1u64)
+        let _ = fixed_dofs.insert(3u64 * nid + 2u64)
+    }
+    try {
+        cad_core.fem_direct.verify_rigid_body_constraints(
+            input.nodes_mm.view_of(),
+            fixed_dofs,
+            input.tets.view_of(),
+        )?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+
+    let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio)
+    let k_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(input.tets.len() * 78u64)
+    let elems: Vec<BucklingElemCache> = Vec.with_capacity(input.tets.len())
+
+    for tet in input.tets {
+        if tet[0] >= n_nodes || tet[1] >= n_nodes || tet[2] >= n_nodes || tet[3] >= n_nodes {
+            fail FemPhysicsError { message: "Tet4 node index out of bounds" }
+        }
+        let vg = match tet4_vol_and_grads(
+            input.nodes_mm[tet[0]],
+            input.nodes_mm[tet[1]],
+            input.nodes_mm[tet[2]],
+            input.nodes_mm[tet[3]],
+        ) {
+            .Some(x) => x,
+            .None => fail FemPhysicsError {
+                message: "Degenerate or inverted Tet4 element encountered in linear buckling analysis",
+            },
+        }
+        let b = tet4_b_matrix(vg.grads)
+        let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+        let i = 0u64
+        while i < 6u64 {
+            let j = 0u64
+            while j < 12u64 {
+                let s = 0.0f64
+                let m = 0u64
+                while m < 6u64 {
+                    s += d_mat[i][m] * b[m][j]
+                    m += 1u64
+                }
+                db[i][j] = s
+                j += 1u64
+            }
+            i += 1u64
+        }
+        let dofs: [u64; 12] = [
+            3u64 * tet[0], 3u64 * tet[0] + 1u64, 3u64 * tet[0] + 2u64,
+            3u64 * tet[1], 3u64 * tet[1] + 1u64, 3u64 * tet[1] + 2u64,
+            3u64 * tet[2], 3u64 * tet[2] + 1u64, 3u64 * tet[2] + 2u64,
+            3u64 * tet[3], 3u64 * tet[3] + 1u64, 3u64 * tet[3] + 2u64,
+        ]
+        let ri = 0u64
+        while ri < 12u64 {
+            if !fixed_dofs.contains(dofs[ri]) {
+                let rj = ri
+                while rj < 12u64 {
+                    if !fixed_dofs.contains(dofs[rj]) {
+                        let ke = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 {
+                            ke += b[m][ri] * db[m][rj]
+                            m += 1u64
+                        }
+                        ke *= vg.vol
+                        if ke.abs() > 0.0 {
+                            k_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                row: dofs[ri],
+                                col: dofs[rj],
+                                val: ke,
+                            })
+                        }
+                    }
+                    rj += 1u64
+                }
+            }
+            ri += 1u64
+        }
+        elems.push(BucklingElemCache { tet: tet, vol: vg.vol, grads: vg.grads, b: b })
+    }
+
+    let fixed_list = fixed_dofs.items()
+    for fd in fixed_list {
+        k_triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+    }
+
+    let f_vec = fill_f64(n_dof, 0.0)
+    for nf in input.nodal_forces_n {
+        if nf.node >= n_nodes {
+            fail FemPhysicsError { message: "Buckling force node index ${nf.node} out of bounds" }
+        }
+        let c = 0u64
+        while c < 3u64 {
+            let fc = nf.force[c]
+            if !fc.is_finite() {
+                fail FemPhysicsError { message: "Non-finite buckling force component on node ${nf.node}" }
+            }
+            let d = 3u64 * nf.node + c
+            if !fixed_dofs.contains(d) {
+                f_vec[d] += fc
+            }
+            c += 1u64
+        }
+    }
+    let f_norm_sq = 0.0f64
+    for v in f_vec { f_norm_sq += v * v }
+    if !f_norm_sq.is_finite() || f_norm_sq < 1e-18 {
+        fail FemPhysicsError { message: "Net applied buckling load on free DOFs is zero or non-finite" }
+    }
+
+    let k_mat = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, k_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    let factor = try {
+        cad_core.fem_direct.SparseLdltFactor.factorize(k_mat)?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    if !cad_core.fem_direct.SparseLdltFactor.is_spd(factor) {
+        fail FemPhysicsError { message: "Elastic stiffness matrix K is not SPD for buckling" }
+    }
+    let u0 = cad_core.fem_direct.SparseLdltFactor.solve(factor, f_vec.view_of())
+    let ku0 = cad_core.fem_direct.SparseSymCsc.matvec(k_mat, u0.view_of())
+    let r0 = fill_f64(n_dof, 0.0)
+    let ri = 0u64
+    while ri < n_dof { r0[ri] = f_vec[ri] - ku0[ri]; ri += 1u64 }
+    let du0 = cad_core.fem_direct.SparseLdltFactor.solve(factor, r0.view_of())
+    let ui = 0u64
+    while ui < n_dof {
+        u0[ui] += du0[ui]
+        if !u0[ui].is_finite() {
+            fail FemPhysicsError { message: "Pre-buckling displacement contains non-finite values" }
+        }
+        ui += 1u64
+    }
+    let ku0_chk = cad_core.fem_direct.SparseSymCsc.matvec(k_mat, u0.view_of())
+    let res0_sq = 0.0f64
+    let ci = 0u64
+    while ci < n_dof {
+        let diff = f_vec[ci] - ku0_chk[ci]
+        res0_sq += diff * diff
+        ci += 1u64
+    }
+    let pre_rel_res = (res0_sq / f_norm_sq).sqrt()
+    if !pre_rel_res.is_finite() || pre_rel_res > 1e-4 {
+        let ps = cad_core.sha256.fmt_f64_sci(pre_rel_res, 3u64)
+        fail FemPhysicsError { message: "Pre-buckling linear solve failed tolerance (rel_res=${ps} > 1e-4)" }
+    }
+    let pre_max_disp = 0.0f64
+    let ni = 0u64
+    while ni < n_nodes {
+        let ux = u0[3u64 * ni]
+        let uy = u0[3u64 * ni + 1u64]
+        let uz = u0[3u64 * ni + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > pre_max_disp { pre_max_disp = mag }
+        ni += 1u64
+    }
+
+    // Step 2: Assemble negative geometric stiffness M_g = -K_G on free DOFs
+    let neg_kg_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(elems.len() * 30u64)
+    for el in elems {
+        let ue: [f64; 12] = [
+            u0[3u64 * el.tet[0]], u0[3u64 * el.tet[0] + 1u64], u0[3u64 * el.tet[0] + 2u64],
+            u0[3u64 * el.tet[1]], u0[3u64 * el.tet[1] + 1u64], u0[3u64 * el.tet[1] + 2u64],
+            u0[3u64 * el.tet[2]], u0[3u64 * el.tet[2] + 1u64], u0[3u64 * el.tet[2] + 2u64],
+            u0[3u64 * el.tet[3]], u0[3u64 * el.tet[3] + 1u64], u0[3u64 * el.tet[3] + 2u64],
+        ]
+        let eps: [f64; 6] = [0.0; 6]
+        let ei = 0u64
+        while ei < 6u64 {
+            let s = 0.0f64
+            let ej = 0u64
+            while ej < 12u64 { s += el.b[ei][ej] * ue[ej]; ej += 1u64 }
+            eps[ei] = s
+            ei += 1u64
+        }
+        let sig: [f64; 6] = [0.0; 6]
+        let si = 0u64
+        while si < 6u64 {
+            let s = 0.0f64
+            let sj = 0u64
+            while sj < 6u64 { s += d_mat[si][sj] * eps[sj]; sj += 1u64 }
+            sig[si] = s
+            si += 1u64
+        }
+        let s_mat: [[f64; 3]; 3] = [
+            [sig[0], sig[3], sig[5]],
+            [sig[3], sig[1], sig[4]],
+            [sig[5], sig[4], sig[2]],
+        ]
+        let a = 0u64
+        while a < 4u64 {
+            let ga = el.grads[a]
+            let sga0 = s_mat[0][0] * ga[0] + s_mat[0][1] * ga[1] + s_mat[0][2] * ga[2]
+            let sga1 = s_mat[1][0] * ga[0] + s_mat[1][1] * ga[1] + s_mat[1][2] * ga[2]
+            let sga2 = s_mat[2][0] * ga[0] + s_mat[2][1] * ga[1] + s_mat[2][2] * ga[2]
+            let b = a
+            while b < 4u64 {
+                let gb = el.grads[b]
+                let neg_val = -(el.vol * (gb[0] * sga0 + gb[1] * sga1 + gb[2] * sga2))
+                if neg_val.is_finite() && neg_val != 0.0 {
+                    let c = 0u64
+                    while c < 3u64 {
+                        let da = 3u64 * el.tet[a] + c
+                        let db = 3u64 * el.tet[b] + c
+                        if !fixed_dofs.contains(da) && !fixed_dofs.contains(db) {
+                            neg_kg_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                row: da,
+                                col: db,
+                                val: neg_val,
+                            })
+                        }
+                        c += 1u64
+                    }
+                }
+                b += 1u64
+            }
+            a += 1u64
+        }
+    }
+    let neg_kg = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, neg_kg_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+
+    // Step 3: K-orthonormal Krylov subspace + Jacobi Rayleigh-Ritz diagonalization
+    let target_modes = if input.num_modes < 1u64 {
+        1u64
+    } else if input.num_modes > 6u64 {
+        6u64
+    } else {
+        input.num_modes
+    }
+    let free_count = if n_dof > fixed_dofs.len() { n_dof - fixed_dofs.len() } else { 0u64 }
+    let want_sub = if target_modes * 8u64 > 32u64 { target_modes * 8u64 } else { 32u64 }
+    let cap_sub = if want_sub < 64u64 { want_sub } else { 64u64 }
+    let subspace_dim = if free_count < cap_sub { free_count } else { cap_sub }
+
+    let basis_v: Vec<Vec<f64>> = Vec.with_capacity(subspace_dim)
+    let basis_kv: Vec<Vec<f64>> = Vec.with_capacity(subspace_dim)
+    let seed = 11400714819323198485u64 // 0x9E37_79B9_7F4A_7C15
+
+    let cur0 = gen_deterministic_vec(n_dof, fixed_dofs, mut seed)
+    match k_orth_normalize(mut cur0, basis_v.view_of(), basis_kv.view_of(), fixed_dofs, k_mat) {
+        .Some(kv0) => {
+            basis_v.push(move cur0)
+            basis_kv.push(move kv0)
+        }
+        .None => fail FemPhysicsError { message: "Failed to initialize K-orthonormal buckling Krylov vector" },
+    }
+
+    while basis_v.len() < subspace_dim {
+        let last_idx = basis_v.len() - 1u64
+        let rhs_g = cad_core.fem_direct.SparseSymCsc.matvec(neg_kg, basis_v[last_idx].view_of())
+        let w = cad_core.fem_direct.SparseLdltFactor.solve(factor, rhs_g.view_of())
+        for fd in fixed_list { w[fd] = 0.0 }
+        match k_orth_normalize(mut w, basis_v.view_of(), basis_kv.view_of(), fixed_dofs, k_mat) {
+            .Some(kv) => {
+                basis_v.push(move w)
+                basis_kv.push(move kv)
+            }
+            .None => {
+                let r = gen_deterministic_vec(n_dof, fixed_dofs, mut seed)
+                match k_orth_normalize(mut r, basis_v.view_of(), basis_kv.view_of(), fixed_dofs, k_mat) {
+                    .Some(kv) => {
+                        basis_v.push(move r)
+                        basis_kv.push(move kv)
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+
+    let m = basis_v.len()
+    let neg_kg_v: Vec<Vec<f64>> = Vec.with_capacity(m)
+    for bv in basis_v {
+        neg_kg_v.push(cad_core.fem_direct.SparseSymCsc.matvec(neg_kg, bv.view_of()))
+    }
+    let h_mat: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let hi = 0u64
+    while hi < m { h_mat.push(fill_f64(m, 0.0)); hi += 1u64 }
+    let h_scale = 1e-30f64
+    let i = 0u64
+    while i < m {
+        let j = i
+        while j < m {
+            let val = 0.0f64
+            let k = 0u64
+            while k < n_dof {
+                val += basis_v[i][k] * neg_kg_v[j][k]
+                k += 1u64
+            }
+            h_mat[i][j] = val
+            h_mat[j][i] = val
+            if val.abs() > h_scale { h_scale = val.abs() }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let jacobi_tol = 1e-12 * h_scale
+    let q_mat: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let qi = 0u64
+    while qi < m {
+        let row = fill_f64(m, 0.0)
+        row[qi] = 1.0
+        q_mat.push(move row)
+        qi += 1u64
+    }
+    let max_sweeps = 60u64 * m * (if m > 1u64 { m } else { 1u64 })
+    let sw = 0u64
+    while sw < max_sweeps {
+        let p = 0u64
+        let q = 0u64
+        let max_off = 0.0f64
+        let r = 0u64
+        while r < m {
+            let c = r + 1u64
+            while c < m {
+                let av = h_mat[r][c].abs()
+                if av > max_off {
+                    max_off = av
+                    p = r
+                    q = c
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        if max_off <= jacobi_tol {
+            break
+        }
+        let app = h_mat[p][p]
+        let aqq = h_mat[q][q]
+        let apq = h_mat[p][q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        }
+        let cs = 1.0 / (1.0 + t * t).sqrt()
+        let sn = t * cs
+        h_mat[p][p] = app - t * apq
+        h_mat[q][q] = aqq + t * apq
+        h_mat[p][q] = 0.0
+        h_mat[q][p] = 0.0
+        let k = 0u64
+        while k < m {
+            if k != p && k != q {
+                let hkp = h_mat[k][p]
+                let hkq = h_mat[k][q]
+                let nkp = cs * hkp - sn * hkq
+                let nkq = sn * hkp + cs * hkq
+                h_mat[k][p] = nkp
+                h_mat[p][k] = nkp
+                h_mat[k][q] = nkq
+                h_mat[q][k] = nkq
+            }
+            let rkp = q_mat[k][p]
+            let rkq = q_mat[k][q]
+            q_mat[k][p] = cs * rkp - sn * rkq
+            q_mat[k][q] = sn * rkp + cs * rkq
+            k += 1u64
+        }
+        sw += 1u64
+    }
+
+    let cut_raw = 1e-10 * h_scale
+    let pos_cutoff = if cut_raw > 1e-18 { cut_raw } else { 1e-18 }
+    let pos_eigs: Vec<PosEigPair> = Vec.new()
+    let ei = 0u64
+    while ei < m {
+        let mu = h_mat[ei][ei]
+        if mu.is_finite() && mu > pos_cutoff {
+            pos_eigs.push(PosEigPair { mu: mu, col: ei })
+        }
+        ei += 1u64
+    }
+    // Sort pos_eigs descending by mu (largest mu -> smallest critical load factor 1/mu)
+    let si = 1u64
+    while si < pos_eigs.len() {
+        let key = pos_eigs[si]
+        let sj = si
+        while sj > 0u64 && pos_eigs[sj - 1u64].mu < key.mu {
+            pos_eigs[sj] = pos_eigs[sj - 1u64]
+            sj -= 1u64
+        }
+        pos_eigs[sj] = key
+        si += 1u64
+    }
+
+    let modes: Vec<BucklingMode> = Vec.new()
+    let max_eigen_residual = 0.0f64
+    let cand_i = 0u64
+    while cand_i < pos_eigs.len() && modes.len() < target_modes {
+        let mu = pos_eigs[cand_i].mu
+        let eig_col = pos_eigs[cand_i].col
+        let phi = fill_f64(n_dof, 0.0)
+        let r = 0u64
+        while r < m {
+            let coeff = q_mat[r][eig_col]
+            if coeff.abs() >= 1e-18 {
+                let d = 0u64
+                while d < n_dof {
+                    phi[d] += coeff * basis_v[r][d]
+                    d += 1u64
+                }
+            }
+            r += 1u64
+        }
+        for fd in fixed_list { phi[fd] = 0.0 }
+
+        let kg_phi = cad_core.fem_direct.SparseSymCsc.matvec(neg_kg, phi.view_of())
+        let k_phi = cad_core.fem_direct.SparseSymCsc.matvec(k_mat, phi.view_of())
+        let res_sq = 0.0f64
+        let ref_sq = 0.0f64
+        let d = 0u64
+        while d < n_dof {
+            if !fixed_dofs.contains(d) {
+                let diff = kg_phi[d] - mu * k_phi[d]
+                res_sq += diff * diff
+                let mkp = mu * k_phi[d]
+                ref_sq += mkp * mkp
+            }
+            d += 1u64
+        }
+        let rel_eig_res = if ref_sq > 1e-30 { (res_sq / ref_sq).sqrt() } else { std.f64.INFINITY }
+        if !rel_eig_res.is_finite() || rel_eig_res > 0.05 {
+            if cand_i == 0u64 && modes.is_empty() {
+                let es = cad_core.sha256.fmt_f64_sci(rel_eig_res, 3u64)
+                fail FemPhysicsError {
+                    message: "Leading buckling eigenmode did not converge (rel_eig_res=${es} > 5e-2)",
+                }
+            }
+            cand_i += 1u64
+            continue
+        }
+        if rel_eig_res > max_eigen_residual { max_eigen_residual = rel_eig_res }
+        let max_amp = 1e-12f64
+        for x in phi {
+            if x.abs() > max_amp { max_amp = x.abs() }
+        }
+        let k = 0u64
+        while k < n_dof { phi[k] /= max_amp; k += 1u64 }
+        modes.push(BucklingMode { load_factor: 1.0 / mu, mode_shape: move phi })
+        cand_i += 1u64
+    }
+
+    if modes.is_empty() {
+        fail FemPhysicsError {
+            message: "No compressive buckling mode found (structure may be in pure tension)",
+        }
+    }
+    // Sort ascending by load_factor
+    let mi = 1u64
+    while mi < modes.len() {
+        let key = modes[mi].clone()
+        let mj = mi
+        while mj > 0u64 && modes[mj - 1u64].load_factor > key.load_factor {
+            modes[mj] = modes[mj - 1u64].clone()
+            mj -= 1u64
+        }
+        modes[mj] = key
+        mi += 1u64
+    }
+    let critical = modes[0u64].load_factor
+    BucklingAnalysisResult {
+        critical_load_factor: critical,
+        buckling_safe: critical > 1.0,
+        pre_buckling_max_disp_mm: pre_max_disp,
+        modes: modes,
+        dof_count: n_dof,
+        max_eigen_residual: max_eigen_residual,
+    }
+}
+
+// ============================================================================
+// 3. COUPLED 3D THERMO-MECHANICAL ANALYSIS
+// ============================================================================
+
+pub struct ThermoMechanicalInput {
+    pub thermal: ThermalAnalysisInput,
+    pub ref_temp_c: f64,
+    pub alpha_per_k: f64,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub fixed_nodes: Vec<u64>,
+    pub fixed_dofs: Vec<FixedDof>,
+    pub nodal_forces_n: Vec<NodalForce>,
+}
+
+pub struct ThermoMechanicalResult {
+    pub thermal: ThermalAnalysisResult,
+    pub displacements_mm: Vec<[f64; 3]>,
+    pub max_displacement_mm: f64,
+    pub element_stress_voigt_mpa: Vec<[f64; 6]>,
+    pub element_von_mises_mpa: Vec<f64>,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+    pub relative_residual: f64,
+    pub dof_count: u64,
+    pub ref_temp_c: f64,
+    pub alpha_per_k: f64,
+    pub quality: Option<cad_core.fem_direct.FemQualityReport>,
+}
+
+struct TmElemCache {
+    tet: [u64; 4],
+    b: [[f64; 12]; 6],
+    eps_th: f64,
+}
+
+/// Solves coupled 3D steady-state thermo-mechanical elasticity on a Tet4 mesh.
+pub fn solve_coupled_thermomechanical(
+    input: ThermoMechanicalInput,
+) -> ThermoMechanicalResult fails { FemPhysicsError } {
+    if !input.ref_temp_c.is_finite() {
+        fail FemPhysicsError { message: "Reference temperature ref_temp_c must be finite" }
+    }
+    if !input.alpha_per_k.is_finite() || input.alpha_per_k < 0.0 {
+        fail FemPhysicsError { message: "Thermal expansion coefficient alpha_per_k must be finite and >= 0" }
+    }
+    if !input.youngs_modulus_mpa.is_finite()
+        || input.youngs_modulus_mpa <= 0.0
+        || !input.poissons_ratio.is_finite()
+        || input.poissons_ratio < 0.0
+        || input.poissons_ratio >= 0.495
+    {
+        fail FemPhysicsError { message: "Invalid Young's modulus or Poisson's ratio for thermo-mechanical FEM" }
+    }
+    if !input.yield_strength_mpa.is_finite() || input.yield_strength_mpa <= 0.0 {
+        fail FemPhysicsError { message: "Yield strength yield_strength_mpa must be finite and > 0 MPa" }
+    }
+    let n_nodes = input.thermal.nodes_mm.len()
+    let n_dof = n_nodes * 3u64
+    if input.fixed_nodes.is_empty() && input.fixed_dofs.is_empty() {
+        fail FemPhysicsError { message: "Thermo-mechanical FEM requires at least one fixed support node or DOF" }
+    }
+
+    let fixed_dof_set: Set<u64> = Set.new()
+    for nid in input.fixed_nodes {
+        if nid >= n_nodes {
+            fail FemPhysicsError { message: "Thermo-mechanical fixed node index ${nid} out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * nid)
+        let _ = fixed_dof_set.insert(3u64 * nid + 1u64)
+        let _ = fixed_dof_set.insert(3u64 * nid + 2u64)
+    }
+    for fd in input.fixed_dofs {
+        if fd.node >= n_nodes || fd.axis >= 3u64 {
+            fail FemPhysicsError { message: "Thermo-mechanical fixed DOF (${fd.node}, ${fd.axis}) out of bounds" }
+        }
+        let _ = fixed_dof_set.insert(3u64 * fd.node + fd.axis)
+    }
+    try {
+        cad_core.fem_direct.verify_rigid_body_constraints(
+            input.thermal.nodes_mm.view_of(),
+            fixed_dof_set,
+            input.thermal.tets.view_of(),
+        )?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+
+    let thermal = solve_steady_state_thermal(input.thermal)?
+    if thermal.temperatures_c.len() != n_nodes {
+        fail FemPhysicsError { message: "Thermal temperature vector length mismatch" }
+    }
+
+    let d_mat = isotropic_d_matrix(input.youngs_modulus_mpa, input.poissons_ratio)
+    let bulk3_mpa = input.youngs_modulus_mpa / (1.0 - 2.0 * input.poissons_ratio)
+
+    let k_triplets: Vec<cad_core.fem_direct.SparseTriplet> = Vec.with_capacity(
+        input.thermal.tets.len() * 78u64 + fixed_dof_set.len()
+    )
+    let f_vec = fill_f64(n_dof, 0.0)
+    let elems: Vec<TmElemCache> = Vec.with_capacity(input.thermal.tets.len())
+
+    for tet in input.thermal.tets {
+        let vg = match tet4_vol_and_grads(
+            input.thermal.nodes_mm[tet[0]],
+            input.thermal.nodes_mm[tet[1]],
+            input.thermal.nodes_mm[tet[2]],
+            input.thermal.nodes_mm[tet[3]],
+        ) {
+            .Some(x) => x,
+            .None => fail FemPhysicsError { message: "Degenerate Tet4 element encountered in thermo-mechanical FEM" },
+        }
+        let b = tet4_b_matrix(vg.grads)
+        let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+        let i = 0u64
+        while i < 6u64 {
+            let j = 0u64
+            while j < 12u64 {
+                let s = 0.0f64
+                let m = 0u64
+                while m < 6u64 { s += d_mat[i][m] * b[m][j]; m += 1u64 }
+                db[i][j] = s
+                j += 1u64
+            }
+            i += 1u64
+        }
+        let dofs: [u64; 12] = [
+            3u64 * tet[0], 3u64 * tet[0] + 1u64, 3u64 * tet[0] + 2u64,
+            3u64 * tet[1], 3u64 * tet[1] + 1u64, 3u64 * tet[1] + 2u64,
+            3u64 * tet[2], 3u64 * tet[2] + 1u64, 3u64 * tet[2] + 2u64,
+            3u64 * tet[3], 3u64 * tet[3] + 1u64, 3u64 * tet[3] + 2u64,
+        ]
+        let ri = 0u64
+        while ri < 12u64 {
+            if !fixed_dof_set.contains(dofs[ri]) {
+                let rj = ri
+                while rj < 12u64 {
+                    if !fixed_dof_set.contains(dofs[rj]) {
+                        let ke = 0.0f64
+                        let m = 0u64
+                        while m < 6u64 { ke += b[m][ri] * db[m][rj]; m += 1u64 }
+                        ke *= vg.vol
+                        if ke.abs() > 0.0 {
+                            k_triplets.push(cad_core.fem_direct.SparseTriplet {
+                                row: dofs[ri],
+                                col: dofs[rj],
+                                val: ke,
+                            })
+                        }
+                    }
+                    rj += 1u64
+                }
+            }
+            ri += 1u64
+        }
+
+        let t_mean = 0.25 * (
+            thermal.temperatures_c[tet[0]]
+                + thermal.temperatures_c[tet[1]]
+                + thermal.temperatures_c[tet[2]]
+                + thermal.temperatures_c[tet[3]]
+        )
+        let eps_th = input.alpha_per_k * (t_mean - input.ref_temp_c)
+        let coeff = vg.vol * bulk3_mpa * eps_th
+        let fi = 0u64
+        while fi < 12u64 {
+            if !fixed_dof_set.contains(dofs[fi]) {
+                let div_i = b[0][fi] + b[1][fi] + b[2][fi]
+                f_vec[dofs[fi]] += coeff * div_i
+            }
+            fi += 1u64
+        }
+        elems.push(TmElemCache { tet: tet, b: b, eps_th: eps_th })
+    }
+
+    for nf in input.nodal_forces_n {
+        if nf.node >= n_nodes {
+            fail FemPhysicsError { message: "Thermo-mechanical nodal force index ${nf.node} out of bounds" }
+        }
+        let axis = 0u64
+        while axis < 3u64 {
+            let fc = nf.force[axis]
+            if !fc.is_finite() {
+                fail FemPhysicsError { message: "Non-finite mechanical force on node ${nf.node}" }
+            }
+            let d = 3u64 * nf.node + axis
+            if !fixed_dof_set.contains(d) {
+                f_vec[d] += fc
+            }
+            axis += 1u64
+        }
+    }
+    let fixed_list = fixed_dof_set.items()
+    for fd in fixed_list {
+        k_triplets.push(cad_core.fem_direct.SparseTriplet { row: fd, col: fd, val: 1.0 })
+        f_vec[fd] = 0.0
+    }
+    for v in f_vec {
+        if !v.is_finite() {
+            fail FemPhysicsError { message: "Thermo-mechanical load vector overflowed to non-finite value" }
+        }
+    }
+
+    let k_mat = try {
+        cad_core.fem_direct.SparseSymCsc.try_from_triplets(n_dof, k_triplets.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    let sol = try {
+        cad_core.fem_direct.solve_sparse_ldlt_spd(k_mat, f_vec.view_of())?
+    } catch {
+        cad_core.fem_direct.FemDirectError { message } => fail FemPhysicsError { message: message },
+    }
+    if !sol.rel_res.is_finite() || sol.rel_res > 1e-5 {
+        let rs = cad_core.sha256.fmt_f64_sci(sol.rel_res, 3u64)
+        fail FemPhysicsError { message: "Thermo-mechanical solve exceeded residual tolerance (rel_res=${rs} > 1e-5)" }
+    }
+    let u_vec = sol.u
+
+    let displacements_mm: Vec<[f64; 3]> = Vec.with_capacity(n_nodes)
+    let max_disp = 0.0f64
+    let ni = 0u64
+    while ni < n_nodes {
+        let ux = u_vec[3u64 * ni]
+        let uy = u_vec[3u64 * ni + 1u64]
+        let uz = u_vec[3u64 * ni + 2u64]
+        let mag = (ux * ux + uy * uy + uz * uz).sqrt()
+        if mag > max_disp { max_disp = mag }
+        displacements_mm.push([ux, uy, uz])
+        ni += 1u64
+    }
+
+    // Recover mechanical Cauchy stress sigma = D * (B * u_e - eps_th * [1,1,1,0,0,0])
+    let elem_stress: Vec<[f64; 6]> = Vec.with_capacity(elems.len())
+    let elem_vm: Vec<f64> = Vec.with_capacity(elems.len())
+    let max_vm = 0.0f64
+    for el in elems {
+        let ue: [f64; 12] = [
+            u_vec[3u64 * el.tet[0]], u_vec[3u64 * el.tet[0] + 1u64], u_vec[3u64 * el.tet[0] + 2u64],
+            u_vec[3u64 * el.tet[1]], u_vec[3u64 * el.tet[1] + 1u64], u_vec[3u64 * el.tet[1] + 2u64],
+            u_vec[3u64 * el.tet[2]], u_vec[3u64 * el.tet[2] + 1u64], u_vec[3u64 * el.tet[2] + 2u64],
+            u_vec[3u64 * el.tet[3]], u_vec[3u64 * el.tet[3] + 1u64], u_vec[3u64 * el.tet[3] + 2u64],
+        ]
+        let eps_m: [f64; 6] = [0.0; 6]
+        let ei = 0u64
+        while ei < 6u64 {
+            let s = 0.0f64
+            let ej = 0u64
+            while ej < 12u64 { s += el.b[ei][ej] * ue[ej]; ej += 1u64 }
+            if ei < 3u64 { s -= el.eps_th }
+            eps_m[ei] = s
+            ei += 1u64
+        }
+        let sig: [f64; 6] = [0.0; 6]
+        let si = 0u64
+        while si < 6u64 {
+            let s = 0.0f64
+            let sj = 0u64
+            while sj < 6u64 { s += d_mat[si][sj] * eps_m[sj]; sj += 1u64 }
+            sig[si] = s
+            si += 1u64
+        }
+        let d01 = sig[0] - sig[1]
+        let d12 = sig[1] - sig[2]
+        let d20 = sig[2] - sig[0]
+        let vm = (0.5 * (
+            d01 * d01 + d12 * d12 + d20 * d20
+                + 6.0 * (sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5])
+        )).sqrt()
+        if !vm.is_finite() {
+            fail FemPhysicsError { message: "Thermo-mechanical von Mises stress is non-finite" }
+        }
+        if vm > max_vm { max_vm = vm }
+        elem_stress.push(sig)
+        elem_vm.push(vm)
+    }
+
+    let min_sf = if max_vm > 1e-9 {
+        let raw = input.yield_strength_mpa / max_vm
+        if raw < 999.0 { raw } else { 999.0 }
+    } else {
+        999.0
+    }
+    let quality = cad_core.fem_direct.compute_tet4_quality_and_zz_error(
+        input.thermal.nodes_mm.view_of(),
+        input.thermal.tets.view_of(),
+        elem_vm.view_of(),
+    )
+
+    ThermoMechanicalResult {
+        thermal: thermal,
+        displacements_mm: displacements_mm,
+        max_displacement_mm: max_disp,
+        element_stress_voigt_mpa: elem_stress,
+        element_von_mises_mpa: elem_vm,
+        max_von_mises_mpa: max_vm,
+        min_safety_factor: min_sf,
+        relative_residual: sol.rel_res,
+        dof_count: n_dof,
+        ref_temp_c: input.ref_temp_c,
+        alpha_per_k: input.alpha_per_k,
+        quality: Option<cad_core.fem_direct.FemQualityReport>.Some(quality),
+    }
+}

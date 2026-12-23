@@ -1,0 +1,828 @@
+namespace cad_core.tnp
+
+// TNP 3.0 Persistent Topological Naming Protocol.
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/tnp.rs`):
+// - Persistent logical face keys `(feature_id, role, local_index, split_index)`
+// - Canonical order-independent edge keys `(face_a <= face_b, intersection_index)`
+// - Append-only split-ancestry DAG (`TnpSplitLink`) separating persistent child identity from
+//   parent ancestry and resolution policy (`ExactOne`, `AllDescendants`, `RequireUserSelection`)
+// - Dimensionless scale-invariant TNP 3.0 multi-factor face & edge geometric fingerprints
+// - Strict P0 fail-closed guards: deleted faces (`split_index > 0`), deleted edges on unsplit face
+//   pairs, and symmetric ambiguous splits NEVER silently hijack unrelated surviving entities!
+// - Strict bijective & geometric completeness auditor (`completeness_issues`, `verify_completeness`).
+
+/// Semantic topological role of a B-Rep face created by a parametric feature.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum TnpRole {
+    Unknown,
+    CapBottom,
+    CapTop,
+    Side,
+    FilletBlend,
+    ChamferBevel,
+    ShellOffset,
+    RevolveStart,
+    RevolveEnd,
+    RevolveSide,
+    Imported,
+}
+
+pub fn TnpRole.ord(r: TnpRole) -> u64 {
+    match r {
+        TnpRole.Unknown => 0u64,
+        TnpRole.CapBottom => 1u64,
+        TnpRole.CapTop => 2u64,
+        TnpRole.Side => 3u64,
+        TnpRole.FilletBlend => 4u64,
+        TnpRole.ChamferBevel => 5u64,
+        TnpRole.ShellOffset => 6u64,
+        TnpRole.RevolveStart => 7u64,
+        TnpRole.RevolveEnd => 8u64,
+        TnpRole.RevolveSide => 9u64,
+        TnpRole.Imported => 10u64,
+    }
+}
+
+/// Analytical B-Rep surface classification matching OCCT `GeomAbs_SurfaceType`.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SurfaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    BSpline,
+    Other,
+}
+
+/// Analytical B-Rep curve classification matching OCCT `GeomAbs_CurveType`.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum CurveKind {
+    Line,
+    Circle,
+    Ellipse,
+    BSpline,
+    Other,
+}
+
+/// Stable topological provenance key identifying a B-Rep face across parametric rebuilds & splits.
+@derive(std.Copy, std.Eq, std.Json)
+pub struct TnpFaceKey {
+    pub feature_id: u32,
+    pub role: TnpRole,
+    pub local_index: u32,
+    pub split_index: u32,
+}
+
+pub fn TnpFaceKey.canonical_str(k: TnpFaceKey) -> str {
+    let ro = TnpRole.ord(k.role)
+    "F:${k.feature_id}:${ro}:${k.local_index}:${k.split_index}"
+}
+
+pub fn TnpFaceKey.le(a: TnpFaceKey, b: TnpFaceKey) -> bool {
+    if a.feature_id != b.feature_id { return a.feature_id < b.feature_id }
+    let ra = TnpRole.ord(a.role)
+    let rb = TnpRole.ord(b.role)
+    if ra != rb { return ra < rb }
+    if a.local_index != b.local_index { return a.local_index < b.local_index }
+    a.split_index <= b.split_index
+}
+
+pub fn TnpFaceKey.same_parent(a: TnpFaceKey, b: TnpFaceKey) -> bool {
+    a.feature_id == b.feature_id && a.role == b.role && a.local_index == b.local_index
+}
+
+/// Stable topological provenance key identifying a B-Rep edge as the intersection of two named faces.
+@derive(std.Copy, std.Eq, std.Json)
+pub struct TnpEdgeKey {
+    pub face_a: TnpFaceKey,
+    pub face_b: TnpFaceKey,
+    pub intersection_index: u32,
+}
+
+/// Creates a canonical order-independent edge key (`face_a <= face_b`).
+pub fn TnpEdgeKey.canonical(a: TnpFaceKey, b: TnpFaceKey, intersection_index: u32) -> TnpEdgeKey {
+    if TnpFaceKey.le(a, b) {
+        TnpEdgeKey { face_a: a, face_b: b, intersection_index: intersection_index }
+    } else {
+        TnpEdgeKey { face_a: b, face_b: a, intersection_index: intersection_index }
+    }
+}
+
+pub fn TnpEdgeKey.canonical_str(k: TnpEdgeKey) -> str {
+    let sa = TnpFaceKey.canonical_str(k.face_a)
+    let sb = TnpFaceKey.canonical_str(k.face_b)
+    "E:${sa}|${sb}|${k.intersection_index}"
+}
+
+/// Explicit resolution policy governing how split parent faces or edges are handled during TNP lookup.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum TnpResolutionPolicy {
+    ExactOne,
+    AllDescendants,
+    RequireUserSelection,
+}
+
+/// Outcome of policy-controlled TNP face or edge resolution.
+@derive(std.Eq, std.Json)
+pub enum TnpResolutionOutcome {
+    Resolved(Vec<u32>),
+    AmbiguousSplit(Vec<u32>),
+    Missing,
+}
+
+/// Persistent split-ancestry edge recording that a parent face split into strictly unique child keys.
+@derive(std.Eq, std.Json)
+pub struct TnpSplitLink {
+    pub parent: TnpFaceKey,
+    pub children: Vec<TnpFaceKey>,
+}
+
+/// Multi-factor geometric fingerprint captured per named B-Rep face for TNP 3.0 tie-breaking.
+pub struct TnpGeometryFingerprint {
+    pub surface_kind: SurfaceKind,
+    pub adjacency_hash: u64,
+    pub area_mm2: f64,
+    pub centroid_mm: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// Multi-factor geometric fingerprint captured per named B-Rep edge for TNP 3.0 tie-breaking.
+pub struct TnpEdgeFingerprint {
+    pub curve_kind: CurveKind,
+    pub length_mm: f64,
+    pub midpoint_mm: [f64; 3],
+    pub tangent: [f64; 3],
+    pub bbox_min_mm: [f64; 3],
+    pub bbox_max_mm: [f64; 3],
+    pub is_circular: bool,
+    pub radius_mm: f64,
+}
+
+/// Live mesh face probe descriptor used by `completeness_issues` / `verify_completeness`.
+@derive(std.Copy)
+pub struct LiveFaceProbe {
+    pub id: u32,
+    pub surface_type: SurfaceKind,
+    pub area_mm2: f64,
+    pub centroid_mm: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+/// Live TNP 3.0 registry mapping current 1-based B-Rep `face_id`/`edge_id` to/from persistent keys,
+/// split ancestry DAG, and scale-invariant geometric fingerprints.
+pub struct TnpRegistry {
+    pub face_id_to_key: Map<u64, TnpFaceKey>,
+    pub key_to_face_ids: Map<str, Vec<u32>>,
+    pub edge_id_to_key: Map<u64, TnpEdgeKey>,
+    pub key_to_edge_ids: Map<str, Vec<u32>>,
+    pub split_ancestry: Vec<TnpSplitLink>,
+    pub face_fingerprints: Map<str, TnpGeometryFingerprint>,
+    pub edge_fingerprints: Map<str, TnpEdgeFingerprint>,
+    pub characteristic_length_mm: f64,
+}
+
+pub fn TnpRegistry.new() -> TnpRegistry {
+    TnpRegistry {
+        face_id_to_key: Map.new(),
+        key_to_face_ids: Map.new(),
+        edge_id_to_key: Map.new(),
+        key_to_edge_ids: Map.new(),
+        split_ancestry: Vec.new(),
+        face_fingerprints: Map.new(),
+        edge_fingerprints: Map.new(),
+        characteristic_length_mm: 0.0,
+    }
+}
+
+fn sort_dedup_u32(mut xs: Vec<u32>) -> Vec<u32> {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1u64] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// Registers a face mapping and maintains symmetric reverse lookup `key_to_face_ids`.
+pub fn TnpRegistry.register_face(mut reg: TnpRegistry, face_id: u32, key: TnpFaceKey) {
+    let fid_u64 = face_id.to_u64()
+    reg.face_id_to_key.insert(fid_u64, key)
+    let kstr = TnpFaceKey.canonical_str(key)
+    let list = match reg.key_to_face_ids.lookup_str(kstr) {
+        .Some(prev) => prev.clone(),
+        .None => Vec.new(),
+    }
+    list.push(face_id)
+    let clean = sort_dedup_u32(mut list)
+    reg.key_to_face_ids.insert(kstr, move clean)
+}
+
+/// Registers a canonical edge mapping and maintains symmetric reverse lookup `key_to_edge_ids`.
+pub fn TnpRegistry.register_edge(mut reg: TnpRegistry, edge_id: u32, key: TnpEdgeKey) {
+    let eid_u64 = edge_id.to_u64()
+    reg.edge_id_to_key.insert(eid_u64, key)
+    let kstr = TnpEdgeKey.canonical_str(key)
+    let list = match reg.key_to_edge_ids.lookup_str(kstr) {
+        .Some(prev) => prev.clone(),
+        .None => Vec.new(),
+    }
+    list.push(edge_id)
+    let clean = sort_dedup_u32(mut list)
+    reg.key_to_edge_ids.insert(kstr, move clean)
+}
+
+/// Stores a TNP 3.0 face geometric fingerprint keyed by `key`.
+pub fn TnpRegistry.set_face_fingerprint(
+    mut reg: TnpRegistry,
+    key: TnpFaceKey,
+    fp: TnpGeometryFingerprint,
+) {
+    reg.face_fingerprints.insert(TnpFaceKey.canonical_str(key), fp.clone())
+}
+
+/// Stores a TNP 3.0 edge geometric fingerprint keyed by `key`.
+pub fn TnpRegistry.set_edge_fingerprint(
+    mut reg: TnpRegistry,
+    key: TnpEdgeKey,
+    fp: TnpEdgeFingerprint,
+) {
+    reg.edge_fingerprints.insert(TnpEdgeKey.canonical_str(key), fp.clone())
+}
+
+/// Records an append-only persistent split-ancestry link `parent -> children`.
+pub fn TnpRegistry.record_split_link(
+    mut reg: TnpRegistry,
+    parent: TnpFaceKey,
+    children: [TnpFaceKey],
+) {
+    if children.is_empty() {
+        return
+    }
+    let idx = 0u64
+    while idx < reg.split_ancestry.len() {
+        if reg.split_ancestry[idx].parent == parent {
+            for ch in children {
+                let exists = for e in reg.split_ancestry[idx].children {
+                    if e == ch { break true }
+                } else { false }
+                if !exists {
+                    reg.split_ancestry[idx].children.push(ch)
+                }
+            }
+            return
+        }
+        idx += 1u64
+    }
+    let list: Vec<TnpFaceKey> = Vec.with_capacity(children.len())
+    for ch in children { list.push(ch) }
+    reg.split_ancestry.push(TnpSplitLink { parent: parent, children: list })
+}
+
+/// Traverses `split_ancestry` BFS to collect all transitive descendant face keys of `parent`.
+pub fn TnpRegistry.collect_descendant_face_keys(reg: TnpRegistry, parent: TnpFaceKey) -> Vec<TnpFaceKey> {
+    let seen: Set<str> = Set.new()
+    let queue: Vec<TnpFaceKey> = Vec.new()
+    let out: Vec<TnpFaceKey> = Vec.new()
+    let _ = seen.insert(TnpFaceKey.canonical_str(parent))
+    queue.push(parent)
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        for link in reg.split_ancestry {
+            if link.parent == cur {
+                for ch in link.children {
+                    let ks = TnpFaceKey.canonical_str(ch)
+                    if seen.insert(ks) {
+                        out.push(ch)
+                        queue.push(ch)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Policy-controlled TNP face resolution (`ExactOne`, `AllDescendants`, `RequireUserSelection`).
+/// Deleted specific split children (`split_index > 0`) ALWAYS return `Missing`.
+pub fn TnpRegistry.resolve_face_with_policy(
+    reg: TnpRegistry,
+    key: TnpFaceKey,
+    policy: TnpResolutionPolicy,
+) -> TnpResolutionOutcome {
+    let fkeys = reg.face_id_to_key.keys()
+    let has_legacy_siblings = key.split_index == 0u32 && reg.split_ancestry.is_empty() && for fid in fkeys {
+        match reg.face_id_to_key.lookup(fid) {
+            .Some(k) => {
+                if TnpFaceKey.same_parent(k, key) && k.split_index > 0u32 {
+                    break true
+                }
+            }
+            .None => {}
+        }
+    } else { false }
+
+    if !has_legacy_siblings {
+        let kstr = TnpFaceKey.canonical_str(key)
+        match reg.key_to_face_ids.lookup_str(kstr) {
+            .Some(exact) => {
+                if !exact.is_empty() {
+                    if exact.len() == 1u64 || policy == TnpResolutionPolicy.AllDescendants {
+                        return TnpResolutionOutcome.Resolved(exact.clone())
+                    }
+                    return TnpResolutionOutcome.AmbiguousSplit(exact.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let desc_keys = TnpRegistry.collect_descendant_face_keys(reg, key)
+    if !desc_keys.is_empty() {
+        let desc_ids: Vec<u32> = Vec.new()
+        for dk in desc_keys {
+            match reg.key_to_face_ids.lookup_str(TnpFaceKey.canonical_str(dk)) {
+                .Some(fids) => {
+                    for fid in fids { desc_ids.push(fid) }
+                }
+                .None => {}
+            }
+        }
+        let clean = sort_dedup_u32(mut desc_ids)
+        if clean.is_empty() {
+            return TnpResolutionOutcome.Missing
+        }
+        if clean.len() == 1u64 || policy == TnpResolutionPolicy.AllDescendants {
+            return TnpResolutionOutcome.Resolved(clean)
+        }
+        return TnpResolutionOutcome.AmbiguousSplit(clean)
+    }
+
+    // Deleted specific split children strictly fail closed (`Missing`)!
+    if key.split_index != 0u32 {
+        return TnpResolutionOutcome.Missing
+    }
+    let splits: Vec<u32> = Vec.new()
+    for fid in fkeys {
+        match reg.face_id_to_key.lookup(fid) {
+            .Some(k) => {
+                if TnpFaceKey.same_parent(k, key) {
+                    splits.push(fid.to_u32())
+                }
+            }
+            .None => {}
+        }
+    }
+    let clean = sort_dedup_u32(mut splits)
+    if clean.is_empty() {
+        return TnpResolutionOutcome.Missing
+    }
+    if clean.len() == 1u64 || policy == TnpResolutionPolicy.AllDescendants {
+        return TnpResolutionOutcome.Resolved(clean)
+    }
+    TnpResolutionOutcome.AmbiguousSplit(clean)
+}
+
+@derive(std.Copy)
+struct ScoredCand {
+    score: f64,
+    id: u32,
+}
+
+fn sort_scored_cands(mut items: Vec<ScoredCand>) {
+    let n = items.len()
+    let i = 1u64
+    while i < n {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && (items[j - 1u64].score > key.score
+            || (items[j - 1u64].score == key.score && items[j - 1u64].id > key.id))
+        {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+fn effective_char_length_mm(reg: TnpRegistry, cands: [u32]) -> f64 {
+    if reg.characteristic_length_mm.is_finite() && reg.characteristic_length_mm > 1e-6 {
+        return reg.characteristic_length_mm
+    }
+    let bmin: [f64; 3] = [std.f64.INFINITY; 3]
+    let bmax: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    let max_area = 0.0f64
+    for fid in cands {
+        match reg.face_id_to_key.lookup(fid.to_u64()) {
+            .Some(fk) => {
+                match reg.face_fingerprints.lookup_str(TnpFaceKey.canonical_str(fk)) {
+                    .Some(fp) => {
+                        if fp.area_mm2.abs() > max_area { max_area = fp.area_mm2.abs() }
+                        let k = 0u64
+                        while k < 3u64 {
+                            if fp.centroid_mm[k] < bmin[k] { bmin[k] = fp.centroid_mm[k] }
+                            if fp.centroid_mm[k] > bmax[k] { bmax[k] = fp.centroid_mm[k] }
+                            k += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let span = if bmin[0].is_finite() && bmax[0].is_finite() {
+        let dx = bmax[0] - bmin[0]
+        let dy = bmax[1] - bmin[1]
+        let dz = bmax[2] - bmin[2]
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    } else {
+        0.0
+    }
+    let area_len = max_area.sqrt()
+    let m = if span > area_len { span } else { area_len }
+    if m > 1e-3 { m } else { 1e-3 }
+}
+
+/// Dimensionless, scale-invariant TNP 3.0 face resolution using all 5 fingerprint factors.
+/// Strictly fail-closed on `Missing` keys and symmetric splits (`best < 0.25 && best < 0.25 * second`).
+pub fn TnpRegistry.resolve_face_with_full_fingerprint_hint(
+    reg: TnpRegistry,
+    key: TnpFaceKey,
+    hint: TnpGeometryFingerprint,
+    policy: TnpResolutionPolicy,
+) -> TnpResolutionOutcome {
+    let base = TnpRegistry.resolve_face_with_policy(reg, key, policy)
+    let cands = match base {
+        TnpResolutionOutcome.AmbiguousSplit(ref_ids) => ref_ids,
+        other => return other,
+    }
+    if policy != TnpResolutionPolicy.ExactOne {
+        return TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+    let l_char = effective_char_length_mm(reg, cands.view_of())
+    let scored: Vec<ScoredCand> = Vec.with_capacity(cands.len())
+    for fid in cands {
+        let fk = match reg.face_id_to_key.lookup(fid.to_u64()) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let fp = match reg.face_fingerprints.lookup_str(TnpFaceKey.canonical_str(fk)) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        let score = 0.0f64
+        if fp.surface_kind != hint.surface_kind {
+            score += 2.0
+        }
+        let n1 = (hint.normal[0] * hint.normal[0] + hint.normal[1] * hint.normal[1] + hint.normal[2] * hint.normal[2]).sqrt()
+        let n2 = (fp.normal[0] * fp.normal[0] + fp.normal[1] * fp.normal[1] + fp.normal[2] * fp.normal[2]).sqrt()
+        if n1 > 1e-12 && n2 > 1e-12 {
+            let d_raw = (hint.normal[0] * fp.normal[0] + hint.normal[1] * fp.normal[1] + hint.normal[2] * fp.normal[2]) / (n1 * n2)
+            let d = if d_raw < -1.0 { -1.0 } else if d_raw > 1.0 { 1.0 } else { d_raw }
+            score += 1.0 - d
+        }
+        let dx = hint.centroid_mm[0] - fp.centroid_mm[0]
+        let dy = hint.centroid_mm[1] - fp.centroid_mm[1]
+        let dz = hint.centroid_mm[2] - fp.centroid_mm[2]
+        score += (dx * dx + dy * dy + dz * dz).sqrt() / l_char
+        if hint.area_mm2.is_finite() && hint.area_mm2 > 0.0 {
+            let a1 = hint.area_mm2.abs()
+            let a2 = fp.area_mm2.abs()
+            let denom = if a1 > a2 { a1 } else { a2 }
+            let d_safe = if denom > 1e-9 { denom } else { 1e-9 }
+            score += 0.5 * ((hint.area_mm2 - fp.area_mm2).abs() / d_safe)
+        }
+        if hint.adjacency_hash != 0u64 && fp.adjacency_hash != hint.adjacency_hash {
+            score += 0.35
+        }
+        if score.is_finite() {
+            scored.push(ScoredCand { score: score, id: fid })
+        }
+    }
+    if scored.len() < 2u64 {
+        return TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+    sort_scored_cands(mut scored)
+    if scored[0u64].score < 0.25 && scored[0u64].score < 0.25 * scored[1u64].score {
+        let hit: Vec<u32> = Vec.new()
+        hit.push(scored[0u64].id)
+        TnpResolutionOutcome.Resolved(hit)
+    } else {
+        TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+}
+
+/// Policy-controlled TNP edge resolution with P0 fail-closed guard on unsplit deleted edges.
+pub fn TnpRegistry.resolve_edge_with_policy(
+    reg: TnpRegistry,
+    key: TnpEdgeKey,
+    policy: TnpResolutionPolicy,
+) -> TnpResolutionOutcome {
+    let ekeys = reg.edge_id_to_key.keys()
+    let has_legacy_a = key.face_a.split_index == 0u32 && reg.split_ancestry.is_empty() && for eid in ekeys {
+        match reg.edge_id_to_key.lookup(eid) {
+            .Some(ek) => {
+                if (TnpFaceKey.same_parent(ek.face_a, key.face_a) && ek.face_a.split_index > 0u32)
+                    || (TnpFaceKey.same_parent(ek.face_b, key.face_a) && ek.face_b.split_index > 0u32)
+                {
+                    break true
+                }
+            }
+            .None => {}
+        }
+    } else { false }
+    let has_legacy_b = key.face_b.split_index == 0u32 && reg.split_ancestry.is_empty() && for eid in ekeys {
+        match reg.edge_id_to_key.lookup(eid) {
+            .Some(ek) => {
+                if (TnpFaceKey.same_parent(ek.face_a, key.face_b) && ek.face_a.split_index > 0u32)
+                    || (TnpFaceKey.same_parent(ek.face_b, key.face_b) && ek.face_b.split_index > 0u32)
+                {
+                    break true
+                }
+            }
+            .None => {}
+        }
+    } else { false }
+
+    if !has_legacy_a && !has_legacy_b {
+        match reg.key_to_edge_ids.lookup_str(TnpEdgeKey.canonical_str(key)) {
+            .Some(exact) => {
+                if !exact.is_empty() {
+                    if exact.len() == 1u64 || policy == TnpResolutionPolicy.AllDescendants {
+                        return TnpResolutionOutcome.Resolved(exact.clone())
+                    }
+                    return TnpResolutionOutcome.AmbiguousSplit(exact.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // P0 Fail-Closed Guard: if neither adjacent face split, a missing edge was DELETED -> Missing!
+    let desc_a_list = TnpRegistry.collect_descendant_face_keys(reg, key.face_a)
+    let desc_b_list = TnpRegistry.collect_descendant_face_keys(reg, key.face_b)
+    let face_a_split = !desc_a_list.is_empty() || has_legacy_a
+    let face_b_split = !desc_b_list.is_empty() || has_legacy_b
+    if !face_a_split && !face_b_split {
+        return TnpResolutionOutcome.Missing
+    }
+    let desc_a: Set<str> = Set.new()
+    for dk in desc_a_list { let _ = desc_a.insert(TnpFaceKey.canonical_str(dk)) }
+    let desc_b: Set<str> = Set.new()
+    for dk in desc_b_list { let _ = desc_b.insert(TnpFaceKey.canonical_str(dk)) }
+
+    let matched: Vec<u32> = Vec.new()
+    for eid in ekeys {
+        match reg.edge_id_to_key.lookup(eid) {
+            .Some(ek) => {
+                let a_matches_a = if !desc_a.is_empty() {
+                    ek.face_a == key.face_a || desc_a.contains_str(TnpFaceKey.canonical_str(ek.face_a))
+                } else if key.face_a.split_index == 0u32 {
+                    TnpFaceKey.same_parent(ek.face_a, key.face_a)
+                } else {
+                    ek.face_a == key.face_a
+                }
+                let b_matches_b = if !desc_b.is_empty() {
+                    ek.face_b == key.face_b || desc_b.contains_str(TnpFaceKey.canonical_str(ek.face_b))
+                } else if key.face_b.split_index == 0u32 {
+                    TnpFaceKey.same_parent(ek.face_b, key.face_b)
+                } else {
+                    ek.face_b == key.face_b
+                }
+                let a_matches_b = if !desc_b.is_empty() {
+                    ek.face_a == key.face_b || desc_b.contains_str(TnpFaceKey.canonical_str(ek.face_a))
+                } else if key.face_b.split_index == 0u32 {
+                    TnpFaceKey.same_parent(ek.face_a, key.face_b)
+                } else {
+                    ek.face_a == key.face_b
+                }
+                let b_matches_a = if !desc_a.is_empty() {
+                    ek.face_b == key.face_a || desc_a.contains_str(TnpFaceKey.canonical_str(ek.face_b))
+                } else if key.face_a.split_index == 0u32 {
+                    TnpFaceKey.same_parent(ek.face_b, key.face_a)
+                } else {
+                    ek.face_b == key.face_a
+                }
+                if (a_matches_a && b_matches_b) || (a_matches_b && b_matches_a) {
+                    matched.push(eid.to_u32())
+                }
+            }
+            .None => {}
+        }
+    }
+    let clean = sort_dedup_u32(mut matched)
+    if clean.is_empty() {
+        return TnpResolutionOutcome.Missing
+    }
+    if clean.len() == 1u64 || policy == TnpResolutionPolicy.AllDescendants {
+        return TnpResolutionOutcome.Resolved(clean)
+    }
+    TnpResolutionOutcome.AmbiguousSplit(clean)
+}
+
+/// Dimensionless TNP 3.0 edge resolution with persistent edge-fingerprint tie-breaking on split edges.
+pub fn TnpRegistry.resolve_edge_with_fingerprint_hint(
+    reg: TnpRegistry,
+    key: TnpEdgeKey,
+    hint: TnpEdgeFingerprint,
+    policy: TnpResolutionPolicy,
+) -> TnpResolutionOutcome {
+    let base = TnpRegistry.resolve_edge_with_policy(reg, key, policy)
+    let cands = match base {
+        TnpResolutionOutcome.AmbiguousSplit(ids) => ids,
+        other => return other,
+    }
+    if policy != TnpResolutionPolicy.ExactOne {
+        return TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+    let l_char = if reg.characteristic_length_mm.is_finite() && reg.characteristic_length_mm > 1e-6 {
+        reg.characteristic_length_mm
+    } else if hint.length_mm.abs() > 1e-3 {
+        hint.length_mm.abs()
+    } else {
+        1e-3
+    }
+    let scored: Vec<ScoredCand> = Vec.with_capacity(cands.len())
+    for eid in cands {
+        let ek = match reg.edge_id_to_key.lookup(eid.to_u64()) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        let efp = match reg.edge_fingerprints.lookup_str(TnpEdgeKey.canonical_str(ek)) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        let score = 0.0f64
+        if efp.curve_kind != hint.curve_kind {
+            score += 2.0
+        }
+        let l1 = hint.length_mm.abs()
+        let l2 = efp.length_mm.abs()
+        let lm = if l1 > l2 { l1 } else { l2 }
+        let len_denom = if lm > 1e-6 { lm } else { 1e-6 }
+        score += 0.5 * ((hint.length_mm - efp.length_mm).abs() / len_denom)
+        let dx = hint.midpoint_mm[0] - efp.midpoint_mm[0]
+        let dy = hint.midpoint_mm[1] - efp.midpoint_mm[1]
+        let dz = hint.midpoint_mm[2] - efp.midpoint_mm[2]
+        score += (dx * dx + dy * dy + dz * dz).sqrt() / l_char
+        let t1 = (hint.tangent[0] * hint.tangent[0] + hint.tangent[1] * hint.tangent[1] + hint.tangent[2] * hint.tangent[2]).sqrt()
+        let t2 = (efp.tangent[0] * efp.tangent[0] + efp.tangent[1] * efp.tangent[1] + efp.tangent[2] * efp.tangent[2]).sqrt()
+        if t1 > 1e-12 && t2 > 1e-12 {
+            let dot_raw = ((hint.tangent[0] * efp.tangent[0] + hint.tangent[1] * efp.tangent[1] + hint.tangent[2] * efp.tangent[2]) / (t1 * t2)).abs()
+            let dot = if dot_raw > 1.0 { 1.0 } else { dot_raw }
+            score += 1.0 - dot
+        }
+        if score.is_finite() {
+            scored.push(ScoredCand { score: score, id: eid })
+        }
+    }
+    if scored.len() < 2u64 {
+        return TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+    sort_scored_cands(mut scored)
+    if scored[0u64].score < 0.25 && scored[0u64].score < 0.25 * scored[1u64].score {
+        let hit: Vec<u32> = Vec.new()
+        hit.push(scored[0u64].id)
+        TnpResolutionOutcome.Resolved(hit)
+    } else {
+        TnpResolutionOutcome.AmbiguousSplit(cands)
+    }
+}
+
+/// Strict bijective & geometric TNP 3.0 completeness audit (empty iff 100% bijective & geometrically consistent).
+pub fn TnpRegistry.completeness_issues(
+    reg: TnpRegistry,
+    face_count: u64,
+    live_faces: Option<[LiveFaceProbe]>,
+) -> Vec<str> {
+    let issues: Vec<str> = Vec.new()
+    if face_count == 0u64 {
+        issues.push("face_count == 0")
+        return issues
+    }
+    if reg.face_id_to_key.len() != face_count {
+        let actual = reg.face_id_to_key.len()
+        issues.push("face_id_to_key.len() (${actual}) != face_count (${face_count})")
+    }
+    let seen_keys: Set<str> = Set.new()
+    let fid = 1u64
+    while fid <= face_count {
+        match reg.face_id_to_key.lookup(fid) {
+            .None => issues.push("missing face_id ${fid}"),
+            .Some(key) => {
+                let ks = TnpFaceKey.canonical_str(key)
+                if key.role == TnpRole.Unknown {
+                    issues.push("face_id ${fid} has TnpRole.Unknown (${ks})")
+                }
+                if !seen_keys.insert(ks.clone()) {
+                    issues.push("duplicate TnpFaceKey on face_id ${fid}: ${ks}")
+                }
+                match reg.key_to_face_ids.lookup_str(ks) {
+                    .None => issues.push("missing reverse mapping for face_id ${fid} (${ks})"),
+                    .Some(rev) => {
+                        if rev.len() != 1u64 || rev[0u64].to_u64() != fid {
+                            issues.push("asymmetric reverse mapping for face_id ${fid} (${ks})")
+                        }
+                    }
+                }
+            }
+        }
+        fid += 1u64
+    }
+
+    match live_faces {
+        .Some(faces) => {
+            if faces.len() != face_count {
+                let fl = faces.len()
+                issues.push("mesh.faces.len() (${fl}) != face_count (${face_count})")
+            }
+            let cl_base = if reg.characteristic_length_mm > 1.0 { reg.characteristic_length_mm } else { 1.0 }
+            let ct_raw = cl_base * 1e-3
+            let char_tol = if ct_raw < 1e-3 { 1e-3 } else if ct_raw > 0.25 { 0.25 } else { ct_raw }
+            for f in faces {
+                let key = match reg.face_id_to_key.lookup(f.id.to_u64()) {
+                    .Some(k) => k,
+                    .None => {
+                        issues.push("mesh face_id ${f.id} missing from face_id_to_key")
+                        continue
+                    }
+                }
+                let fp = match reg.face_fingerprints.lookup_str(TnpFaceKey.canonical_str(key)) {
+                    .Some(p) => p,
+                    .None => {
+                        issues.push("face_id ${f.id} missing geometric TnpGeometryFingerprint")
+                        continue
+                    }
+                }
+                if fp.surface_kind != f.surface_type {
+                    issues.push("face_id ${f.id} surface_kind mismatch")
+                }
+                let fp_c_ok = fp.centroid_mm[0].is_finite() && fp.centroid_mm[1].is_finite() && fp.centroid_mm[2].is_finite()
+                let m_c_ok = f.centroid_mm[0].is_finite() && f.centroid_mm[1].is_finite() && f.centroid_mm[2].is_finite()
+                if !fp_c_ok || !m_c_ok {
+                    issues.push("face_id ${f.id} centroid contains non-finite coordinate")
+                } else {
+                    let dx = fp.centroid_mm[0] - f.centroid_mm[0]
+                    let dy = fp.centroid_mm[1] - f.centroid_mm[1]
+                    let dz = fp.centroid_mm[2] - f.centroid_mm[2]
+                    let d = (dx * dx + dy * dy + dz * dz).sqrt()
+                    if !d.is_finite() || d > char_tol {
+                        let ds = cad_core.sha256.fmt_f64_fixed(d, 4u64)
+                        let ts = cad_core.sha256.fmt_f64_fixed(char_tol, 4u64)
+                        issues.push("face_id ${f.id} centroid drift ${ds} mm > tol ${ts} mm")
+                    }
+                }
+                let n1 = (fp.normal[0] * fp.normal[0] + fp.normal[1] * fp.normal[1] + fp.normal[2] * fp.normal[2]).sqrt()
+                let n2 = (f.normal[0] * f.normal[0] + f.normal[1] * f.normal[1] + f.normal[2] * f.normal[2]).sqrt()
+                if !n1.is_finite() || n1 <= 1e-6 || !n2.is_finite() || n2 <= 1e-6 {
+                    issues.push("face_id ${f.id} normal is degenerate or non-finite")
+                } else {
+                    let dot = (fp.normal[0] * f.normal[0] + fp.normal[1] * f.normal[1] + fp.normal[2] * f.normal[2]) / (n1 * n2)
+                    if !dot.is_finite() || dot < 0.995 {
+                        issues.push("face_id ${f.id} normal alignment mismatch (< 0.995)")
+                    }
+                }
+                if !fp.area_mm2.is_finite() || fp.area_mm2 <= 0.0 || !f.area_mm2.is_finite() || f.area_mm2 <= 0.0 {
+                    issues.push("face_id ${f.id} area is non-finite or non-positive")
+                } else {
+                    let a1 = fp.area_mm2.abs()
+                    let a2 = f.area_mm2.abs()
+                    let am = if a1 > a2 { a1 } else { a2 }
+                    let denom = if am > 1e-6 { am } else { 1e-6 }
+                    let rel = (fp.area_mm2 - f.area_mm2).abs() / denom
+                    if !rel.is_finite() || rel > 0.05 {
+                        issues.push("face_id ${f.id} area mismatch > 5.0%")
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    issues
+}
+
+pub fn TnpRegistry.verify_completeness(
+    reg: TnpRegistry,
+    face_count: u64,
+    live_faces: Option<[LiveFaceProbe]>,
+) -> bool {
+    TnpRegistry.completeness_issues(reg, face_count, live_faces).is_empty()
+}

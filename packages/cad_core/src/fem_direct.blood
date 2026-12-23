@@ -1,0 +1,1948 @@
+namespace cad_core.fem_direct
+
+// Direct Sparse Cholesky (LDL^T) Linear Solver with Reverse Cuthill-McKee (RCM) Fill-in
+// Reordering, Shift-and-Invert Subspace/Lanczos Modal Solver, 3D Centroid-Recentered RBE3
+// Remote Force/Torque Moment Distribution, 6x6 Gram-Matrix Rigid-Body Stability Verification,
+// All-4-Vertex Tet4 Quality + Zienkiewicz-Zhu Stress Error Estimation, and 1-Click Engineering
+// Nachweis Report (Markdown + Standalone Vector PDF 1.4).
+//
+// Exact 1:1 parity with Rust hainbuch-cad v19.0.1 (`crates/hainbuch-core/src/fem_direct.rs`).
+
+const NONE_IDX: u64 = 18446744073709551615u64
+
+/// Structured FEM solver error.
+@derive(std.Eq, std.Json)
+pub struct FemDirectError {
+    pub message: str,
+}
+
+/// COO triplet entry `(row, col, val)` for symmetric sparse matrix assembly.
+@derive(std.Copy, std.Json)
+pub struct SparseTriplet {
+    pub row: u64,
+    pub col: u64,
+    pub val: f64,
+}
+
+/// Result of a direct Sparse LDL^T linear solve `K * u = f`.
+@derive(std.Json)
+pub struct SparseSolveResult {
+    pub u: Vec<f64>,
+    pub rel_res: f64,
+    pub nnz_l: u64,
+}
+
+/// Natural frequency (Hz) and mass-normalized mode shape vector.
+@derive(std.Json)
+pub struct ModalMode {
+    pub freq_hz: f64,
+    pub shape: Vec<f64>,
+}
+
+/// Compressed Sparse Column (CSC) symmetric matrix storing the upper triangle (`row <= col`).
+@derive(std.Json)
+pub struct SparseSymCsc {
+    pub n: u64,
+    pub col_ptr: Vec<u64>,
+    pub row_idx: Vec<u64>,
+    pub values: Vec<f64>,
+}
+
+/// Factored Direct Sparse LDL^T decomposition (`P * A * P^T = L * D * L^T`).
+@derive(std.Json)
+pub struct SparseLdltFactor {
+    pub n: u64,
+    pub perm: Vec<u64>,
+    pub inv_perm: Vec<u64>,
+    pub l_col_ptr: Vec<u64>,
+    pub l_row_idx: Vec<u64>,
+    pub l_values: Vec<f64>,
+    pub d: Vec<f64>,
+    pub nnz_l: u64,
+    pub min_pivot: f64,
+    pub max_pivot: f64,
+    pub max_diag: f64,
+}
+
+/// Remote force and/or torque moment load distributed cleanly over a node set (RBE3-equivalent).
+pub struct RemoteTorqueLoad {
+    pub face_id: u32,
+    pub axis_origin: [f64; 3],
+    pub axis_dir: [f64; 3],
+    pub torque_nm: f64,
+    pub force_n: [f64; 3],
+}
+
+/// Single-element Tet4 quality tuple: scaled Jacobian in `[-1, 1]`, aspect ratio, min dihedral (deg), inverted.
+@derive(std.Copy, std.Json)
+pub struct Tet4Quality {
+    pub scaled_jacobian: f64,
+    pub aspect_ratio: f64,
+    pub min_dihedral_deg: f64,
+    pub inverted: bool,
+}
+
+/// Tetrahedral element mesh quality & Zienkiewicz-Zhu (ZZ) stress recovery error report.
+@derive(std.Json)
+pub struct FemQualityReport {
+    pub num_elements: u64,
+    pub min_scaled_jacobian: f64,
+    pub mean_scaled_jacobian: f64,
+    pub max_aspect_ratio: f64,
+    pub min_dihedral_deg: f64,
+    pub inverted_elements: u64,
+    pub degenerate_elements: u64,
+    pub zz_stress_error_pct: f64,
+    pub warnings: Vec<str>,
+}
+
+/// Structured input for `generate_fem_nachweis_report`.
+@derive(std.Json)
+pub struct FemNachweisInput {
+    pub part_name: str,
+    pub material_name: str,
+    pub yield_mpa: f64,
+    pub max_von_mises_mpa: f64,
+    pub max_displacement_mm: f64,
+    pub solver_label: str,
+    pub quality: Option<FemQualityReport>,
+}
+
+/// Markdown + standalone Vector PDF 1.4 engineering Nachweis report.
+pub struct FemNachweisOutput {
+    pub markdown: str,
+    pub pdf_bytes: Vec<u8>,
+}
+
+@derive(std.Copy)
+struct ColEntry {
+    row: u64,
+    val: f64,
+}
+
+fn vec_filled_u64(n: u64, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+fn vec_filled_f64(n: u64, v: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+fn vec_filled_bool(n: u64, v: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+fn sort_col_entries(mut entries: Vec<ColEntry>) {
+    let n = entries.len()
+    if n <= 1u64 {
+        return
+    }
+    // Shell sort (O(n log^2 n), fast in-place even for high-degree columns)
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = entries[i]
+            let j = i
+            while j >= gap && entries[j - gap].row > tmp.row {
+                entries[j] = entries[j - gap]
+                j -= gap
+            }
+            entries[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+fn sort_nodes_by_degree(mut nodes: Vec<u64>, deg: [u64]) {
+    let n = nodes.len()
+    if n <= 1u64 {
+        return
+    }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = nodes[i]
+            let tmp_d = deg[tmp]
+            let j = i
+            while j >= gap && deg[nodes[j - gap]] > tmp_d {
+                nodes[j] = nodes[j - gap]
+                j -= gap
+            }
+            nodes[j] = tmp
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+fn sort_f64_asc(mut xs: Vec<f64>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+fn sort_modes_asc(mut modes: Vec<ModalMode>) {
+    let n = modes.len()
+    let i = 1u64
+    while i < n {
+        let key = modes[i].clone()
+        let j = i
+        while j > 0u64 && modes[j - 1u64].freq_hz > key.freq_hz {
+            modes[j] = modes[j - 1u64].clone()
+            j -= 1u64
+        }
+        modes[j] = key
+        i += 1u64
+    }
+}
+
+/// Validates triplets and builds a symmetric upper-triangular CSC matrix.
+pub fn SparseSymCsc.try_from_triplets(
+    n: u64,
+    triplets: [SparseTriplet],
+) -> SparseSymCsc fails { FemDirectError } {
+    for t in triplets {
+        if t.row >= n || t.col >= n {
+            fail FemDirectError {
+                message: "Ungültiger Matrix-Triplet-Index (${t.row}, ${t.col}) außerhalb 0..${n}",
+            }
+        }
+        if !t.val.is_finite() {
+            fail FemDirectError {
+                message: "Nicht-endlicher Matrixeintrag (${t.row}, ${t.col}) in SparseSymCsc",
+            }
+        }
+    }
+    SparseSymCsc.from_triplets(n, triplets)
+}
+
+/// Builds a symmetric upper-triangular CSC matrix from COO triplets, summing duplicates
+/// and mirroring lower-triangle entries into `row <= col`.
+pub fn SparseSymCsc.from_triplets(n: u64, triplets: [SparseTriplet]) -> SparseSymCsc {
+    let cols: Vec<Vec<ColEntry>> = Vec.with_capacity(n)
+    let ci = 0u64
+    while ci < n {
+        cols.push(Vec.new())
+        ci += 1u64
+    }
+    for t in triplets {
+        if t.row >= n || t.col >= n || t.val == 0.0 || !t.val.is_finite() {
+            continue
+        }
+        let r = if t.row <= t.col { t.row } else { t.col }
+        let c = if t.row <= t.col { t.col } else { t.row }
+        cols[c].push(ColEntry { row: r, val: t.val })
+    }
+
+    let col_ptr: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let row_idx: Vec<u64> = Vec.new()
+    let values: Vec<f64> = Vec.new()
+    col_ptr.push(0u64)
+
+    let j = 0u64
+    while j < n {
+        let col = cols[j].clone()
+        sort_col_entries(mut col)
+        let k = 0u64
+        while k < col.len() {
+            let r = col[k].row
+            let sum = col[k].val
+            k += 1u64
+            while k < col.len() && col[k].row == r {
+                sum += col[k].val
+                k += 1u64
+            }
+            if sum != 0.0 || r == j {
+                row_idx.push(r)
+                values.push(sum)
+            }
+        }
+        col_ptr.push(row_idx.len())
+        j += 1u64
+    }
+
+    SparseSymCsc {
+        n: n,
+        col_ptr: col_ptr,
+        row_idx: row_idx,
+        values: values,
+    }
+}
+
+/// Validates CSC pointer/index/value slice bounds.
+pub fn SparseSymCsc.validate_structure(a: SparseSymCsc) fails { FemDirectError } {
+    if a.col_ptr.len() < a.n + 1u64 {
+        fail FemDirectError { message: "Ungültiges SparseSymCsc: col_ptr zu kurz" }
+    }
+    let max_len = if a.row_idx.len() < a.values.len() { a.row_idx.len() } else { a.values.len() }
+    let j = 0u64
+    while j < a.n {
+        let start = a.col_ptr[j]
+        let end = a.col_ptr[j + 1u64]
+        if start > end || end > max_len {
+            fail FemDirectError { message: "Ungültiges SparseSymCsc: col_ptr außerhalb der Slice-Grenzen" }
+        }
+        let idx = start
+        while idx < end {
+            if a.row_idx[idx] >= a.n {
+                fail FemDirectError { message: "Ungültiges SparseSymCsc: row_idx >= n" }
+            }
+            idx += 1u64
+        }
+        j += 1u64
+    }
+}
+
+/// Computes symmetric matrix-vector product `y = A * x`.
+pub fn SparseSymCsc.matvec(a: SparseSymCsc, x: [f64]) -> Vec<f64> {
+    let y = vec_filled_f64(a.n, 0.0)
+    if x.len() < a.n || a.col_ptr.len() < a.n + 1u64 {
+        return y
+    }
+    let max_len = if a.row_idx.len() < a.values.len() { a.row_idx.len() } else { a.values.len() }
+    let j = 0u64
+    while j < a.n {
+        let start = a.col_ptr[j]
+        let end = a.col_ptr[j + 1u64]
+        if start <= end && end <= max_len {
+            let xj = x[j]
+            let idx = start
+            while idx < end {
+                let i = a.row_idx[idx]
+                if i < a.n {
+                    let v = a.values[idx]
+                    y[i] += v * xj
+                    if i != j {
+                        y[j] += v * x[i]
+                    }
+                }
+                idx += 1u64
+            }
+        }
+        j += 1u64
+    }
+    y
+}
+
+/// Computes Reverse Cuthill-McKee (RCM) bandwidth-reducing permutation `perm` (`old = perm[new]`).
+pub fn SparseSymCsc.rcm_permutation(a: SparseSymCsc) -> Vec<u64> {
+    let n = a.n
+    let valid = try {
+        SparseSymCsc.validate_structure(a)?
+        true
+    } catch {
+        FemDirectError { .. } => false,
+    }
+    if !valid {
+        let id: Vec<u64> = Vec.with_capacity(n)
+        let i = 0u64
+        while i < n { id.push(i); i += 1u64 }
+        return id
+    }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let ai = 0u64
+    while ai < n {
+        adj.push(Vec.new())
+        ai += 1u64
+    }
+    let j = 0u64
+    while j < n {
+        let p = a.col_ptr[j]
+        let pe = a.col_ptr[j + 1u64]
+        while p < pe {
+            let i = a.row_idx[p]
+            if i != j {
+                adj[i].push(j)
+                adj[j].push(i)
+            }
+            p += 1u64
+        }
+        j += 1u64
+    }
+    let deg: Vec<u64> = Vec.with_capacity(n)
+    let di = 0u64
+    while di < n {
+        deg.push(adj[di].len())
+        di += 1u64
+    }
+    let si = 0u64
+    while si < n {
+        let nbrs = adj[si].clone()
+        sort_nodes_by_degree(mut nbrs, deg.view_of())
+        adj[si] = move nbrs
+        si += 1u64
+    }
+
+    let nodes_by_deg: Vec<u64> = Vec.with_capacity(n)
+    let ni = 0u64
+    while ni < n { nodes_by_deg.push(ni); ni += 1u64 }
+    sort_nodes_by_degree(mut nodes_by_deg, deg.view_of())
+
+    let visited = vec_filled_bool(n, false)
+    let order: Vec<u64> = Vec.with_capacity(n)
+
+    for start in nodes_by_deg {
+        if visited[start] {
+            continue
+        }
+        visited[start] = true
+        let queue: Vec<u64> = Vec.new()
+        queue.push(start)
+        let head = 0u64
+        let comp: Vec<u64> = Vec.new()
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1u64
+            comp.push(u)
+            for v in adj[u] {
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        let rev_i = comp.len()
+        while rev_i > 0u64 {
+            rev_i -= 1u64
+            order.push(comp[rev_i])
+        }
+    }
+    order
+}
+
+/// Returns permuted upper-triangular CSC matrix `P * A * P^T` where `old = perm[new]`.
+pub fn SparseSymCsc.permute(a: SparseSymCsc, perm: [u64]) -> SparseSymCsc {
+    let n = a.n
+    if perm.len() != n {
+        return a.clone()
+    }
+    let valid = try {
+        SparseSymCsc.validate_structure(a)?
+        true
+    } catch {
+        FemDirectError { .. } => false,
+    }
+    if !valid {
+        return a.clone()
+    }
+    let inv = vec_filled_u64(n, 0u64)
+    let seen = vec_filled_bool(n, false)
+    let new_i = 0u64
+    while new_i < n {
+        let old_i = perm[new_i]
+        if old_i >= n || seen[old_i] {
+            return a.clone()
+        }
+        seen[old_i] = true
+        inv[old_i] = new_i
+        new_i += 1u64
+    }
+    let triplets: Vec<SparseTriplet> = Vec.with_capacity(a.values.len())
+    let j = 0u64
+    while j < n {
+        let nj = inv[j]
+        let idx = a.col_ptr[j]
+        let end = a.col_ptr[j + 1u64]
+        while idx < end {
+            let ni = inv[a.row_idx[idx]]
+            triplets.push(SparseTriplet { row: ni, col: nj, val: a.values[idx] })
+            idx += 1u64
+        }
+        j += 1u64
+    }
+    SparseSymCsc.from_triplets(n, triplets.view_of())
+}
+
+/// Symbolically and numerically factorizes symmetric sparse matrix `a` using RCM ordering
+/// + Timothy Davis's exact `LDL` elimination-tree up-looking factorization algorithm.
+pub fn SparseLdltFactor.factorize(a: SparseSymCsc) -> SparseLdltFactor fails { FemDirectError } {
+    let n = a.n
+    if n == 0u64 {
+        fail FemDirectError { message: "Leere Steifigkeitsmatrix (0 DOFs) für Sparse LDL^T" }
+    }
+    SparseSymCsc.validate_structure(a)?
+    let perm = SparseSymCsc.rcm_permutation(a)
+    let inv_perm = vec_filled_u64(n, 0u64)
+    let pi = 0u64
+    while pi < n {
+        inv_perm[perm[pi]] = pi
+        pi += 1u64
+    }
+    let ap = SparseSymCsc.permute(a, perm.view_of())
+
+    // 1. Symbolic analysis: elimination tree `parent` + column nonzero counts `l_nz`
+    let parent = vec_filled_u64(n, NONE_IDX)
+    let l_nz = vec_filled_u64(n, 0u64)
+    let flag = vec_filled_u64(n, NONE_IDX)
+
+    let k = 0u64
+    while k < n {
+        flag[k] = k
+        let p = ap.col_ptr[k]
+        let pe = ap.col_ptr[k + 1u64]
+        while p < pe {
+            let i = ap.row_idx[p]
+            if i < k {
+                while flag[i] != k {
+                    if parent[i] == NONE_IDX {
+                        parent[i] = k
+                    }
+                    l_nz[i] += 1u64
+                    flag[i] = k
+                    i = parent[i]
+                }
+            }
+            p += 1u64
+        }
+        k += 1u64
+    }
+
+    let l_col_ptr = vec_filled_u64(n + 1u64, 0u64)
+    let j = 0u64
+    while j < n {
+        l_col_ptr[j + 1u64] = l_col_ptr[j] + l_nz[j]
+        j += 1u64
+    }
+    let nnz_l = l_col_ptr[n]
+    let l_row_idx = vec_filled_u64(nnz_l, 0u64)
+    let l_values = vec_filled_f64(nnz_l, 0.0)
+    let d = vec_filled_f64(n, 0.0)
+
+    // 2. Numeric up-looking LDL^T factorization
+    let y = vec_filled_f64(n, 0.0)
+    let pattern = vec_filled_u64(n, 0u64)
+    let next_pos: Vec<u64> = Vec.with_capacity(n)
+    let nj = 0u64
+    while nj < n {
+        next_pos.push(l_col_ptr[nj])
+        flag[nj] = NONE_IDX
+        nj += 1u64
+    }
+
+    let min_pivot = std.f64.INFINITY
+    let max_pivot = 0.0f64
+    let max_diag = 0.0f64
+    let mk = 0u64
+    while mk < n {
+        let p = ap.col_ptr[mk]
+        let pe = ap.col_ptr[mk + 1u64]
+        while p < pe {
+            if ap.row_idx[p] == mk {
+                let av = ap.values[p].abs()
+                if av.is_finite() && av > max_diag {
+                    max_diag = av
+                }
+            }
+            p += 1u64
+        }
+        mk += 1u64
+    }
+    let pf_raw = 1e-13 * max_diag
+    let pivot_floor = if pf_raw > 1e-30 { pf_raw } else { 1e-30 }
+
+    let row_k = 0u64
+    while row_k < n {
+        y[row_k] = 0.0
+        let top = n
+        flag[row_k] = row_k
+        let p = ap.col_ptr[row_k]
+        let pe = ap.col_ptr[row_k + 1u64]
+        while p < pe {
+            let i = ap.row_idx[p]
+            if i <= row_k {
+                y[i] += ap.values[p]
+                let len = 0u64
+                let cur = i
+                while flag[cur] != row_k {
+                    pattern[len] = cur
+                    len += 1u64
+                    flag[cur] = row_k
+                    cur = parent[cur]
+                }
+                while len > 0u64 {
+                    len -= 1u64
+                    top -= 1u64
+                    pattern[top] = pattern[len]
+                }
+            }
+            p += 1u64
+        }
+        let dk = y[row_k]
+        y[row_k] = 0.0
+
+        let ti = top
+        while ti < n {
+            let i = pattern[ti]
+            let yi = y[i]
+            y[i] = 0.0
+            let p_start = l_col_ptr[i]
+            let p_end = next_pos[i]
+            let lp = p_start
+            while lp < p_end {
+                y[l_row_idx[lp]] -= l_values[lp] * yi
+                lp += 1u64
+            }
+            let l_ki = yi / d[i]
+            dk -= l_ki * yi
+            l_row_idx[p_end] = row_k
+            l_values[p_end] = l_ki
+            next_pos[i] = p_end + 1u64
+            ti += 1u64
+        }
+
+        if !dk.is_finite() || dk.abs() <= pivot_floor {
+            let dks = cad_core.sha256.fmt_f64_sci(dk, 3u64)
+            let pfs = cad_core.sha256.fmt_f64_sci(pivot_floor, 3u64)
+            fail FemDirectError {
+                message: "Singulärer oder numerisch instabiler Pivot in Sparse LDL^T bei Zeile ${row_k} (d=${dks}, floor=${pfs}) - bitte Lagerung prüfen",
+            }
+        }
+        d[row_k] = dk
+        let adk = dk.abs()
+        if adk < min_pivot { min_pivot = adk }
+        if adk > max_pivot { max_pivot = adk }
+        row_k += 1u64
+    }
+
+    SparseLdltFactor {
+        n: n,
+        perm: perm,
+        inv_perm: inv_perm,
+        l_col_ptr: l_col_ptr,
+        l_row_idx: l_row_idx,
+        l_values: l_values,
+        d: d,
+        nnz_l: nnz_l,
+        min_pivot: min_pivot,
+        max_pivot: max_pivot,
+        max_diag: max_diag,
+    }
+}
+
+/// Solves `A * x = b` in `O(nnz(L))` time using the cached sparse LDL^T factorization.
+pub fn SparseLdltFactor.solve(f: SparseLdltFactor, b: [f64]) -> Vec<f64> {
+    let n = f.n
+    let z = vec_filled_f64(n, 0.0)
+    if b.len() < n || f.perm.len() < n || f.d.len() < n || f.l_col_ptr.len() < n + 1u64 {
+        return z
+    }
+    let ni = 0u64
+    while ni < n {
+        let old_i = f.perm[ni]
+        if old_i < b.len() {
+            z[ni] = b[old_i]
+        }
+        ni += 1u64
+    }
+    // Forward solve: L * y = P * b
+    let j = 0u64
+    while j < n {
+        let zj = z[j]
+        let p = f.l_col_ptr[j]
+        let pe = f.l_col_ptr[j + 1u64]
+        while p < pe {
+            z[f.l_row_idx[p]] -= f.l_values[p] * zj
+            p += 1u64
+        }
+        j += 1u64
+    }
+    // Diagonal solve: D * w = y
+    let dj = 0u64
+    while dj < n {
+        z[dj] /= f.d[dj]
+        dj += 1u64
+    }
+    // Backward solve: L^T * v = w
+    let bj = n
+    while bj > 0u64 {
+        bj -= 1u64
+        let sum = z[bj]
+        let p = f.l_col_ptr[bj]
+        let pe = f.l_col_ptr[bj + 1u64]
+        while p < pe {
+            sum -= f.l_values[p] * z[f.l_row_idx[p]]
+            p += 1u64
+        }
+        z[bj] = sum
+    }
+    // Unpermute: x[perm[new_i]] = z[new_i]
+    let x = vec_filled_f64(n, 0.0)
+    let ui = 0u64
+    while ui < n {
+        x[f.perm[ui]] = z[ui]
+        ui += 1u64
+    }
+    x
+}
+
+/// Returns `true` iff every diagonal pivot `D[k]` is strictly positive above the scale-relative floor.
+pub fn SparseLdltFactor.is_spd(f: SparseLdltFactor) -> bool {
+    let raw = 1e-13 * f.max_diag
+    let floor = if raw > 1e-30 { raw } else { 1e-30 }
+    for dk in f.d {
+        if !dk.is_finite() || dk <= floor {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+fn solve_sparse_ldlt_impl(
+    k: SparseSymCsc,
+    rhs: [f64],
+    require_spd: bool,
+) -> SparseSolveResult fails { FemDirectError } {
+    if rhs.len() != k.n {
+        let rl = rhs.len()
+        let kn = k.n
+        fail FemDirectError {
+            message: "Rechte Seite rhs (Länge ${rl}) passt nicht zur Matrixdimension ${kn}",
+        }
+    }
+    for v in rhs {
+        if !v.is_finite() {
+            fail FemDirectError {
+                message: "Rechte Seite rhs enthält nicht-endliche Werte (NaN/Inf)",
+            }
+        }
+    }
+    let factor = SparseLdltFactor.factorize(k)?
+    if require_spd && !SparseLdltFactor.is_spd(factor) {
+        fail FemDirectError {
+            message: "Steifigkeitsmatrix K ist nicht positiv definit (negativer Pivot in LDL^T)",
+        }
+    }
+    let u = SparseLdltFactor.solve(factor, rhs)
+    // One step of iterative refinement for ~1e-14 accuracy on slender/ill-conditioned structures
+    let ku0 = SparseSymCsc.matvec(k, u.view_of())
+    let r0 = vec_filled_f64(k.n, 0.0)
+    let i = 0u64
+    while i < k.n {
+        r0[i] = rhs[i] - ku0[i]
+        i += 1u64
+    }
+    let du = SparseLdltFactor.solve(factor, r0.view_of())
+    let j = 0u64
+    while j < k.n {
+        u[j] += du[j]
+        if !u[j].is_finite() {
+            fail FemDirectError {
+                message: "LDL^T-Lösung enthält nicht-endliche Werte (NaN/Inf)",
+            }
+        }
+        j += 1u64
+    }
+    let ku = SparseSymCsc.matvec(k, u.view_of())
+    let r_sq = 0.0f64
+    let b_sq = 0.0f64
+    let m = 0u64
+    while m < k.n {
+        let diff = ku[m] - rhs[m]
+        r_sq += diff * diff
+        b_sq += rhs[m] * rhs[m]
+        m += 1u64
+    }
+    let rel_res = if b_sq > 0.0 { (r_sq / b_sq).sqrt() } else { r_sq.sqrt() }
+    if !rel_res.is_finite() || rel_res > 1e-4 {
+        let rrs = cad_core.sha256.fmt_f64_sci(rel_res, 3u64)
+        fail FemDirectError {
+            message: "Sparse LDL^T Residuenfehler zu groß (rel_res=${rrs} > 1e-4) - Matrix schlecht konditioniert oder unzureichend gelagert",
+        }
+    }
+    SparseSolveResult {
+        u: u,
+        rel_res: rel_res,
+        nnz_l: factor.nnz_l,
+    }
+}
+
+/// Solves a strictly SPD sparse system `K * u = f`, rejecting indefinite matrices (negative pivots).
+pub fn solve_sparse_ldlt_spd(k: SparseSymCsc, rhs: [f64]) -> SparseSolveResult fails { FemDirectError } {
+    solve_sparse_ldlt_impl(k, rhs, true)?
+}
+
+/// Solves symmetric sparse linear system `K * u = f` via RCM-ordered Sparse LDL^T + iterative refinement.
+pub fn solve_sparse_ldlt(k: SparseSymCsc, rhs: [f64]) -> SparseSolveResult fails { FemDirectError } {
+    solve_sparse_ldlt_impl(k, rhs, false)?
+}
+
+fn m_orthonormalize_prune(
+    mut basis: Vec<Vec<f64>>,
+    active_dofs: [u64],
+    mass_diag: [f64],
+    max_mass: f64,
+) {
+    let n_active = active_dofs.len()
+    let kept: Vec<Vec<f64>> = Vec.with_capacity(basis.len())
+    let rescue_seed = 0u64
+    let nf_raw = 1e-26 * max_mass
+    let norm_floor = if nf_raw > 1e-300 { nf_raw } else { 1e-300 }
+
+    let bi = 0u64
+    while bi < basis.len() {
+        let v = basis[bi].clone()
+        let n = v.len()
+        let zi = 0u64
+        while zi < n {
+            if mass_diag[zi] <= 1e-24 || !v[zi].is_finite() {
+                v[zi] = 0.0
+            }
+            zi += 1u64
+        }
+        let max_abs = 0.0f64
+        for idx in active_dofs {
+            let av = v[idx].abs()
+            if av > max_abs { max_abs = av }
+        }
+        if max_abs > 0.0 && max_abs.is_finite() {
+            let inv_max = 1.0 / max_abs
+            for idx in active_dofs {
+                v[idx] *= inv_max
+            }
+        }
+        let attempt = 0u64
+        while attempt < 2u64 {
+            let pass = 0u64
+            while pass < 2u64 {
+                for prev in kept {
+                    let dot = 0.0f64
+                    for idx in active_dofs {
+                        dot += v[idx] * mass_diag[idx] * prev[idx]
+                    }
+                    for idx in active_dofs {
+                        v[idx] -= dot * prev[idx]
+                    }
+                }
+                pass += 1u64
+            }
+            let norm2 = 0.0f64
+            for idx in active_dofs {
+                norm2 += v[idx] * mass_diag[idx] * v[idx]
+            }
+            if norm2.is_finite() && norm2 > norm_floor {
+                let inv_norm = 1.0 / norm2.sqrt()
+                for idx in active_dofs {
+                    v[idx] *= inv_norm
+                }
+                kept.push(v)
+                break
+            }
+            if attempt == 0u64 && kept.len() < n_active {
+                let ci = 0u64
+                while ci < n { v[ci] = 0.0; ci += 1u64 }
+                let idx = active_dofs[rescue_seed % n_active]
+                rescue_seed += 1u64
+                v[idx] = 1.0
+            } else {
+                break
+            }
+            attempt += 1u64
+        }
+        bi += 1u64
+    }
+    basis = kept
+}
+
+/// Shift-and-Invert Subspace / Lanczos Modal Eigenvalue Solver for `K * phi = omega^2 * M * phi`
+/// with lumped positive diagonal mass `mass_diag`, reusing a single Sparse LDL^T factorization.
+pub fn solve_modal_shift_invert_ldlt(
+    k: SparseSymCsc,
+    mass_diag: [f64],
+    num_modes: u64,
+) -> Vec<ModalMode> fails { FemDirectError } {
+    let n = k.n
+    if n == 0u64 || mass_diag.len() != n {
+        fail FemDirectError { message: "Ungültige Dimension oder Masse für Shift-and-Invert Modalanalyse" }
+    }
+    for mv in mass_diag {
+        if !mv.is_finite() || mv < 0.0 {
+            fail FemDirectError { message: "Ungültige Dimension oder Masse für Shift-and-Invert Modalanalyse" }
+        }
+    }
+    let active_dofs: Vec<u64> = Vec.new()
+    let max_mass = 1e-30f64
+    let ai = 0u64
+    while ai < n {
+        if mass_diag[ai] > 1e-24 {
+            active_dofs.push(ai)
+            if mass_diag[ai] > max_mass {
+                max_mass = mass_diag[ai]
+            }
+        }
+        ai += 1u64
+    }
+    let n_active = active_dofs.len()
+    if n_active == 0u64 {
+        fail FemDirectError { message: "Keine freien Freiheitsgrade mit positiver Masse fuer Modalanalyse" }
+    }
+    let max_m = if n_active < 12u64 { n_active } else { 12u64 }
+    let m = if num_modes < 1u64 { 1u64 } else if num_modes > max_m { max_m } else { num_modes }
+    let sub_dim = if m + 6u64 < n_active { m + 6u64 } else { n_active }
+
+    let factor = SparseLdltFactor.factorize(k)?
+    if !SparseLdltFactor.is_spd(factor) {
+        fail FemDirectError {
+            message: "Steifigkeitsmatrix K ist nicht positiv definit (SPD) fuer Modalanalyse",
+        }
+    }
+
+    let basis: Vec<Vec<f64>> = Vec.with_capacity(sub_dim)
+    let bj = 0u64
+    while bj < sub_dim {
+        let v = vec_filled_f64(n, 0.0)
+        let rank = 0u64
+        while rank < n_active {
+            let idx = active_dofs[rank]
+            v[idx] = ((rank.to_f64() + 1.0) * (bj.to_f64() + 1.37) * 0.73).sin()
+            rank += 1u64
+        }
+        basis.push(move v)
+        bj += 1u64
+    }
+    m_orthonormalize_prune(mut basis, active_dofs.view_of(), mass_diag, max_mass)
+    if basis.is_empty() {
+        fail FemDirectError { message: "Modal-Unterraumbasis kollabiert (keine freien Massenmoden)" }
+    }
+
+    // Subspace inverse iteration: Z = K^{-1} (M * V)
+    let prev_omegas: Vec<f64> = Vec.new()
+    let iter = 0u64
+    while iter < 28u64 {
+        let vi = 0u64
+        while vi < basis.len() {
+            let rhs = vec_filled_f64(n, 0.0)
+            let ri = 0u64
+            while ri < n {
+                if mass_diag[ri] > 1e-24 {
+                    rhs[ri] = mass_diag[ri] * basis[vi][ri]
+                }
+                ri += 1u64
+            }
+            basis[vi] = SparseLdltFactor.solve(factor, rhs.view_of())
+            vi += 1u64
+        }
+        m_orthonormalize_prune(mut basis, active_dofs.view_of(), mass_diag, max_mass)
+        if basis.is_empty() {
+            fail FemDirectError { message: "Modal-Unterraum nach Inversiteration leer" }
+        }
+        if iter >= 5u64 && iter % 3u64 == 2u64 {
+            let sorted: Vec<f64> = Vec.with_capacity(basis.len())
+            for v in basis {
+                let kv_v = SparseSymCsc.matvec(k, v.view_of())
+                let s = 0.0f64
+                let di = 0u64
+                while di < n {
+                    s += v[di] * kv_v[di]
+                    di += 1u64
+                }
+                sorted.push(s)
+            }
+            sort_f64_asc(mut sorted)
+            let trunc_len = if sorted.len() < m { sorted.len() } else { m }
+            let cur: Vec<f64> = Vec.with_capacity(trunc_len)
+            let ti = 0u64
+            while ti < trunc_len { cur.push(sorted[ti]); ti += 1u64 }
+            if prev_omegas.len() == cur.len() {
+                let conv = for ci in 0u64..cur.len() {
+                    let p_abs = prev_omegas[ci].abs()
+                    let sc = if p_abs > 1.0 { p_abs } else { 1.0 }
+                    if (cur[ci] - prev_omegas[ci]).abs() > 1e-6 * sc {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if conv {
+                    break
+                }
+            }
+            prev_omegas = cur
+        }
+        iter += 1u64
+    }
+
+    let eff_dim = basis.len()
+    let kv: Vec<Vec<f64>> = Vec.with_capacity(eff_dim)
+    for v in basis {
+        kv.push(SparseSymCsc.matvec(k, v.view_of()))
+    }
+    let kr: Vec<Vec<f64>> = Vec.with_capacity(eff_dim)
+    let r0 = 0u64
+    while r0 < eff_dim {
+        kr.push(vec_filled_f64(eff_dim, 0.0))
+        r0 += 1u64
+    }
+    let a_i = 0u64
+    while a_i < eff_dim {
+        let b_i = a_i
+        while b_i < eff_dim {
+            let s = 0.0f64
+            let ii = 0u64
+            while ii < n {
+                s += basis[a_i][ii] * kv[b_i][ii]
+                ii += 1u64
+            }
+            kr[a_i][b_i] = s
+            kr[b_i][a_i] = s
+            b_i += 1u64
+        }
+        a_i += 1u64
+    }
+
+    let kr_scale = 1e-30f64
+    let ki = 0u64
+    while ki < eff_dim {
+        let av = kr[ki][ki].abs()
+        if av > kr_scale { kr_scale = av }
+        ki += 1u64
+    }
+    let jacobi_skip = 1e-15 * kr_scale
+    let jacobi_done = 1e-12 * kr_scale
+
+    let q: Vec<Vec<f64>> = Vec.with_capacity(eff_dim)
+    let qi = 0u64
+    while qi < eff_dim {
+        let row = vec_filled_f64(eff_dim, 0.0)
+        row[qi] = 1.0
+        q.push(move row)
+        qi += 1u64
+    }
+    let sweep = 0u64
+    while sweep < 60u64 {
+        let max_off = 0.0f64
+        let p = 0u64
+        while p < eff_dim {
+            let r = p + 1u64
+            while r < eff_dim {
+                let apq = kr[p][r]
+                if apq.abs() > max_off { max_off = apq.abs() }
+                if apq.abs() >= jacobi_skip {
+                    let tau = (kr[r][r] - kr[p][p]) / (2.0 * apq)
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    }
+                    let c = 1.0 / (1.0 + t * t).sqrt()
+                    let s = t * c
+                    let app = kr[p][p]
+                    let arr = kr[r][r]
+                    kr[p][p] = app - t * apq
+                    kr[r][r] = arr + t * apq
+                    kr[p][r] = 0.0
+                    kr[r][p] = 0.0
+                    let j = 0u64
+                    while j < eff_dim {
+                        if j != p && j != r {
+                            let a_jp = kr[j][p]
+                            let a_jr = kr[j][r]
+                            let n_jp = c * a_jp - s * a_jr
+                            let n_jr = s * a_jp + c * a_jr
+                            kr[j][p] = n_jp
+                            kr[p][j] = n_jp
+                            kr[j][r] = n_jr
+                            kr[r][j] = n_jr
+                        }
+                        let q_jp = q[j][p]
+                        let q_jr = q[j][r]
+                        q[j][p] = c * q_jp - s * q_jr
+                        q[j][r] = s * q_jp + c * q_jr
+                        j += 1u64
+                    }
+                }
+                r += 1u64
+            }
+            p += 1u64
+        }
+        if max_off < jacobi_done {
+            break
+        }
+        sweep += 1u64
+    }
+
+    let modes: Vec<ModalMode> = Vec.new()
+    let col = 0u64
+    while col < eff_dim {
+        let omega2 = kr[col][col]
+        if omega2.is_finite() && omega2 > 1e-12 {
+            let freq_hz = omega2.sqrt() / (2.0 * std.f64.PI)
+            let shape = vec_filled_f64(n, 0.0)
+            let a_idx = 0u64
+            while a_idx < eff_dim {
+                let qa = q[a_idx][col]
+                let ii = 0u64
+                while ii < n {
+                    shape[ii] += qa * basis[a_idx][ii]
+                    ii += 1u64
+                }
+                a_idx += 1u64
+            }
+            let m_norm2 = 0.0f64
+            for idx in active_dofs {
+                m_norm2 += shape[idx] * mass_diag[idx] * shape[idx]
+            }
+            if m_norm2.is_finite() && m_norm2 > 1e-24 {
+                let k_phi = SparseSymCsc.matvec(k, shape.view_of())
+                let res_sq = 0.0f64
+                let kphi_sq = 0.0f64
+                for idx in active_dofs {
+                    let r_i = k_phi[idx] - omega2 * mass_diag[idx] * shape[idx]
+                    res_sq += r_i * r_i
+                    kphi_sq += k_phi[idx] * k_phi[idx]
+                }
+                let denom = if kphi_sq > 1e-30 { kphi_sq } else { 1e-30 }
+                let rel_res = (res_sq / denom).sqrt()
+                if rel_res.is_finite() && rel_res <= 0.15 {
+                    modes.push(ModalMode { freq_hz: freq_hz, shape: move shape })
+                }
+            }
+        }
+        col += 1u64
+    }
+
+    sort_modes_asc(mut modes)
+    let final_modes: Vec<ModalMode> = Vec.new()
+    let keep = if modes.len() < m { modes.len() } else { m }
+    let fi = 0u64
+    while fi < keep {
+        final_modes.push(modes[fi].clone())
+        fi += 1u64
+    }
+    if final_modes.is_empty() {
+        fail FemDirectError { message: "Keine physikalischen Eigenmoden (> 0 Hz) gefunden" }
+    }
+    final_modes
+}
+
+fn solve_3x3_sym_pseudoinv(j_in: [f64; 9], m_vec: [f64; 3]) -> [f64; 3] {
+    let j = j_in
+    let trace = j[0] + j[4] + j[8]
+    if !trace.is_finite() || trace <= 1e-18 {
+        return [0.0; 3]
+    }
+    let v: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let ps: [u64; 3] = [0u64, 0u64, 1u64]
+    let rs: [u64; 3] = [1u64, 2u64, 2u64]
+    let sweep = 0u64
+    while sweep < 16u64 {
+        let pair = 0u64
+        while pair < 3u64 {
+            let p = ps[pair]
+            let r = rs[pair]
+            let apq = j[3u64 * p + r]
+            if apq.abs() > 1e-15 * trace {
+                let tau = (j[3u64 * r + r] - j[3u64 * p + p]) / (2.0 * apq)
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                }
+                let c = 1.0 / (1.0 + t * t).sqrt()
+                let s = t * c
+                let app = j[3u64 * p + p]
+                let arr = j[3u64 * r + r]
+                j[3u64 * p + p] = app - t * apq
+                j[3u64 * r + r] = arr + t * apq
+                j[3u64 * p + r] = 0.0
+                j[3u64 * r + p] = 0.0
+                let k = 3u64 - p - r
+                let akp = j[3u64 * k + p]
+                let akr = j[3u64 * k + r]
+                let nkp = c * akp - s * akr
+                let nkr = s * akp + c * akr
+                j[3u64 * k + p] = nkp
+                j[3u64 * p + k] = nkp
+                j[3u64 * k + r] = nkr
+                j[3u64 * r + k] = nkr
+                let row = 0u64
+                while row < 3u64 {
+                    let vp = v[3u64 * row + p]
+                    let vr = v[3u64 * row + r]
+                    v[3u64 * row + p] = c * vp - s * vr
+                    v[3u64 * row + r] = s * vp + c * vr
+                    row += 1u64
+                }
+            }
+            pair += 1u64
+        }
+        sweep += 1u64
+    }
+    let tol = 1e-12 * trace
+    let out: [f64; 3] = [0.0; 3]
+    let col = 0u64
+    while col < 3u64 {
+        let eig = j[3u64 * col + col]
+        if eig > tol {
+            let proj = (v[col] * m_vec[0] + v[3u64 + col] * m_vec[1] + v[6u64 + col] * m_vec[2]) / eig
+            out[0] += proj * v[col]
+            out[1] += proj * v[3u64 + col]
+            out[2] += proj * v[6u64 + col]
+        }
+        col += 1u64
+    }
+    out
+}
+
+/// Distributes a `RemoteTorqueLoad` into statically equivalent nodal forces (`sum F_i = F`,
+/// `sum (p_i - axis_origin) x F_i = T_nmm * a`) using centroid-recentered 3D RBE3 inertia distribution.
+pub fn assemble_remote_torque_nodal_forces(
+    load: RemoteTorqueLoad,
+    nodes: [[f64; 3]],
+    load_node_indices: [u64],
+    mut rhs: [f64],
+) {
+    if load_node_indices.is_empty()
+        || !load.torque_nm.is_finite()
+        || !load.axis_origin[0].is_finite()
+        || !load.axis_origin[1].is_finite()
+        || !load.axis_origin[2].is_finite()
+        || !load.axis_dir[0].is_finite()
+        || !load.axis_dir[1].is_finite()
+        || !load.axis_dir[2].is_finite()
+        || !load.force_n[0].is_finite()
+        || !load.force_n[1].is_finite()
+        || !load.force_n[2].is_finite()
+    {
+        return
+    }
+    let ax_len = (load.axis_dir[0] * load.axis_dir[0]
+        + load.axis_dir[1] * load.axis_dir[1]
+        + load.axis_dir[2] * load.axis_dir[2]).sqrt()
+    if !ax_len.is_finite() || ax_len < 1e-12 {
+        return
+    }
+    let ax = load.axis_dir[0] / ax_len
+    let ay = load.axis_dir[1] / ax_len
+    let az = load.axis_dir[2] / ax_len
+
+    let valid_nodes: Vec<u64> = Vec.new()
+    for ni in load_node_indices {
+        if ni < nodes.len() && 3u64 * ni + 2u64 < rhs.len() {
+            valid_nodes.push(ni)
+        }
+    }
+    if valid_nodes.is_empty() {
+        return
+    }
+    let n_cnt = valid_nodes.len().to_f64()
+    let cx = 0.0f64
+    let cy = 0.0f64
+    let cz = 0.0f64
+    for ni in valid_nodes {
+        cx += nodes[ni][0]
+        cy += nodes[ni][1]
+        cz += nodes[ni][2]
+    }
+    cx /= n_cnt
+    cy /= n_cnt
+    cz /= n_cnt
+
+    for ni in valid_nodes {
+        rhs[3u64 * ni] += load.force_n[0] / n_cnt
+        rhs[3u64 * ni + 1u64] += load.force_n[1] / n_cnt
+        rhs[3u64 * ni + 2u64] += load.force_n[2] / n_cnt
+    }
+
+    let torque_nmm = load.torque_nm * 1000.0
+    let arm0 = load.axis_origin[0] - cx
+    let arm1 = load.axis_origin[1] - cy
+    let arm2 = load.axis_origin[2] - cz
+    let ov0 = arm1 * load.force_n[2] - arm2 * load.force_n[1]
+    let ov1 = arm2 * load.force_n[0] - arm0 * load.force_n[2]
+    let ov2 = arm0 * load.force_n[1] - arm1 * load.force_n[0]
+    let mt0 = torque_nmm * ax + ov0
+    let mt1 = torque_nmm * ay + ov1
+    let mt2 = torque_nmm * az + ov2
+    if mt0 * mt0 + mt1 * mt1 + mt2 * mt2 <= 1e-24 {
+        return
+    }
+
+    let j_mat: [f64; 9] = [0.0; 9]
+    for ni in valid_nodes {
+        let q0 = nodes[ni][0] - cx
+        let q1 = nodes[ni][1] - cy
+        let q2 = nodes[ni][2] - cz
+        let q_sq = q0 * q0 + q1 * q1 + q2 * q2
+        let qv: [f64; 3] = [q0, q1, q2]
+        let r = 0u64
+        while r < 3u64 {
+            j_mat[3u64 * r + r] += q_sq
+            let c = 0u64
+            while c < 3u64 {
+                j_mat[3u64 * r + c] -= qv[r] * qv[c]
+                c += 1u64
+            }
+            r += 1u64
+        }
+    }
+    let alpha = solve_3x3_sym_pseudoinv(j_mat, [mt0, mt1, mt2])
+    for ni in valid_nodes {
+        let q0 = nodes[ni][0] - cx
+        let q1 = nodes[ni][1] - cy
+        let q2 = nodes[ni][2] - cz
+        rhs[3u64 * ni] += alpha[1] * q2 - alpha[2] * q1
+        rhs[3u64 * ni + 1u64] += alpha[2] * q0 - alpha[0] * q2
+        rhs[3u64 * ni + 2u64] += alpha[0] * q1 - alpha[1] * q0
+    }
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// Evaluates all-4-vertex scaled Jacobian (`[-1, 1]`), edge aspect ratio, minimum dihedral angle
+/// (deg), and inversion flag for a single Tet4 element. Scale-invariant across micro/macro meshes.
+pub fn tet4_element_quality(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Tet4Quality {
+    let e01 = v3_sub(p1, p0)
+    let e02 = v3_sub(p2, p0)
+    let e03 = v3_sub(p3, p0)
+    let e12 = v3_sub(p2, p1)
+    let e13 = v3_sub(p3, p1)
+    let e23 = v3_sub(p3, p2)
+
+    let edges: [f64; 6] = [
+        v3_norm(e01),
+        v3_norm(e02),
+        v3_norm(e03),
+        v3_norm(e12),
+        v3_norm(e13),
+        v3_norm(e23),
+    ]
+    let lmin = std.f64.INFINITY
+    let lmax = 0.0f64
+    let ei = 0u64
+    while ei < 6u64 {
+        if edges[ei] < lmin { lmin = edges[ei] }
+        if edges[ei] > lmax { lmax = edges[ei] }
+        ei += 1u64
+    }
+    let det = v3_dot(v3_cross(e01, e02), e03)
+    if !det.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= 1e-12 * lmax {
+        return Tet4Quality {
+            scaled_jacobian: 0.0,
+            aspect_ratio: std.f64.INFINITY,
+            min_dihedral_deg: 0.0,
+            inverted: det.is_finite() && det < 0.0,
+        }
+    }
+
+    let sqrt2 = 2.0f64.sqrt()
+    let denoms: [f64; 4] = [
+        edges[0] * edges[1] * edges[2],
+        edges[0] * edges[4] * edges[3],
+        edges[1] * edges[3] * edges[5],
+        edges[2] * edges[5] * edges[4],
+    ]
+    let sign = if det < 0.0 { -1.0 } else { 1.0 }
+    let min_abs_sj = 1.0f64
+    let di = 0u64
+    while di < 4u64 {
+        let d = denoms[di]
+        let s = if d > 0.0 && d.is_finite() {
+            let raw = (det.abs() / d) * sqrt2
+            if raw < 1.0 { raw } else { 1.0 }
+        } else {
+            0.0
+        }
+        if s < min_abs_sj { min_abs_sj = s }
+        di += 1u64
+    }
+    let sj_raw = sign * min_abs_sj
+    let sj = if sj_raw < -1.0 { -1.0 } else if sj_raw > 1.0 { 1.0 } else { sj_raw }
+    let ar = lmax / lmin
+
+    let n0 = v3_cross(e12, e13)
+    let n1 = v3_cross(e03, e02)
+    let n2 = v3_cross(e01, e03)
+    let n3 = v3_cross(e02, e01)
+    let fn_raw: [[f64; 3]; 4] = [n0, n1, n2, n3]
+    let unit_n: [[f64; 3]; 4] = [[0.0; 3]; 4]
+    let valid_faces = true
+    let fi = 0u64
+    while fi < 4u64 {
+        let ln = v3_norm(fn_raw[fi])
+        if !ln.is_finite() || ln <= 1e-15 * lmax * lmax {
+            valid_faces = false
+            break
+        }
+        unit_n[fi] = [fn_raw[fi][0] / ln, fn_raw[fi][1] / ln, fn_raw[fi][2] / ln]
+        fi += 1u64
+    }
+    let min_dih = 180.0f64
+    if valid_faces {
+        let i = 0u64
+        while i < 4u64 {
+            let j = i + 1u64
+            while j < 4u64 {
+                let c_raw = -v3_dot(unit_n[i], unit_n[j])
+                let c = if c_raw < -1.0 { -1.0 } else if c_raw > 1.0 { 1.0 } else { c_raw }
+                let deg = c.acos() * (180.0 / std.f64.PI)
+                if deg.is_finite() && deg < min_dih {
+                    min_dih = deg
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        min_dih = 0.0
+    }
+
+    Tet4Quality {
+        scaled_jacobian: sj,
+        aspect_ratio: ar,
+        min_dihedral_deg: min_dih,
+        inverted: det < 0.0,
+    }
+}
+
+/// Verifies that the supplied Dirichlet `fixed_dofs` eliminate all 6 rigid-body modes
+/// `[Tx, Ty, Tz, Rx, Ry, Rz]` independently on EVERY connected component of `tets`
+/// via a 6x6 symmetric Gram matrix Jacobi eigendecomposition.
+pub fn verify_rigid_body_constraints(
+    nodes_mm: [[f64; 3]],
+    fixed_dofs: Set<u64>,
+    tets: [[u64; 4]],
+) fails { FemDirectError } {
+    let n_nodes = nodes_mm.len()
+    if n_nodes < 4u64 || tets.is_empty() {
+        fail FemDirectError {
+            message: "Mindestens 4 Knoten und 1 Element für Starrkörperprüfung erforderlich",
+        }
+    }
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n_nodes)
+    let ai = 0u64
+    while ai < n_nodes {
+        adj.push(Vec.new())
+        ai += 1u64
+    }
+    let active = vec_filled_bool(n_nodes, false)
+    for tet in tets {
+        let ti = 0u64
+        while ti < 4u64 {
+            if tet[ti] >= n_nodes {
+                fail FemDirectError {
+                    message: "Tet4-Knotenindex außerhalb der Grenzen bei Starrkörperprüfung",
+                }
+            }
+            active[tet[ti]] = true
+            ti += 1u64
+        }
+        let a = 0u64
+        while a < 4u64 {
+            let b = a + 1u64
+            while b < 4u64 {
+                adj[tet[a]].push(tet[b])
+                adj[tet[b]].push(tet[a])
+                b += 1u64
+            }
+            a += 1u64
+        }
+    }
+
+    let visited = vec_filled_bool(n_nodes, false)
+    let comp_idx = 0u64
+    let start = 0u64
+    while start < n_nodes {
+        if !active[start] || visited[start] {
+            start += 1u64
+            continue
+        }
+        comp_idx += 1u64
+        visited[start] = true
+        let queue: Vec<u64> = Vec.new()
+        queue.push(start)
+        let head = 0u64
+        let comp_nodes: Vec<u64> = Vec.new()
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1u64
+            comp_nodes.push(u)
+            for v in adj[u] {
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push(v)
+                }
+            }
+        }
+        let cx = 0.0f64
+        let cy = 0.0f64
+        let cz = 0.0f64
+        for ni in comp_nodes {
+            cx += nodes_mm[ni][0]
+            cy += nodes_mm[ni][1]
+            cz += nodes_mm[ni][2]
+        }
+        let inv_n = 1.0 / comp_nodes.len().to_f64()
+        cx *= inv_n
+        cy *= inv_n
+        cz *= inv_n
+
+        let l_char = 0.0f64
+        for ni in comp_nodes {
+            let dx = nodes_mm[ni][0] - cx
+            let dy = nodes_mm[ni][1] - cy
+            let dz = nodes_mm[ni][2] - cz
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            if dist > l_char { l_char = dist }
+        }
+        if !l_char.is_finite() || l_char <= 0.0 {
+            fail FemDirectError {
+                message: "Komponente #${comp_idx} ist geometrisch degeneriert (Länge 0)",
+            }
+        }
+
+        // Build 6x6 symmetric Gram matrix G = R^T R
+        let g: [f64; 36] = [0.0; 36]
+        let constrained_count = 0u64
+        for ni in comp_nodes {
+            let rx = (nodes_mm[ni][0] - cx) / l_char
+            let ry = (nodes_mm[ni][1] - cy) / l_char
+            let rz = (nodes_mm[ni][2] - cz) / l_char
+            let axis = 0u64
+            while axis < 3u64 {
+                if fixed_dofs.contains(3u64 * ni + axis) {
+                    constrained_count += 1u64
+                    let e0 = if axis == 0u64 { 1.0 } else { 0.0 }
+                    let e1 = if axis == 1u64 { 1.0 } else { 0.0 }
+                    let e2 = if axis == 2u64 { 1.0 } else { 0.0 }
+                    let row: [f64; 6] = [
+                        e0,
+                        e1,
+                        e2,
+                        ry * e2 - rz * e1,
+                        rz * e0 - rx * e2,
+                        rx * e1 - ry * e0,
+                    ]
+                    let i = 0u64
+                    while i < 6u64 {
+                        let j = i
+                        while j < 6u64 {
+                            g[6u64 * i + j] += row[i] * row[j]
+                            j += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+                axis += 1u64
+            }
+        }
+        if constrained_count < 6u64 {
+            fail FemDirectError {
+                message: "Starrkörper-Instabilität in Komponente #${comp_idx}: nur ${constrained_count} fixierte DOFs (< 6 erforderlich)",
+            }
+        }
+        let si = 0u64
+        while si < 6u64 {
+            let sj = 0u64
+            while sj < si {
+                g[6u64 * si + sj] = g[6u64 * sj + si]
+                sj += 1u64
+            }
+            si += 1u64
+        }
+        let trace = g[0] + g[7] + g[14] + g[21] + g[28] + g[35]
+        if !trace.is_finite() || trace <= 0.0 {
+            fail FemDirectError {
+                message: "Starrkörper-Instabilität in Komponente #${comp_idx}: ungültige Lagerungsmatrix",
+            }
+        }
+        let v: [f64; 36] = [0.0; 36]
+        let vi = 0u64
+        while vi < 6u64 {
+            v[6u64 * vi + vi] = 1.0
+            vi += 1u64
+        }
+        let sweep = 0u64
+        while sweep < 40u64 {
+            let max_off = 0.0f64
+            let p = 0u64
+            while p < 6u64 {
+                let q = p + 1u64
+                while q < 6u64 {
+                    let apq = g[6u64 * p + q]
+                    if apq.abs() > max_off { max_off = apq.abs() }
+                    if apq.abs() > 1e-15 * trace {
+                        let tau = (g[6u64 * q + q] - g[6u64 * p + p]) / (2.0 * apq)
+                        let t = if tau >= 0.0 {
+                            1.0 / (tau + (1.0 + tau * tau).sqrt())
+                        } else {
+                            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                        }
+                        let cs = 1.0 / (1.0 + t * t).sqrt()
+                        let sn = t * cs
+                        let app = g[6u64 * p + p]
+                        let aqq = g[6u64 * q + q]
+                        g[6u64 * p + p] = app - t * apq
+                        g[6u64 * q + q] = aqq + t * apq
+                        g[6u64 * p + q] = 0.0
+                        g[6u64 * q + p] = 0.0
+                        let k = 0u64
+                        while k < 6u64 {
+                            if k != p && k != q {
+                                let gkp = g[6u64 * k + p]
+                                let gkq = g[6u64 * k + q]
+                                let nkp = cs * gkp - sn * gkq
+                                let nkq = sn * gkp + cs * gkq
+                                g[6u64 * k + p] = nkp
+                                g[6u64 * p + k] = nkp
+                                g[6u64 * k + q] = nkq
+                                g[6u64 * q + k] = nkq
+                            }
+                            let vkp = v[6u64 * k + p]
+                            let vkq = v[6u64 * k + q]
+                            v[6u64 * k + p] = cs * vkp - sn * vkq
+                            v[6u64 * k + q] = sn * vkp + cs * vkq
+                            k += 1u64
+                        }
+                    }
+                    q += 1u64
+                }
+                p += 1u64
+            }
+            if max_off <= 1e-13 * trace {
+                break
+            }
+            sweep += 1u64
+        }
+        let min_eig = std.f64.INFINITY
+        let min_col = 0u64
+        let ci = 0u64
+        while ci < 6u64 {
+            let ev = g[6u64 * ci + ci]
+            if ev < min_eig {
+                min_eig = ev
+                min_col = ci
+            }
+            ci += 1u64
+        }
+        if !min_eig.is_finite() || min_eig <= 1e-10 * trace {
+            let mode_names = ["Tx", "Ty", "Tz", "Rx", "Ry", "Rz"]
+            let dom_idx = 0u64
+            let dom_val = -1.0f64
+            let r = 0u64
+            while r < 6u64 {
+                let av = v[6u64 * r + min_col].abs()
+                if av > dom_val {
+                    dom_val = av
+                    dom_idx = r
+                }
+                r += 1u64
+            }
+            let mname = mode_names[dom_idx]
+            let ratio = cad_core.sha256.fmt_f64_sci(min_eig / trace, 2u64)
+            fail FemDirectError {
+                message: "Starrkörper-Instabilität in Komponente #${comp_idx}: Lagerung verhindert Mode ${mname} nicht ausreichend (lambda_min/trace=${ratio} <= 1e-10; z. B. kollineare oder ebene Fixierung)",
+            }
+        }
+        start += 1u64
+    }
+}
+
+/// Evaluates Tet4 mesh quality + Zienkiewicz-Zhu (ZZ) recovered nodal stress error percentage.
+pub fn compute_tet4_quality_and_zz_error(
+    nodes: [[f64; 3]],
+    tets: [[u64; 4]],
+    elem_von_mises_mpa: [f64],
+) -> FemQualityReport {
+    let min_sj = 1.0f64
+    let sum_sj = 0.0f64
+    let max_ar = 1.0f64
+    let min_dih = 180.0f64
+    let inverted = 0u64
+    let degen = 0u64
+
+    let nodal_sum = vec_filled_f64(nodes.len(), 0.0)
+    let nodal_cnt = vec_filled_u64(nodes.len(), 0u64)
+
+    let eidx = 0u64
+    while eidx < tets.len() {
+        let tet = tets[eidx]
+        if tet[0] >= nodes.len() || tet[1] >= nodes.len() || tet[2] >= nodes.len() || tet[3] >= nodes.len() {
+            degen += 1u64
+            if 0.0 < min_sj { min_sj = 0.0 }
+            min_dih = 0.0
+            eidx += 1u64
+            continue
+        }
+        let q = tet4_element_quality(nodes[tet[0]], nodes[tet[1]], nodes[tet[2]], nodes[tet[3]])
+        if q.inverted {
+            inverted += 1u64
+        }
+        if q.scaled_jacobian < 0.05 || !q.aspect_ratio.is_finite() {
+            degen += 1u64
+        }
+        if q.scaled_jacobian < min_sj { min_sj = q.scaled_jacobian }
+        sum_sj += q.scaled_jacobian
+        if q.aspect_ratio.is_finite() {
+            if q.aspect_ratio > max_ar { max_ar = q.aspect_ratio }
+        } else {
+            max_ar = std.f64.INFINITY
+        }
+        if q.min_dihedral_deg < min_dih { min_dih = q.min_dihedral_deg }
+
+        if eidx < elem_von_mises_mpa.len() {
+            let vm = elem_von_mises_mpa[eidx]
+            let ti = 0u64
+            while ti < 4u64 {
+                nodal_sum[tet[ti]] += vm
+                nodal_cnt[tet[ti]] += 1u64
+                ti += 1u64
+            }
+        }
+        eidx += 1u64
+    }
+
+    let nodal_avg = vec_filled_f64(nodes.len(), 0.0)
+    let ni = 0u64
+    while ni < nodes.len() {
+        if nodal_cnt[ni] > 0u64 {
+            nodal_avg[ni] = nodal_sum[ni] / nodal_cnt[ni].to_f64()
+        }
+        ni += 1u64
+    }
+
+    let err_sq = 0.0f64
+    let ref_sq = 0.0f64
+    let ej = 0u64
+    while ej < tets.len() {
+        let tet = tets[ej]
+        if tet[0] < nodal_avg.len()
+            && tet[1] < nodal_avg.len()
+            && tet[2] < nodal_avg.len()
+            && tet[3] < nodal_avg.len()
+            && ej < elem_von_mises_mpa.len()
+        {
+            let vm = elem_von_mises_mpa[ej]
+            let rec = 0.25 * (nodal_avg[tet[0]] + nodal_avg[tet[1]] + nodal_avg[tet[2]] + nodal_avg[tet[3]])
+            let d = rec - vm
+            err_sq += d * d
+            ref_sq += rec * rec
+        }
+        ej += 1u64
+    }
+    let zz_pct = if ref_sq > 1e-18 { (err_sq / ref_sq).sqrt() * 100.0 } else { 0.0 }
+
+    let warnings: Vec<str> = Vec.new()
+    if inverted > 0u64 {
+        warnings.push("${inverted} invertierte Tet4-Elemente (negativer Jacobian)")
+    }
+    if !tets.is_empty() && min_sj < 0.1 {
+        let sjs = cad_core.sha256.fmt_f64_fixed(min_sj, 3u64)
+        warnings.push("Schlechte Elementform: min. Scaled Jacobian = ${sjs} (< 0.10)")
+    }
+    if !tets.is_empty() && max_ar > 20.0 {
+        let ars = cad_core.sha256.fmt_f64_fixed(max_ar, 1u64)
+        warnings.push("Hohes Seitenverhältnis: max. Aspect Ratio = ${ars} (> 20)")
+    }
+    if !tets.is_empty() && min_dih < 5.0 {
+        let ds = cad_core.sha256.fmt_f64_fixed(min_dih, 2u64)
+        warnings.push("Spitzer Diederwinkel: min. Dihedral = ${ds} deg (< 5 deg)")
+    }
+
+    FemQualityReport {
+        num_elements: tets.len(),
+        min_scaled_jacobian: if tets.is_empty() { 0.0 } else { min_sj },
+        mean_scaled_jacobian: if tets.is_empty() { 0.0 } else { sum_sj / tets.len().to_f64() },
+        max_aspect_ratio: max_ar,
+        min_dihedral_deg: if tets.is_empty() { 0.0 } else { min_dih },
+        inverted_elements: inverted,
+        degenerate_elements: degen,
+        zz_stress_error_pct: zz_pct,
+        warnings: warnings,
+    }
+}
+
+fn sanitize_pdf_line(line: str) -> str {
+    let trimmed = if line.starts_with("# ") {
+        let l = std.bytes.of_str(line).len()
+        line[2u64..l].clone()
+    } else if line.starts_with("- ") {
+        let l = std.bytes.of_str(line).len()
+        line[2u64..l].clone()
+    } else {
+        line.clone()
+    }
+    let no_bold = trimmed.replace("**", "")
+    let bytes = std.bytes.of_str(no_bold)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        if b == 40u8 || b == 41u8 || b == 92u8 || b < 32u8 || b > 126u8 {
+            out.push(32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+fn pad_10_digits(v: u64) -> str {
+    let s = "${v}"
+    let len = std.bytes.of_str(s).len()
+    let out: Vec<u8> = Vec.with_capacity(10u64)
+    let z = 0u64
+    while z + len < 10u64 {
+        out.push(48u8)
+        z += 1u64
+    }
+    out.push_str(s)
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+/// Generates a structured 1-click FEM Engineering Nachweis Report (FKM / Rp0,2 safety check)
+/// in clean Markdown + standalone Vector PDF 1.4 bytes.
+pub fn generate_fem_nachweis_report(inp: FemNachweisInput) -> FemNachweisOutput {
+    let invalid_inputs = !inp.max_von_mises_mpa.is_finite()
+        || !inp.max_displacement_mm.is_finite()
+        || !inp.yield_mpa.is_finite()
+        || inp.yield_mpa <= 0.0
+        || inp.max_von_mises_mpa <= 0.0
+        || inp.max_displacement_mm < 0.0
+    let (sf, verdict): (f64, str) = if invalid_inputs {
+        (0.0, "NICHT BESTANDEN / UNGUELTIG (ungueltige oder fehlgeschlagene FEM-Ergebnisse)")
+    } else {
+        let raw_sf = inp.yield_mpa / inp.max_von_mises_mpa
+        let sf_val = if raw_sf < 999.0 { raw_sf } else { 999.0 }
+        let v = if sf_val >= 1.5 {
+            "BESTANDEN (S >= 1,5 nach FKM / Rp0,2)"
+        } else if sf_val >= 1.0 {
+            "GRENZWERTIG (1,0 <= S < 1,5 - Nachrechnung empfohlen)"
+        } else {
+            "NICHT BESTANDEN (S < 1,0 - Plastifizierung)"
+        }
+        (sf_val, v)
+    }
+
+    let yld_s = cad_core.sha256.fmt_f64_fixed(inp.yield_mpa, 1u64)
+    let vm_s = cad_core.sha256.fmt_f64_fixed(inp.max_von_mises_mpa, 2u64)
+    let dsp_s = cad_core.sha256.fmt_f64_fixed(inp.max_displacement_mm, 4u64)
+    let sf_s = cad_core.sha256.fmt_f64_fixed(sf, 2u64)
+
+    let lines: Vec<str> = Vec.new()
+    lines.push("# FEM-Festigkeitsnachweis: ${inp.part_name}")
+    lines.push("- **Werkstoff:** ${inp.material_name} (Rp0,2 = ${yld_s} MPa)")
+    lines.push("- **Solver:** ${inp.solver_label}")
+    lines.push("- **Max. Vergleichsspannung (von Mises):** ${vm_s} MPa")
+    lines.push("- **Max. Gesamtverformung:** ${dsp_s} mm")
+    lines.push("- **Sicherheitsfaktor S = Rp0,2 / sigma_vM:** ${sf_s}")
+    lines.push("- **Bewertung:** ${verdict}")
+    match inp.quality {
+        .Some(q) => {
+            let smin = cad_core.sha256.fmt_f64_fixed(q.min_scaled_jacobian, 3u64)
+            let smean = cad_core.sha256.fmt_f64_fixed(q.mean_scaled_jacobian, 3u64)
+            let mar = cad_core.sha256.fmt_f64_fixed(q.max_aspect_ratio, 2u64)
+            let zz = cad_core.sha256.fmt_f64_fixed(q.zz_stress_error_pct, 2u64)
+            lines.push("- **Netzqualitaet:** ${q.num_elements} Elemente | Min Scaled Jacobian ${smin} | Mean ${smean} | Max AR ${mar} | ZZ-Fehler ${zz}%")
+        }
+        .None => {}
+    }
+
+    let md_buf: Vec<u8> = Vec.new()
+    let stream_buf: Vec<u8> = Vec.new()
+    stream_buf.push_str("0.07 0.09 0.13 RG 1.2 w 36 36 523 770 re S\n")
+    let y = 780.0f64
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li].clone()
+        md_buf.push_str(line)
+        md_buf.push(10u8)
+        let clean = sanitize_pdf_line(line)
+        let sz_s = if li == 0u64 { "13.0" } else { "10.0" }
+        let ys = cad_core.sha256.fmt_f64_fixed(y, 1u64)
+        stream_buf.push_str("BT /F1 ${sz_s} Tf 0.08 0.11 0.16 rg 54 ${ys} Td (${clean}) Tj ET\n")
+        y -= if li == 0u64 { 22.0 } else { 16.0 }
+        li += 1u64
+    }
+    let md = std.bytes.Bytes.from_vec(move md_buf).into_str_lossy()
+    let stream = std.bytes.Bytes.from_vec(move stream_buf).into_str_lossy()
+    let stream_len = std.bytes.of_str(stream).len()
+
+    let pdf: Vec<u8> = Vec.with_capacity(stream_len + 1024u64)
+    pdf.push_str("%PDF-1.4\n%")
+    pdf.push(226u8)
+    pdf.push(227u8)
+    pdf.push(207u8)
+    pdf.push(211u8)
+    pdf.push(10u8)
+
+    let offsets: Vec<u64> = Vec.new()
+    offsets.push(0u64)
+
+    offsets.push(pdf.len())
+    pdf.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    offsets.push(pdf.len())
+    pdf.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    offsets.push(pdf.len())
+    pdf.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+
+    offsets.push(pdf.len())
+    pdf.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    offsets.push(pdf.len())
+    pdf.push_str("5 0 obj\n<< /Length ${stream_len} >>\nstream\n${stream}\nendstream\nendobj\n")
+
+    let xref_pos = pdf.len()
+    let n_obj = offsets.len()
+    pdf.push_str("xref\n0 ${n_obj}\n0000000000 65535 f \n")
+    let oi = 1u64
+    while oi < n_obj {
+        let p10 = pad_10_digits(offsets[oi])
+        pdf.push_str("${p10} 00000 n \n")
+        oi += 1u64
+    }
+    pdf.push_str("trailer\n<< /Size ${n_obj} /Root 1 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+
+    FemNachweisOutput {
+        markdown: md,
+        pdf_bytes: pdf,
+    }
+}

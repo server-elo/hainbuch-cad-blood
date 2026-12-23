@@ -1,0 +1,236 @@
+namespace cad_core.cfd_cam_calculix_tests
+
+// Comprehensive parity tests for OpenFOAM CFD, CAM 2.0 (Tri-Dexel + 5-axis kinematics + NC syntax),
+// and Tolerance Scan ("Angst-Toleranzen" 360° elastic scanner + CalculiX .inp/.frd engine).
+
+test "openfoam_kss_cubic_law_case_export_and_strict_convergence_gate" {
+    let cfg_tight = cad_core.openfoam.OpenFoamConfig.default()
+    let res_tight = cad_core.openfoam.compute_kss_windage_analysis_strict(cfg_tight)?
+
+    let cfg_3x = cad_core.openfoam.OpenFoamConfig.default()
+    cfg_3x.joint_gap_um = 15.0
+    let res_3x = cad_core.openfoam.compute_kss_windage_analysis_strict(cfg_3x)?
+
+    // Exact cubic Poiseuille law: 3x gap => 27.0x leakage
+    let ratio = res_3x.gap_leakage_ml_min / res_tight.gap_leakage_ml_min
+    assert (ratio - 27.0).abs() < 1e-6
+    assert !res_tight.chip_ingress_risk
+    assert res_3x.chip_ingress_risk
+    assert res_tight.conservation_passed
+    assert res_tight.energy_balance_error_rel < 1e-6
+    assert res_tight.jet_velocity_m_s > 30.0
+    assert res_tight.total_flow_l_min > 50.0
+    assert res_tight.reynolds_bore > 4000.0
+    assert res_tight.windage_torque_nm > 0.02 && res_tight.windage_torque_nm < 0.2
+    assert res_tight.windage_power_loss_w > 15.0 && res_tight.windage_power_loss_w < 100.0
+    assert (res_tight.pressure_drop_bar + res_tight.outlet_pressure_bar - cfg_tight.supply_pressure_bar).abs() < 1e-6
+
+    // Strict validator rejects NaN/negative inputs without fallback
+    let bad = cad_core.openfoam.OpenFoamConfig.default()
+    bad.supply_pressure_bar = -5.0
+    let strict_rejected = try {
+        let _ = cad_core.openfoam.compute_kss_windage_analysis_strict(bad)?
+        false
+    } catch {
+        cad_core.openfoam.OpenFoamError { .. } => true,
+    }
+    assert strict_rejected
+
+    // Lenient UI preview flags fallback honestly
+    let preview = cad_core.openfoam.compute_kss_windage_analysis(bad)
+    assert preview.used_fallback_defaults
+    assert !preview.input_warnings.is_empty()
+
+    // Case file generation (15 OpenFOAM v2312/11 files, MRF inactive without rotorZone, SI meters)
+    assert cad_core.openfoam.sanitize_case_identifier("-10000747") == "part_10000747"
+    let bundle = cad_core.openfoam.generate_openfoam_case_files(
+        cfg_tight,
+        [-82.5, 0.0, -82.5],
+        [82.5, 111.0, 82.5],
+    )?
+    assert bundle.files.len() == 15u64
+    assert !bundle.mrf_zone_generated
+    let found_mrf_inactive = for f in bundle.files {
+        if f.relative_path == "constant/MRFProperties" && f.content.contains("active          no;") { break true }
+    } else { false }
+    assert found_mrf_inactive
+    let found_p_zero = for f in bundle.files {
+        if f.relative_path == "0/p" && f.content.contains("zeroGradient;") { break true }
+    } else { false }
+    assert found_p_zero
+
+    // P0 Solver log parser: separates End vs true Converged vs Missing continuity (NotVerified) vs NaN
+    let targets = cad_core.openfoam.default_openfoam_residual_targets()
+    let log_unconv = "Time = 400\nsmoothSolver:  Solving for Ux, Initial residual = 0.012, Final residual = 0.001, No Iterations 3\nGAMG:  Solving for p, Initial residual = 0.045, Final residual = 0.002, No Iterations 8\nEnd\n"
+    let r1 = cad_core.openfoam.parse_openfoam_solver_log(log_unconv, 0i32, targets)
+    assert r1.completed && !r1.converged
+    assert r1.status == cad_core.openfoam.OpenFoamConvergenceStatus.NotConverged
+
+    let log_missing_cont = "Time = 187\nsmoothSolver:  Solving for Ux, Initial residual = 4.2e-05, Final residual = 3.1e-06, No Iterations 2\nGAMG:  Solving for p, Initial residual = 8.5e-05, Final residual = 4.1e-06, No Iterations 5\nSIMPLE solution converged in 187 iterations\nEnd\n"
+    let r2 = cad_core.openfoam.parse_openfoam_solver_log(log_missing_cont, 0i32, targets)
+    assert r2.completed && !r2.converged
+    assert r2.status == cad_core.openfoam.OpenFoamConvergenceStatus.NotVerified
+    assert r2.conservation_status == cad_core.openfoam.ConservationStatus.Missing
+
+    let log_ok = "Time = 187\nsmoothSolver:  Solving for Ux, Initial residual = 4.2e-05, Final residual = 3.1e-06, No Iterations 2\nGAMG:  Solving for p, Initial residual = 8.5e-05, Final residual = 4.1e-06, No Iterations 5\ntime step continuity errors : sum local = 1.4e-07, global = -1.2e-09, cumulative = 2.8e-05\nSIMPLE solution converged in 187 iterations\nEnd\n"
+    let r3 = cad_core.openfoam.parse_openfoam_solver_log(log_ok, 0i32, targets)
+    assert r3.completed && r3.converged && r3.continuity_ok
+    assert r3.status == cad_core.openfoam.OpenFoamConvergenceStatus.Converged
+    assert r3.iterations == 187u64
+
+    // Forces.dat moment M_y extraction (must NOT pick pressure force F_y=999 N!)
+    let forces_txt = "# Time (Fpx Fpy Fpz) (Fvx Fvy Fvz) (Mpx Mpy Mpz) (Mvx Mvy Mvz)\n100 ((10.0 999.0 20.0) (1.0 2.0 3.0)) ((0.01 -0.04 0.02) (0.005 -0.015 0.002))\n"
+    let m_y = cad_core.openfoam.parse_forces_dat_drag_torque_y(forces_txt, false) ?? 0.0
+    assert (m_y - 0.055).abs() < 1e-6
+}
+
+test "cam_advanced_trochoidal_tridexel_5axis_kinematics_and_nc_syntax" {
+    let params = cad_core.cam_advanced.AdaptiveClearingParams {
+        pocket_min_x: 10.0,
+        pocket_max_x: 50.0,
+        pocket_min_y: 10.0,
+        pocket_max_y: 40.0,
+        top_z_mm: 20.0,
+        bottom_z_mm: 14.0,
+        cutter_dia_mm: 8.0,
+        max_engagement_deg: 45.0,
+        axial_stepdown_mm: 3.0,
+        helix_ramp_deg: 3.0,
+        feed_mm_min: 1200.0,
+        safe_z_mm: 30.0,
+    }
+    let moves = cad_core.cam_advanced.generate_adaptive_trochoidal_pocket(params)?
+    assert moves.len() > 60u64
+
+    let stock = cad_core.cam_advanced.TriDexelStock.new_box([0.0, 0.0, 0.0], [60.0, 50.0, 20.0], 1.0)
+    let tool = cad_core.cam_advanced.ToolAssemblyEnvelope {
+        cutter_radius_mm: 4.0,
+        flute_length_mm: 20.0,
+        shank_radius_mm: 4.0,
+        shank_length_mm: 15.0,
+        holder_radius_mm: 18.0,
+        holder_length_mm: 40.0,
+    }
+    let rep = cad_core.cam_advanced.TriDexelStock.simulate_toolpath(
+        mut stock,
+        moves,
+        tool,
+        Option<cad_core.cam_advanced.KeepoutBox>.None,
+    )
+    assert rep.rapid_stock_collisions == 0u64
+    assert rep.holder_shank_collisions == 0u64
+    assert rep.removed_volume_mm3 > 4500.0
+    assert rep.safe_for_simulation
+
+    // Rest machining corners
+    let rest = cad_core.cam_advanced.generate_rest_machining_corners(
+        [10.0, 10.0], [50.0, 40.0], 12.0, 4.0, 14.0, 30.0, 900.0,
+    )?
+    assert rest.len() == 20u64
+
+    // Deliberate rapid crash into stock MUST be caught!
+    let stock2 = cad_core.cam_advanced.TriDexelStock.new_box([0.0, 0.0, 0.0], [40.0, 40.0, 20.0], 1.0)
+    let crash: Vec<cad_core.cam_advanced.ToolpathMove5Ax> = Vec.with_capacity(2u64)
+    crash.push(cad_core.cam_advanced.ToolpathMove5Ax { rapid: true, x: 20.0, y: 20.0, z: 30.0, axis: [0.0, 0.0, 1.0], feed_mm_min: 1000.0 })
+    crash.push(cad_core.cam_advanced.ToolpathMove5Ax { rapid: true, x: 20.0, y: 20.0, z: 10.0, axis: [0.0, 0.0, 1.0], feed_mm_min: 1000.0 })
+    let crash_rep = cad_core.cam_advanced.TriDexelStock.simulate_toolpath(
+        mut stock2,
+        crash,
+        tool,
+        Option<cad_core.cam_advanced.KeepoutBox>.None,
+    )
+    assert crash_rep.rapid_stock_collisions > 0u64
+    assert !crash_rep.safe_for_simulation
+
+    // 5-Axis kinematics pole singularity + travel check
+    let kin = cad_core.cam_advanced.MachineKinematicsModel.default()
+    let pole_moves: Vec<cad_core.cam_advanced.ToolpathMove5Ax> = Vec.with_capacity(2u64)
+    pole_moves.push(cad_core.cam_advanced.ToolpathMove5Ax { rapid: false, x: 0.0, y: 0.0, z: 50.0, axis: [0.03, 0.0, 0.9995], feed_mm_min: 600.0 })
+    pole_moves.push(cad_core.cam_advanced.ToolpathMove5Ax { rapid: false, x: 5.0, y: 0.0, z: 50.0, axis: [-0.03, 0.0, 0.9995], feed_mm_min: 600.0 })
+    let krep = cad_core.cam_advanced.validate_5axis_kinematics(kin, pole_moves)
+    assert krep.passed
+    assert !krep.singularity_warnings.is_empty()
+    assert krep.rtcp_on_command == "TRAORI(1)"
+
+    // NC syntax validator: passes valid Siemens/Heidenhain programs, catches NaN & missing M30
+    let nc_ok = "N10 G54 G90\nN20 G0 X0 Y0 Z50\nN30 G1 Z-5 F800 (ok comment)\nN40 M30\n"
+    let v_ok = cad_core.cam_advanced.verify_nc_program_syntax(nc_ok, cad_core.cam_advanced.RtcpController.SiemensTraori)
+    assert v_ok.valid && v_ok.motion_blocks == 2u64
+
+    let nc_bad = "N10 G1 XNaN Y10.0 (unclosed\n"
+    let v_bad = cad_core.cam_advanced.verify_nc_program_syntax(nc_bad, cad_core.cam_advanced.RtcpController.FanucG434)
+    assert !v_bad.valid && v_bad.errors.len() >= 3u64
+}
+
+fn make_tet_cube(lx: f64, ly: f64, lz: f64) -> Vec<[f64; 3]> {
+    let nodes: Vec<[f64; 3]> = Vec.with_capacity(8u64)
+    nodes.push([0.0, 0.0, 0.0]); nodes.push([lx, 0.0, 0.0])
+    nodes.push([lx, ly, 0.0]); nodes.push([0.0, ly, 0.0])
+    nodes.push([0.0, 0.0, lz]); nodes.push([lx, 0.0, lz])
+    nodes.push([lx, ly, lz]); nodes.push([0.0, ly, lz])
+    nodes
+}
+
+fn make_tet_cube_tets() -> Vec<[u64; 4]> {
+    let tets: Vec<[u64; 4]> = Vec.with_capacity(5u64)
+    tets.push([0u64, 1u64, 2u64, 5u64])
+    tets.push([0u64, 2u64, 3u64, 7u64])
+    tets.push([0u64, 7u64, 5u64, 4u64])
+    tets.push([2u64, 5u64, 7u64, 6u64])
+    tets.push([0u64, 2u64, 5u64, 7u64])
+    tets
+}
+
+test "tolerance_scan_angst_toleranzen_and_calculix_deck_validator_frd_parser" {
+    let lc = cad_core.tolerance_scan.ScanLoadCase.default()
+    let specs = cad_core.tolerance_scan.default_chuck_tolerance_specs()
+    let rep = cad_core.tolerance_scan.run_assembly_tolerance_scan("TOPlus_Mini_65", lc, specs, 128u64)
+
+    assert rep.items.len() == 6u64
+    assert rep.effective_radial_clamping_force_n > 100_000.0
+    assert rep.elastic_averaging_gain_pct > 15.0
+    assert rep.elastic_p99_runout_um < rep.rigid_worst_case_runout_um
+    // Tight 8 µm rear piston guide vs ~10.5 µm body coax triggers static overconstraint ("Doppelpassung")
+    assert rep.overconstraint_detected
+    assert rep.overconstraint_relief_um > 0.5
+    assert rep.total_safe_cost_saving_pct > 25.0
+    assert rep.bolt_lift_off_safety_factor > 2.0
+    assert !rep.chip_coolant_ingress_risk
+
+    // Generate solver-valid CalculiX .inp deck with B31 pre-tensioned bolts and validate strictly (0 errors!)
+    let nodes = make_tet_cube(60.0, 80.0, 60.0)
+    let tets = make_tet_cube_tets()
+    let faces = cad_core.tolerance_scan.extract_tet4_exterior_element_faces(nodes, tets)
+    // 6 cube faces * 2 triangles = 12 exterior boundary faces
+    assert faces.len() == 12u64
+
+    let deck = cad_core.tolerance_scan.generate_calculix_inp_from_tet4(
+        "TestChuck",
+        nodes,
+        tets,
+        210_000.0,
+        0.29,
+        7.85,
+        lc,
+        cad_core.tolerance_scan.CalculixExportConfig.default(),
+    )
+    assert deck.bolt_pretension_sections >= 1u64
+    let errs = cad_core.tolerance_scan.validate_calculix_inp(deck.inp_text)
+    assert errs.is_empty()
+
+    // Strict validator MUST reject TYPE=NODE contact master & missing *FRICTION line
+    let bad_deck = "*NODE, NSET=NALL\n1, 0, 0, 0\n2, 1, 0, 0\n3, 0, 1, 0\n4, 0, 0, 1\n*ELEMENT, TYPE=C3D4, ELSET=EALL\n1, 1, 2, 3, 4\n*SURFACE, NAME=S_BAD, TYPE=NODE\nNALL\n*SURFACE INTERACTION, NAME=INT1\n*FRICTION\n*CONTACT PAIR, INTERACTION=INT1, TYPE=SURFACE TO SURFACE\nS_BAD, S_BAD\n*BOUNDARY\n1, 1, 3, 0.0\n*STEP\n*STATIC\n*END STEP\n"
+    let bad_errs = cad_core.tolerance_scan.validate_calculix_inp(bad_deck)
+    assert bad_errs.len() >= 4u64
+
+    // CalculiX .frd parser handles packed touching negative FORTRAN scientific numbers
+    let frd = "    2C\n -1         1 1.00000E+01 0.00000E+00 0.00000E+00\n -1         2-1.00000E+01 0.00000E+00 0.00000E+00\n -3\n    3C\n -1         1    3    0    1\n -3\n -4  DISP        4    1\n -1         1 5.00000E-03 0.00000E+00 0.00000E+00\n -1         2-1.00000E-03 0.00000E+00 0.00000E+00\n -3\n -4  STRESS      6    1\n -1         1 2.00000E+02 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00\n -3\n -4  CONTACT     4    1\n -1         1 3.00000E-03 0.00000E+00 0.00000E+00 4.50000E+01\n -3\n"
+    let frd_sum = cad_core.tolerance_scan.parse_calculix_frd(frd)
+    assert frd_sum.node_count == 2u64
+    assert frd_sum.element_count == 1u64
+    assert (frd_sum.max_displacement_mm - 0.005).abs() < 1e-6
+    assert (frd_sum.max_radial_tir_um - 4.0).abs() < 1e-4
+    assert (frd_sum.max_von_mises_mpa - 200.0).abs() < 1e-4
+    assert (frd_sum.max_contact_pressure_mpa - 45.0).abs() < 1e-4
+    assert (frd_sum.max_gap_opening_um - 3.0).abs() < 1e-4
+}

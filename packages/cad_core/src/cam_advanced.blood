@@ -1,0 +1,1536 @@
+namespace cad_core.cam_advanced
+
+// Industrial CAM 2.0 Engine:
+// - Constant-Engagement Adaptive / Trochoidal Clearing (`theta_max`) with Helical Ramp Entry
+// - Automatic Corner Rest-Machining (`R_rough -> R_finish`)
+// - Tri-Dexel (X/Y/Z) Volumetric Material Removal & Flute/Shank/Holder/Spindle Gouge Verification
+// - Configurable 5-Axis Machine Kinematics (`TableTableAC`, `TableTableBC`, `HeadTableBC`) with
+//   Axis-Limit & Pole-Singularity Checks + RTCP (`G43.4` / `TRAORI` / `M128`)
+// - Postprocessor Golden NC Syntax Parser Suite (Fanuc / Siemens 840D / Heidenhain TNC640).
+// 1:1 port of crates/hainbuch-core/src/cam_advanced.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const DEG2RAD: f64 = 0.017453292519943295769236907684886127
+const RAD2DEG: f64 = 57.2957795130823208767981548141051703
+const INF: f64 = 1.0e308
+
+@derive(std.Eq, std.Json)
+pub struct CamError {
+    pub message: str,
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bytes.len() {
+        let end = if bytes[bytes.len() - 1u64] == 13u8 { bytes.len() - 1u64 } else { bytes.len() }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+fn split_whitespace(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = bytes.len()
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8 || bytes[i] == 10u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 13u8 && bytes[i] != 10u8 {
+            i += 1u64
+        }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+// ============================================================================
+// 1. 5-Axis Toolpath & Adaptive / Rest-Machining Generators
+// ============================================================================
+
+/// 3D CNC toolpath point with optional 5-axis tool orientation vector `(i, j, k)`.
+@derive(std.Copy, std.Eq)
+pub struct ToolpathMove5Ax {
+    pub rapid: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub axis: [f64; 3],
+    pub feed_mm_min: f64,
+}
+
+/// Multi-segment tool + shank + holder + spindle assembly envelope for true collision checking.
+@derive(std.Copy, std.Eq, std.Json)
+pub struct ToolAssemblyEnvelope {
+    pub cutter_radius_mm: f64,
+    pub flute_length_mm: f64,
+    pub shank_radius_mm: f64,
+    pub shank_length_mm: f64,
+    pub holder_radius_mm: f64,
+    pub holder_length_mm: f64,
+}
+
+pub fn ToolAssemblyEnvelope.default() -> ToolAssemblyEnvelope {
+    ToolAssemblyEnvelope {
+        cutter_radius_mm: 5.0,
+        flute_length_mm: 24.0,
+        shank_radius_mm: 5.0,
+        shank_length_mm: 16.0,
+        holder_radius_mm: 22.0,
+        holder_length_mm: 45.0,
+    }
+}
+
+/// Parameters for constant-engagement Adaptive / Trochoidal Pocket Clearing.
+@derive(std.Eq, std.Json)
+pub struct AdaptiveClearingParams {
+    pub pocket_min_x: f64,
+    pub pocket_max_x: f64,
+    pub pocket_min_y: f64,
+    pub pocket_max_y: f64,
+    pub top_z_mm: f64,
+    pub bottom_z_mm: f64,
+    pub cutter_dia_mm: f64,
+    pub max_engagement_deg: f64,
+    pub axial_stepdown_mm: f64,
+    pub helix_ramp_deg: f64,
+    pub feed_mm_min: f64,
+    pub safe_z_mm: f64,
+}
+
+fn push_retract_and_reposition(
+    mut moves: Vec<ToolpathMove5Ax>,
+    tx: f64,
+    ty: f64,
+    safe_z: f64,
+    feed: f64,
+) {
+    if !moves.is_empty() {
+        let last = moves[moves.len() - 1u64]
+        if (last.z - safe_z).abs() > 1e-6 {
+            moves.push(ToolpathMove5Ax {
+                rapid: true,
+                x: last.x,
+                y: last.y,
+                z: safe_z,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: feed,
+            })
+        }
+    }
+    moves.push(ToolpathMove5Ax {
+        rapid: true,
+        x: tx,
+        y: ty,
+        z: safe_z,
+        axis: [0.0, 0.0, 1.0],
+        feed_mm_min: feed,
+    })
+}
+
+fn push_trochoid_span(
+    mut moves: Vec<ToolpathMove5Ax>,
+    x_start: f64,
+    x_end: f64,
+    y_mid: f64,
+    y_amp: f64,
+    z_cut: f64,
+    ae: f64,
+    ix0: f64,
+    ix1: f64,
+    iy0: f64,
+    iy1: f64,
+    feed: f64,
+) {
+    let span = (x_end - x_start).abs()
+    let n_loops_u = max_f64((span / ae).ceil(), 1.0).to_u64()
+    let n_loops = if n_loops_u > 4096u64 { 4096u64 } else { n_loops_u }
+    let lp = 0u64
+    while lp <= n_loops {
+        let xc = x_start + (x_end - x_start) * lp.to_f64() / n_loops.to_f64()
+        let k = 0u64
+        while k <= 12u64 {
+            let ang = 2.0 * PI * k.to_f64() / 12.0
+            let px = clamp_f64(xc + 0.5 * ae * ang.cos(), ix0, ix1)
+            let py = clamp_f64(y_mid + y_amp * ang.sin(), iy0, iy1)
+            moves.push(ToolpathMove5Ax {
+                rapid: false,
+                x: px,
+                y: py,
+                z: z_cut,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: feed,
+            })
+            k += 1u64
+        }
+        lp += 1u64
+    }
+}
+
+/// Generates a true constant-engagement Trochoidal / Adaptive Clearing toolpath with helical entry ramps.
+pub fn generate_adaptive_trochoidal_pocket(
+    p: AdaptiveClearingParams,
+) -> Vec<ToolpathMove5Ax> fails { CamError } {
+    if !p.pocket_min_x.is_finite() || !p.pocket_max_x.is_finite()
+        || !p.pocket_min_y.is_finite() || !p.pocket_max_y.is_finite()
+        || !p.top_z_mm.is_finite() || !p.bottom_z_mm.is_finite()
+        || !p.cutter_dia_mm.is_finite() || !p.max_engagement_deg.is_finite()
+        || !p.axial_stepdown_mm.is_finite() || !p.helix_ramp_deg.is_finite()
+        || !p.feed_mm_min.is_finite() || !p.safe_z_mm.is_finite()
+    {
+        fail CamError { message: "Nicht-endliche Adaptive-Clearing-Parameter" }
+    }
+    let r = 0.5 * p.cutter_dia_mm
+    if r <= 0.05 || p.bottom_z_mm >= p.top_z_mm || p.axial_stepdown_mm <= 0.05
+        || p.feed_mm_min <= 0.0 || p.safe_z_mm < p.top_z_mm
+    {
+        fail CamError { message: "Ungültige Adaptive-Clearing-Parameter" }
+    }
+    let ix0 = p.pocket_min_x + r
+    let ix1 = p.pocket_max_x - r
+    let iy0 = p.pocket_min_y + r
+    let iy1 = p.pocket_max_y - r
+    if ix1 <= ix0 + 0.1 || iy1 <= iy0 + 0.1 {
+        fail CamError { message: "Fräserdurchmesser ist zu groß für die Tasche" }
+    }
+    let theta_rad = clamp_f64(p.max_engagement_deg, 15.0, 120.0) * DEG2RAD
+    let ae = clamp_f64(r * (1.0 - theta_rad.cos()), 0.1 * r, 0.75 * p.cutter_dia_mm)
+
+    let depth = p.top_z_mm - p.bottom_z_mm
+    let n_levels_f = max_f64((depth / p.axial_stepdown_mm).ceil(), 1.0)
+    let n_loops_est = ((ix1 - ix0) / ae).ceil()
+    let troch_r = max_f64(min_f64(0.45 * (iy1 - iy0), 1.5 * r), 0.25 * r)
+    let row_step_base = min_f64(max_f64(2.0 * troch_r, ae), max_f64(1.2 * r, ae))
+    let n_rows_f = max_f64(((iy1 - iy0) / row_step_base).ceil(), 1.0)
+    if !n_levels_f.is_finite() || !n_loops_est.is_finite() || !n_rows_f.is_finite()
+        || n_levels_f > 4096.0 || n_loops_est > 4096.0 || n_rows_f > 4096.0
+    {
+        fail CamError { message: "Adaptive-Clearing überschreitet zulässige Bahnanzahl" }
+    }
+    let n_levels = clamp_u64(n_levels_f.to_u64(), 1u64, 4096u64)
+    let dz = depth / n_levels.to_f64()
+
+    let cx = 0.5 * (ix0 + ix1)
+    let cy = 0.5 * (iy0 + iy1)
+    let helix_r = max_f64(min_f64(min_f64(0.4 * r, 0.45 * (ix1 - ix0)), 0.45 * (iy1 - iy0)), 0.2)
+
+    let moves: Vec<ToolpathMove5Ax> = Vec.new()
+    let lvl = 0u64
+    while lvl < n_levels {
+        let z_top = p.top_z_mm - lvl.to_f64() * dz
+        let z_cut = p.top_z_mm - (lvl + 1u64).to_f64() * dz
+
+        push_retract_and_reposition(mut moves, cx + helix_r, cy, p.safe_z_mm, p.feed_mm_min)
+
+        // 1. Helical ramp entry
+        let ramp_pitch = max_f64(2.0 * PI * helix_r * (clamp_f64(p.helix_ramp_deg, 1.0, 10.0) * DEG2RAD), 0.2)
+        let turns = max_f64((dz / ramp_pitch).ceil(), 1.0)
+        if !turns.is_finite() {
+            fail CamError { message: "Nicht-endliche Helix-Windungsanzahl" }
+        }
+        let steps_helix = clamp_u64(max_f64((turns * 16.0).ceil(), 1.0).to_u64(), 1u64, 4096u64)
+        let s = 0u64
+        while s <= steps_helix {
+            let t = s.to_f64() / steps_helix.to_f64()
+            let ang = t * turns * 2.0 * PI
+            moves.push(ToolpathMove5Ax {
+                rapid: false,
+                x: cx + helix_r * ang.cos(),
+                y: cy + helix_r * ang.sin(),
+                z: z_top - t * dz,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: 0.6 * p.feed_mm_min,
+            })
+            s += 1u64
+        }
+
+        // 2. Radial expansion from center helical entry + outward trochoidal rows
+        let n_rows = clamp_u64(n_rows_f.to_u64(), 1u64, 4096u64)
+        let y_amp = min_f64(0.5 * (iy1 - iy0) / n_rows.to_f64(), troch_r)
+        let expand_r = max_f64(y_amp, helix_r)
+        let expand_turns = clamp_f64((max_f64(expand_r - helix_r, 0.0) / ae).ceil(), 1.0, 256.0)
+        let expand_steps = clamp_u64((expand_turns * 12.0).ceil().to_u64(), 6u64, 2048u64)
+        let es = 1u64
+        while es <= expand_steps {
+            let t = es.to_f64() / expand_steps.to_f64()
+            let rad = helix_r + t * (expand_r - helix_r)
+            let ang = t * expand_turns * 2.0 * PI
+            moves.push(ToolpathMove5Ax {
+                rapid: false,
+                x: clamp_f64(cx + rad * ang.cos(), ix0, ix1),
+                y: clamp_f64(cy + rad * ang.sin(), iy0, iy1),
+                z: z_cut,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: 0.8 * p.feed_mm_min,
+            })
+            es += 1u64
+        }
+
+        push_trochoid_span(mut moves, cx, ix1, cy, y_amp, z_cut, ae, ix0, ix1, iy0, iy1, p.feed_mm_min)
+        push_retract_and_reposition(mut moves, cx, cy, p.safe_z_mm, p.feed_mm_min)
+        moves.push(ToolpathMove5Ax {
+            rapid: false,
+            x: cx,
+            y: cy,
+            z: z_cut,
+            axis: [0.0, 0.0, 1.0],
+            feed_mm_min: 0.7 * p.feed_mm_min,
+        })
+        push_trochoid_span(mut moves, cx, ix0, cy, y_amp, z_cut, ae, ix0, ix1, iy0, iy1, p.feed_mm_min)
+
+        let half_y = 0.5 * (iy1 - iy0)
+        let half_rows = clamp_u64(max_f64((half_y / row_step_base).ceil(), 1.0).to_u64(), 1u64, 2048u64)
+        if half_y > y_amp + 1e-4 {
+            let signs: [f64; 2] = [1.0, -1.0]
+            let s_idx = 0u64
+            while s_idx < 2u64 {
+                let sign = signs[s_idx]
+                let prev_cleared_y = cy
+                let r_idx = 1u64
+                while r_idx <= half_rows {
+                    let y_mid = clamp_f64(cy + sign * half_y * r_idx.to_f64() / half_rows.to_f64(), iy0, iy1)
+                    push_retract_and_reposition(mut moves, ix0, prev_cleared_y, p.safe_z_mm, p.feed_mm_min)
+                    moves.push(ToolpathMove5Ax {
+                        rapid: false,
+                        x: ix0,
+                        y: prev_cleared_y,
+                        z: z_cut,
+                        axis: [0.0, 0.0, 1.0],
+                        feed_mm_min: 0.7 * p.feed_mm_min,
+                    })
+                    push_trochoid_span(mut moves, ix0, ix1, y_mid, y_amp, z_cut, ae, ix0, ix1, iy0, iy1, p.feed_mm_min)
+                    prev_cleared_y = y_mid
+                    r_idx += 1u64
+                }
+                s_idx += 1u64
+            }
+        }
+
+        // 3. Clean perimeter finish pass
+        push_retract_and_reposition(mut moves, ix0, iy0, p.safe_z_mm, p.feed_mm_min)
+        let perim: [[f64; 2]; 5] = [[ix0, iy0], [ix1, iy0], [ix1, iy1], [ix0, iy1], [ix0, iy0]]
+        let pi = 0u64
+        while pi < 5u64 {
+            moves.push(ToolpathMove5Ax {
+                rapid: false,
+                x: perim[pi][0],
+                y: perim[pi][1],
+                z: z_cut,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: 0.85 * p.feed_mm_min,
+            })
+            pi += 1u64
+        }
+
+        lvl += 1u64
+    }
+
+    moves.push(ToolpathMove5Ax {
+        rapid: true,
+        x: cx,
+        y: cy,
+        z: p.safe_z_mm,
+        axis: [0.0, 0.0, 1.0],
+        feed_mm_min: p.feed_mm_min,
+    })
+    moves
+}
+
+/// Computes automatic corner Rest-Machining passes for `finish_dia_mm` after `rough_dia_mm`.
+pub fn generate_rest_machining_corners(
+    pocket_min: [f64; 2],
+    pocket_max: [f64; 2],
+    rough_dia_mm: f64,
+    finish_dia_mm: f64,
+    z_cut_mm: f64,
+    safe_z_mm: f64,
+    feed_mm_min: f64,
+) -> Vec<ToolpathMove5Ax> fails { CamError } {
+    if !pocket_min[0].is_finite() || !pocket_min[1].is_finite()
+        || !pocket_max[0].is_finite() || !pocket_max[1].is_finite()
+        || !rough_dia_mm.is_finite() || !finish_dia_mm.is_finite()
+        || !z_cut_mm.is_finite() || !safe_z_mm.is_finite()
+        || !feed_mm_min.is_finite() || feed_mm_min <= 0.0
+    {
+        fail CamError { message: "Ungültige Restmaterial-Parameter" }
+    }
+    if finish_dia_mm >= rough_dia_mm || finish_dia_mm <= 0.1 {
+        fail CamError { message: "Schlichtfräser muss kleiner als Schruppfräser sein" }
+    }
+    if pocket_max[0] - pocket_min[0] <= rough_dia_mm + 0.1 || pocket_max[1] - pocket_min[1] <= rough_dia_mm + 0.1 {
+        fail CamError { message: "Tasche ist kleiner als der Schruppfräserdurchmesser" }
+    }
+    let r_rough = 0.5 * rough_dia_mm
+    let r_fin = 0.5 * finish_dia_mm
+    let corners: [[f64; 4]; 4] = [
+        [pocket_min[0], pocket_min[1], 1.0, 1.0],
+        [pocket_max[0], pocket_min[1], -1.0, 1.0],
+        [pocket_max[0], pocket_max[1], -1.0, -1.0],
+        [pocket_min[0], pocket_max[1], 1.0, -1.0],
+    ]
+    let moves: Vec<ToolpathMove5Ax> = Vec.with_capacity(20u64)
+    let ci = 0u64
+    while ci < 4u64 {
+        let cx = corners[ci][0]
+        let cy = corners[ci][1]
+        let sx = corners[ci][2]
+        let sy = corners[ci][3]
+        let p_entry: [f64; 2] = [cx + sx * r_rough, cy + sy * r_fin]
+        let p_corner: [f64; 2] = [cx + sx * r_fin, cy + sy * r_fin]
+        let p_exit: [f64; 2] = [cx + sx * r_fin, cy + sy * r_rough]
+        moves.push(ToolpathMove5Ax {
+            rapid: true,
+            x: p_entry[0],
+            y: p_entry[1],
+            z: safe_z_mm,
+            axis: [0.0, 0.0, 1.0],
+            feed_mm_min: feed_mm_min,
+        })
+        let pts: [[f64; 2]; 3] = [p_entry, p_corner, p_exit]
+        let pi = 0u64
+        while pi < 3u64 {
+            moves.push(ToolpathMove5Ax {
+                rapid: false,
+                x: pts[pi][0],
+                y: pts[pi][1],
+                z: z_cut_mm,
+                axis: [0.0, 0.0, 1.0],
+                feed_mm_min: feed_mm_min,
+            })
+            pi += 1u64
+        }
+        moves.push(ToolpathMove5Ax {
+            rapid: true,
+            x: p_exit[0],
+            y: p_exit[1],
+            z: safe_z_mm,
+            axis: [0.0, 0.0, 1.0],
+            feed_mm_min: feed_mm_min,
+        })
+        ci += 1u64
+    }
+    moves
+}
+
+// ============================================================================
+// 2. Tri-Dexel Volumetric Stock & Gouge/Holder Collision Engine
+// ============================================================================
+
+/// Axis-aligned keep-out box representing finished part surfaces (floor, walls, islands).
+@derive(std.Copy, std.Eq)
+pub struct KeepoutBox {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+/// Tri-Dexel (X, Y, Z orthogonal ray-interval) volumetric stock model.
+pub struct TriDexelStock {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub pitch_mm: f64,
+    pub nx: u64,
+    pub ny: u64,
+    pub nz: u64,
+    pub z_dexels: Vec<Vec<[f64; 2]>>,
+    pub x_dexels: Vec<Vec<[f64; 2]>>,
+    pub y_dexels: Vec<Vec<[f64; 2]>>,
+}
+
+/// Detailed volumetric verification report from Tri-Dexel stock & collision simulation.
+@derive(std.Eq, std.Json)
+pub struct TriDexelVerificationReport {
+    pub pitch_mm: f64,
+    pub initial_volume_mm3: f64,
+    pub remaining_volume_mm3: f64,
+    pub removed_volume_mm3: f64,
+    pub rapid_stock_collisions: u64,
+    pub holder_shank_collisions: u64,
+    pub finish_part_gouges: u64,
+    pub max_gouge_depth_mm: f64,
+    pub safe_for_simulation: bool,
+}
+
+fn subtract_interval(mut intervals: Vec<[f64; 2]>, cut0: f64, cut1: f64) -> f64 {
+    if cut1 <= cut0 || intervals.is_empty() { return 0.0 }
+    let next: Vec<[f64; 2]> = Vec.with_capacity(intervals.len() + 1u64)
+    let removed = 0.0f64
+    let i = 0u64
+    while i < intervals.len() {
+        let a = intervals[i][0]
+        let b = intervals[i][1]
+        if cut1 <= a || cut0 >= b {
+            next.push([a, b])
+        } else {
+            let ov0 = max_f64(a, cut0)
+            let ov1 = min_f64(b, cut1)
+            if ov1 > ov0 { removed += ov1 - ov0 }
+            if cut0 > a + 1e-9 { next.push([a, cut0]) }
+            if cut1 < b - 1e-9 { next.push([cut1, b]) }
+        }
+        i += 1u64
+    }
+    intervals = next
+    removed
+}
+
+fn interval_overlap(intervals: Vec<[f64; 2]>, q0: f64, q1: f64) -> f64 {
+    let max_ov = 0.0f64
+    let i = 0u64
+    while i < intervals.len() {
+        let ov = min_f64(intervals[i][1], q1) - max_f64(intervals[i][0], q0)
+        if ov > max_ov { max_ov = ov }
+        i += 1u64
+    }
+    max_ov
+}
+
+@derive(std.Copy)
+struct Aabb3 {
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+}
+
+fn cylinder_aabb(base: [f64; 3], cyl_ax: [f64; 3], cyl_len: f64, cyl_r: f64) -> Aabb3 {
+    let end: [f64; 3] = [
+        base[0] + cyl_ax[0] * cyl_len,
+        base[1] + cyl_ax[1] * cyl_len,
+        base[2] + cyl_ax[2] * cyl_len,
+    ]
+    let bmin: [f64; 3] = [0.0, 0.0, 0.0]
+    let bmax: [f64; 3] = [0.0, 0.0, 0.0]
+    let j = 0u64
+    while j < 3u64 {
+        let ext = cyl_r * max_f64(1.0 - cyl_ax[j] * cyl_ax[j], 0.0).sqrt()
+        bmin[j] = min_f64(base[j], end[j]) - ext
+        bmax[j] = max_f64(base[j], end[j]) + ext
+        j += 1u64
+    }
+    Aabb3 { bmin: bmin, bmax: bmax }
+}
+
+fn ray_cylinder_interval(
+    ray_orig: [f64; 3],
+    axis_idx: u64,
+    base: [f64; 3],
+    cyl_ax: [f64; 3],
+    cyl_len: f64,
+    cyl_r: f64,
+) -> Option<[f64; 2]> {
+    if cyl_len <= 1e-9 || cyl_r <= 1e-9 { return Option<[f64; 2]>.None }
+    let rel: [f64; 3] = [ray_orig[0] - base[0], ray_orig[1] - base[1], ray_orig[2] - base[2]]
+    let d0 = rel[0] * cyl_ax[0] + rel[1] * cyl_ax[1] + rel[2] * cyl_ax[2]
+    let ak = cyl_ax[axis_idx]
+    let slab_lo = -INF
+    let slab_hi = INF
+    if ak.abs() <= 1e-12 {
+        if d0 < 0.0 || d0 > cyl_len { return Option<[f64; 2]>.None }
+    } else {
+        let s0 = -d0 / ak
+        let s1 = (cyl_len - d0) / ak
+        slab_lo = min_f64(s0, s1)
+        slab_hi = max_f64(s0, s1)
+    }
+
+    let w0: [f64; 3] = [
+        rel[0] - d0 * cyl_ax[0],
+        rel[1] - d0 * cyl_ax[1],
+        rel[2] - d0 * cyl_ax[2],
+    ]
+    let wk: [f64; 3] = [-ak * cyl_ax[0], -ak * cyl_ax[1], -ak * cyl_ax[2]]
+    wk[axis_idx] = wk[axis_idx] + 1.0
+
+    let qa = max_f64(wk[0] * wk[0] + wk[1] * wk[1] + wk[2] * wk[2], 0.0)
+    let qb = 2.0 * (w0[0] * wk[0] + w0[1] * wk[1] + w0[2] * wk[2])
+    let qc = (w0[0] * w0[0] + w0[1] * w0[1] + w0[2] * w0[2]) - cyl_r * cyl_r
+
+    let rad_lo = -INF
+    let rad_hi = INF
+    if qa <= 1e-12 {
+        if qc > 0.0 { return Option<[f64; 2]>.None }
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc
+        if disc < 0.0 { return Option<[f64; 2]>.None }
+        let sd = disc.sqrt()
+        rad_lo = (-qb - sd) / (2.0 * qa)
+        rad_hi = (-qb + sd) / (2.0 * qa)
+    }
+
+    let lo = max_f64(slab_lo, rad_lo)
+    let hi = min_f64(slab_hi, rad_hi)
+    if hi > lo { Option<[f64; 2]>.Some([lo, hi]) } else { Option<[f64; 2]>.None }
+}
+
+fn clip_poly_halfplane_2d(poly: Vec<[f64; 2]>, a: f64, b: f64, c: f64) -> Vec<[f64; 2]> {
+    if poly.is_empty() { return Vec.new() }
+    if a.abs() <= 1e-12 && b.abs() <= 1e-12 {
+        return if c >= -1e-9 { poly.clone() } else { Vec.new() }
+    }
+    let out: Vec<[f64; 2]> = Vec.with_capacity(poly.len() + 1u64)
+    let n = poly.len()
+    let i = 0u64
+    while i < n {
+        let cur = poly[i]
+        let prev = poly[(i + n - 1u64) % n]
+        let d_cur = a * cur[0] + b * cur[1] - c
+        let d_prev = a * prev[0] + b * prev[1] - c
+        let in_cur = d_cur <= 1e-9
+        let in_prev = d_prev <= 1e-9
+        if in_cur != in_prev {
+            let denom = d_prev - d_cur
+            if denom.abs() > 1e-15 {
+                let alpha = clamp_f64(d_prev / denom, 0.0, 1.0)
+                out.push([
+                    prev[0] + alpha * (cur[0] - prev[0]),
+                    prev[1] + alpha * (cur[1] - prev[1]),
+                ])
+            }
+        }
+        if in_cur { out.push(cur) }
+        i += 1u64
+    }
+    out
+}
+
+fn poly_min_dist_to_origin_2d(poly: Vec<[f64; 2]>) -> f64 {
+    if poly.is_empty() { return INF }
+    let n = poly.len()
+    let all_pos = true
+    let all_neg = true
+    let min_d2 = INF
+    let i = 0u64
+    while i < n {
+        let p0 = poly[i]
+        let p1 = poly[(i + 1u64) % n]
+        let cross = p0[0] * p1[1] - p0[1] * p1[0]
+        if cross > 1e-9 {
+            all_neg = false
+        } else if cross < -1e-9 {
+            all_pos = false
+        }
+        let ex = p1[0] - p0[0]
+        let ey = p1[1] - p0[1]
+        let el2 = ex * ex + ey * ey
+        let t = if el2 > 1e-15 { clamp_f64(-(p0[0] * ex + p0[1] * ey) / el2, 0.0, 1.0) } else { 0.0 }
+        let qx = p0[0] + t * ex
+        let qy = p0[1] + t * ey
+        min_d2 = min_f64(min_d2, qx * qx + qy * qy)
+        i += 1u64
+    }
+    if n >= 3u64 && (all_pos || all_neg) { 0.0 } else { min_d2.sqrt() }
+}
+
+fn cylinder_aabb_gouge_depth(
+    base: [f64; 3],
+    ax: [f64; 3],
+    cyl_len: f64,
+    cyl_r: f64,
+    fmin: [f64; 3],
+    fmax: [f64; 3],
+    tol_mm: f64,
+) -> f64 {
+    if cyl_len <= 1e-6 || cyl_r <= 1e-6 { return 0.0 }
+    let bmin: [f64; 3] = [fmin[0] + tol_mm, fmin[1] + tol_mm, fmin[2] + tol_mm]
+    let bmax: [f64; 3] = [fmax[0] - tol_mm, fmax[1] - tol_mm, fmax[2] - tol_mm]
+    if bmin[0] >= bmax[0] || bmin[1] >= bmax[1] || bmin[2] >= bmax[2] { return 0.0 }
+    let ca = cylinder_aabb(base, ax, cyl_len, cyl_r)
+    if ca.bmax[0] <= bmin[0] || ca.bmin[0] >= bmax[0]
+        || ca.bmax[1] <= bmin[1] || ca.bmin[1] >= bmax[1]
+        || ca.bmax[2] <= bmin[2] || ca.bmin[2] >= bmax[2]
+    {
+        return 0.0
+    }
+
+    let box_u_min = 0.0f64
+    let box_u_max = 0.0f64
+    let k = 0u64
+    while k < 3u64 {
+        let d_lo = (bmin[k] - base[k]) * ax[k]
+        let d_hi = (bmax[k] - base[k]) * ax[k]
+        box_u_min += min_f64(d_lo, d_hi)
+        box_u_max += max_f64(d_lo, d_hi)
+        k += 1u64
+    }
+    let u_lo = max_f64(box_u_min, 0.0)
+    let u_hi = min_f64(box_u_max, cyl_len)
+    if u_hi <= u_lo { return 0.0 }
+
+    let ref_v: [f64; 3] = if ax[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    let e1_raw: [f64; 3] = [
+        ref_v[1] * ax[2] - ref_v[2] * ax[1],
+        ref_v[2] * ax[0] - ref_v[0] * ax[2],
+        ref_v[0] * ax[1] - ref_v[1] * ax[0],
+    ]
+    let e1_l = max_f64((e1_raw[0] * e1_raw[0] + e1_raw[1] * e1_raw[1] + e1_raw[2] * e1_raw[2]).sqrt(), 1e-12)
+    let e1: [f64; 3] = [e1_raw[0] / e1_l, e1_raw[1] / e1_l, e1_raw[2] / e1_l]
+    let e2: [f64; 3] = [
+        ax[1] * e1[2] - ax[2] * e1[1],
+        ax[2] * e1[0] - ax[0] * e1[2],
+        ax[0] * e1[1] - ax[1] * e1[0],
+    ]
+
+    let best_pen = 0.0f64
+    let i = 0u64
+    while i <= 8u64 {
+        let u = u_lo + (u_hi - u_lo) * i.to_f64() / 8.0
+        let c: [f64; 3] = [base[0] + u * ax[0], base[1] + u * ax[1], base[2] + u * ax[2]]
+        let poly: Vec<[f64; 2]> = Vec.with_capacity(4u64)
+        poly.push([-cyl_r, -cyl_r])
+        poly.push([cyl_r, -cyl_r])
+        poly.push([cyl_r, cyl_r])
+        poly.push([-cyl_r, cyl_r])
+        let ck = 0u64
+        while ck < 3u64 {
+            poly = clip_poly_halfplane_2d(poly, e1[ck], e2[ck], bmax[ck] - c[ck])
+            if poly.is_empty() { break }
+            poly = clip_poly_halfplane_2d(poly, -e1[ck], -e2[ck], c[ck] - bmin[ck])
+            if poly.is_empty() { break }
+            ck += 1u64
+        }
+        if !poly.is_empty() {
+            let d = poly_min_dist_to_origin_2d(poly)
+            if d < cyl_r {
+                let radial_pen = cyl_r - d + tol_mm
+                let axial_pen = (u_hi - u_lo) + tol_mm
+                best_pen = max_f64(best_pen, min_f64(radial_pen, axial_pen))
+            }
+        }
+        i += 1u64
+    }
+    best_pen
+}
+
+fn fill_dexel_grid(count: u64, lo: f64, hi: f64) -> Vec<Vec<[f64; 2]>> {
+    let grid: Vec<Vec<[f64; 2]>> = Vec.with_capacity(count)
+    let i = 0u64
+    while i < count {
+        let col: Vec<[f64; 2]> = Vec.with_capacity(1u64)
+        col.push([lo, hi])
+        grid.push(col)
+        i += 1u64
+    }
+    grid
+}
+
+/// Creates a solid rectangular Tri-Dexel stock block at resolution `requested_pitch_mm`.
+pub fn TriDexelStock.new_box(min: [f64; 3], max: [f64; 3], requested_pitch_mm: f64) -> TriDexelStock {
+    let sx = max_f64(max[0] - min[0], 0.1)
+    let sy = max_f64(max[1] - min[1], 0.1)
+    let sz = max_f64(max[2] - min[2], 0.1)
+    let max_span = max_f64(max_f64(sx, sy), sz)
+    let req_p = if requested_pitch_mm.is_finite() && requested_pitch_mm > 0.0 { requested_pitch_mm } else { 0.5 }
+    let pitch = max_f64(max_f64(req_p, max_span / 240.0), 0.05)
+    let nx = clamp_u64((sx / pitch).ceil().to_u64(), 2u64, 240u64)
+    let ny = clamp_u64((sy / pitch).ceil().to_u64(), 2u64, 240u64)
+    let nz = clamp_u64((sz / pitch).ceil().to_u64(), 2u64, 240u64)
+    TriDexelStock {
+        min: min,
+        max: max,
+        pitch_mm: pitch,
+        nx: nx,
+        ny: ny,
+        nz: nz,
+        z_dexels: fill_dexel_grid(nx * ny, min[2], max[2]),
+        x_dexels: fill_dexel_grid(ny * nz, min[0], max[0]),
+        y_dexels: fill_dexel_grid(nx * nz, min[1], max[1]),
+    }
+}
+
+fn sum_dexel_lengths(grid: Vec<Vec<[f64; 2]>>) -> f64 {
+    let total = 0.0f64
+    let i = 0u64
+    while i < grid.len() {
+        let j = 0u64
+        while j < grid[i].len() {
+            total += grid[i][j][1] - grid[i][j][0]
+            j += 1u64
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Computes average stock volume across the 3 orthogonal dexel grids (X, Y, Z).
+pub fn TriDexelStock.volume_mm3(stock: TriDexelStock) -> f64 {
+    let dx = (stock.max[0] - stock.min[0]) / stock.nx.to_f64()
+    let dy = (stock.max[1] - stock.min[1]) / stock.ny.to_f64()
+    let dz = (stock.max[2] - stock.min[2]) / stock.nz.to_f64()
+    let vz = sum_dexel_lengths(stock.z_dexels) * dx * dy
+    let vx = sum_dexel_lengths(stock.x_dexels) * dy * dz
+    let vy = sum_dexel_lengths(stock.y_dexels) * dx * dz
+    (vx + vy + vz) / 3.0
+}
+
+fn check_cylinder_overlap(
+    stock: TriDexelStock,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    base: [f64; 3],
+    ax: [f64; 3],
+    len: f64,
+    rad: f64,
+) -> bool {
+    if len <= 1e-6 || rad <= 1e-6 { return false }
+    let ca = cylinder_aabb(base, ax, len, rad)
+    if ca.bmax[0] < stock.min[0] || ca.bmin[0] > stock.max[0]
+        || ca.bmax[1] < stock.min[1] || ca.bmin[1] > stock.max[1]
+        || ca.bmax[2] < stock.min[2] || ca.bmin[2] > stock.max[2]
+    {
+        return false
+    }
+    let ix0 = clamp_i64(((ca.bmin[0] - stock.min[0]) / dx).floor().to_i64(), 0i64, (stock.nx - 1u64).to_i64()).to_u64()
+    let ix1 = clamp_i64(((ca.bmax[0] - stock.min[0]) / dx).ceil().to_i64(), 0i64, (stock.nx - 1u64).to_i64()).to_u64()
+    let iy0 = clamp_i64(((ca.bmin[1] - stock.min[1]) / dy).floor().to_i64(), 0i64, (stock.ny - 1u64).to_i64()).to_u64()
+    let iy1 = clamp_i64(((ca.bmax[1] - stock.min[1]) / dy).ceil().to_i64(), 0i64, (stock.ny - 1u64).to_i64()).to_u64()
+    let iz0 = clamp_i64(((ca.bmin[2] - stock.min[2]) / dz).floor().to_i64(), 0i64, (stock.nz - 1u64).to_i64()).to_u64()
+    let iz1 = clamp_i64(((ca.bmax[2] - stock.min[2]) / dz).ceil().to_i64(), 0i64, (stock.nz - 1u64).to_i64()).to_u64()
+
+    let ix = ix0
+    while ix <= ix1 {
+        let gx = stock.min[0] + (ix.to_f64() + 0.5) * dx
+        let iy = iy0
+        while iy <= iy1 {
+            let gy = stock.min[1] + (iy.to_f64() + 0.5) * dy
+            match ray_cylinder_interval([gx, gy, 0.0], 2u64, base, ax, len, rad) {
+                .Some(iv) => {
+                    if interval_overlap(stock.z_dexels[ix * stock.ny + iy], iv[0], iv[1]) > 0.05 {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    let iy = iy0
+    while iy <= iy1 {
+        let gy = stock.min[1] + (iy.to_f64() + 0.5) * dy
+        let iz = iz0
+        while iz <= iz1 {
+            let gz = stock.min[2] + (iz.to_f64() + 0.5) * dz
+            match ray_cylinder_interval([0.0, gy, gz], 0u64, base, ax, len, rad) {
+                .Some(iv) => {
+                    if interval_overlap(stock.x_dexels[iy * stock.nz + iz], iv[0], iv[1]) > 0.05 {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+            iz += 1u64
+        }
+        iy += 1u64
+    }
+    let jx = ix0
+    while jx <= ix1 {
+        let gx = stock.min[0] + (jx.to_f64() + 0.5) * dx
+        let iz = iz0
+        while iz <= iz1 {
+            let gz = stock.min[2] + (iz.to_f64() + 0.5) * dz
+            match ray_cylinder_interval([gx, 0.0, gz], 1u64, base, ax, len, rad) {
+                .Some(iv) => {
+                    if interval_overlap(stock.y_dexels[jx * stock.nz + iz], iv[0], iv[1]) > 0.05 {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+            iz += 1u64
+        }
+        jx += 1u64
+    }
+    false
+}
+
+/// Simulates a 5-axis toolpath against this Tri-Dexel stock while checking rapid collisions,
+/// shank/holder collisions, and finished-part keepout gouging.
+pub fn TriDexelStock.simulate_toolpath_with_keepouts(
+    mut stock: TriDexelStock,
+    moves: Vec<ToolpathMove5Ax>,
+    tool: ToolAssemblyEnvelope,
+    finish_keepout_bboxes: Vec<KeepoutBox>,
+) -> TriDexelVerificationReport {
+    let initial_vol = TriDexelStock.volume_mm3(stock)
+    let rapid_hits = 0u64
+    let holder_hits = 0u64
+    let gouge_hits = 0u64
+    let max_gouge = 0.0f64
+
+    if !tool.cutter_radius_mm.is_finite() || tool.cutter_radius_mm <= 0.0
+        || !tool.flute_length_mm.is_finite() || tool.flute_length_mm < 0.0
+        || !tool.shank_radius_mm.is_finite() || tool.shank_radius_mm < 0.0
+        || !tool.shank_length_mm.is_finite() || tool.shank_length_mm < 0.0
+        || !tool.holder_radius_mm.is_finite() || tool.holder_radius_mm < 0.0
+        || !tool.holder_length_mm.is_finite() || tool.holder_length_mm < 0.0
+    {
+        return TriDexelVerificationReport {
+            pitch_mm: stock.pitch_mm,
+            initial_volume_mm3: initial_vol,
+            remaining_volume_mm3: initial_vol,
+            removed_volume_mm3: 0.0,
+            rapid_stock_collisions: 1u64,
+            holder_shank_collisions: 0u64,
+            finish_part_gouges: 0u64,
+            max_gouge_depth_mm: 0.0,
+            safe_for_simulation: false,
+        }
+    }
+
+    let dx = (stock.max[0] - stock.min[0]) / stock.nx.to_f64()
+    let dy = (stock.max[1] - stock.min[1]) / stock.ny.to_f64()
+    let dz = (stock.max[2] - stock.min[2]) / stock.nz.to_f64()
+    let sample_step = max_f64(min_f64(0.45 * tool.cutter_radius_mm, stock.pitch_mm), 0.2)
+
+    let wi = 0u64
+    while wi + 1u64 < moves.len() {
+        let a = moves[wi]
+        let b = moves[wi + 1u64]
+        wi += 1u64
+
+        if !a.x.is_finite() || !a.y.is_finite() || !a.z.is_finite()
+            || !b.x.is_finite() || !b.y.is_finite() || !b.z.is_finite()
+            || !a.axis[0].is_finite() || !a.axis[1].is_finite() || !a.axis[2].is_finite()
+            || !b.axis[0].is_finite() || !b.axis[1].is_finite() || !b.axis[2].is_finite()
+        {
+            rapid_hits += 1u64
+            continue
+        }
+        let ddx = b.x - a.x
+        let ddy = b.y - a.y
+        let ddz = b.z - a.z
+        let seg_len = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt()
+        if !seg_len.is_finite() {
+            rapid_hits += 1u64
+            continue
+        }
+        let steps_f = max_f64((seg_len / sample_step).ceil(), 1.0)
+        let steps = if steps_f.is_finite() && steps_f < 100_000.0 {
+            clamp_u64(steps_f.to_u64(), 1u64, 100_000u64)
+        } else {
+            100_000u64
+        }
+
+        let s = 0u64
+        while s <= steps {
+            let t = s.to_f64() / steps.to_f64()
+            let px = a.x + t * ddx
+            let py = a.y + t * ddy
+            let pz = a.z + t * ddz
+            let ax_r0 = a.axis[0] + t * (b.axis[0] - a.axis[0])
+            let ax_r1 = a.axis[1] + t * (b.axis[1] - a.axis[1])
+            let ax_r2 = a.axis[2] + t * (b.axis[2] - a.axis[2])
+            let ax_l = max_f64((ax_r0 * ax_r0 + ax_r1 * ax_r1 + ax_r2 * ax_r2).sqrt(), 1e-12)
+            let ax: [f64; 3] = [ax_r0 / ax_l, ax_r1 / ax_l, ax_r2 / ax_l]
+
+            // 1. Finished-part gouges
+            let ki = 0u64
+            while ki < finish_keepout_bboxes.len() {
+                let kb = finish_keepout_bboxes[ki]
+                let depth = cylinder_aabb_gouge_depth([px, py, pz], ax, tool.flute_length_mm, tool.cutter_radius_mm, kb.min, kb.max, 0.05)
+                if depth > 0.05 {
+                    gouge_hits += 1u64
+                    max_gouge = max_f64(max_gouge, depth)
+                }
+                ki += 1u64
+            }
+
+            // 2. Shank + holder collisions
+            let holder_off = tool.flute_length_mm + tool.shank_length_mm
+            let holder_base: [f64; 3] = [px + holder_off * ax[0], py + holder_off * ax[1], pz + holder_off * ax[2]]
+            let shank_base: [f64; 3] = [px + tool.flute_length_mm * ax[0], py + tool.flute_length_mm * ax[1], pz + tool.flute_length_mm * ax[2]]
+            let eff_shank_r = if tool.shank_radius_mm >= tool.cutter_radius_mm - 1e-4 {
+                max_f64(tool.shank_radius_mm - 0.02, 0.05)
+            } else {
+                tool.shank_radius_mm
+            }
+            let shank_collides = tool.shank_length_mm > 1e-6
+                && eff_shank_r > 1e-6
+                && check_cylinder_overlap(stock, dx, dy, dz, shank_base, ax, tool.shank_length_mm, eff_shank_r)
+            if shank_collides || check_cylinder_overlap(stock, dx, dy, dz, holder_base, ax, tool.holder_length_mm, tool.holder_radius_mm) {
+                holder_hits += 1u64
+            }
+
+            // 3. Cutter engagement / rapid crash
+            let flute_base: [f64; 3] = [px, py, pz]
+            let r = tool.cutter_radius_mm
+            let flen = tool.flute_length_mm
+            let ca = cylinder_aabb(flute_base, ax, flen, r)
+            if ca.bmax[0] >= stock.min[0] && ca.bmin[0] <= stock.max[0]
+                && ca.bmax[1] >= stock.min[1] && ca.bmin[1] <= stock.max[1]
+                && ca.bmax[2] >= stock.min[2] && ca.bmin[2] <= stock.max[2]
+            {
+                if b.rapid {
+                    if check_cylinder_overlap(stock, dx, dy, dz, flute_base, ax, flen, r) {
+                        rapid_hits += 1u64
+                    }
+                } else {
+                    let ix0 = clamp_i64(((ca.bmin[0] - stock.min[0]) / dx).floor().to_i64(), 0i64, (stock.nx - 1u64).to_i64()).to_u64()
+                    let ix1 = clamp_i64(((ca.bmax[0] - stock.min[0]) / dx).ceil().to_i64(), 0i64, (stock.nx - 1u64).to_i64()).to_u64()
+                    let iy0 = clamp_i64(((ca.bmin[1] - stock.min[1]) / dy).floor().to_i64(), 0i64, (stock.ny - 1u64).to_i64()).to_u64()
+                    let iy1 = clamp_i64(((ca.bmax[1] - stock.min[1]) / dy).ceil().to_i64(), 0i64, (stock.ny - 1u64).to_i64()).to_u64()
+                    let iz0 = clamp_i64(((ca.bmin[2] - stock.min[2]) / dz).floor().to_i64(), 0i64, (stock.nz - 1u64).to_i64()).to_u64()
+                    let iz1 = clamp_i64(((ca.bmax[2] - stock.min[2]) / dz).ceil().to_i64(), 0i64, (stock.nz - 1u64).to_i64()).to_u64()
+
+                    let ix = ix0
+                    while ix <= ix1 {
+                        let gx = stock.min[0] + (ix.to_f64() + 0.5) * dx
+                        let iy = iy0
+                        while iy <= iy1 {
+                            let gy = stock.min[1] + (iy.to_f64() + 0.5) * dy
+                            match ray_cylinder_interval([gx, gy, 0.0], 2u64, flute_base, ax, flen, r) {
+                                .Some(iv) => {
+                                    let _ = subtract_interval(mut stock.z_dexels[ix * stock.ny + iy], iv[0], iv[1])
+                                }
+                                .None => {}
+                            }
+                            iy += 1u64
+                        }
+                        ix += 1u64
+                    }
+                    let iy = iy0
+                    while iy <= iy1 {
+                        let gy = stock.min[1] + (iy.to_f64() + 0.5) * dy
+                        let iz = iz0
+                        while iz <= iz1 {
+                            let gz = stock.min[2] + (iz.to_f64() + 0.5) * dz
+                            match ray_cylinder_interval([0.0, gy, gz], 0u64, flute_base, ax, flen, r) {
+                                .Some(iv) => {
+                                    let _ = subtract_interval(mut stock.x_dexels[iy * stock.nz + iz], iv[0], iv[1])
+                                }
+                                .None => {}
+                            }
+                            iz += 1u64
+                        }
+                        iy += 1u64
+                    }
+                    let jx = ix0
+                    while jx <= ix1 {
+                        let gx = stock.min[0] + (jx.to_f64() + 0.5) * dx
+                        let iz = iz0
+                        while iz <= iz1 {
+                            let gz = stock.min[2] + (iz.to_f64() + 0.5) * dz
+                            match ray_cylinder_interval([gx, 0.0, gz], 1u64, flute_base, ax, flen, r) {
+                                .Some(iv) => {
+                                    let _ = subtract_interval(mut stock.y_dexels[jx * stock.nz + iz], iv[0], iv[1])
+                                }
+                                .None => {}
+                            }
+                            iz += 1u64
+                        }
+                        jx += 1u64
+                    }
+                }
+            }
+            s += 1u64
+        }
+    }
+
+    let rem_vol = TriDexelStock.volume_mm3(stock)
+    TriDexelVerificationReport {
+        pitch_mm: stock.pitch_mm,
+        initial_volume_mm3: initial_vol,
+        remaining_volume_mm3: rem_vol,
+        removed_volume_mm3: max_f64(initial_vol - rem_vol, 0.0),
+        rapid_stock_collisions: rapid_hits,
+        holder_shank_collisions: holder_hits,
+        finish_part_gouges: gouge_hits,
+        max_gouge_depth_mm: max_gouge,
+        safe_for_simulation: rapid_hits == 0u64 && holder_hits == 0u64 && gouge_hits == 0u64,
+    }
+}
+
+pub fn TriDexelStock.simulate_toolpath(
+    mut stock: TriDexelStock,
+    moves: Vec<ToolpathMove5Ax>,
+    tool: ToolAssemblyEnvelope,
+    finish_part_bbox: Option<KeepoutBox>,
+) -> TriDexelVerificationReport {
+    let keepouts: Vec<KeepoutBox> = Vec.new()
+    match finish_part_bbox {
+        .Some(bx) => keepouts.push(bx),
+        .None => {}
+    }
+    TriDexelStock.simulate_toolpath_with_keepouts(mut stock, moves, tool, keepouts)
+}
+
+// ============================================================================
+// 3. 5-Axis Kinematics, Dual-Branch IK & Pole Singularity Checker
+// ============================================================================
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum MachineKinematicsKind {
+    TableTableAC,
+    TableTableBC,
+    HeadTableBC,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum RtcpController {
+    FanucG434,
+    SiemensTraori,
+    HeidenhainM128,
+}
+
+pub fn RtcpController.rtcp_on_code(c: RtcpController) -> str {
+    match c {
+        RtcpController.FanucG434 => "G43.4 H1",
+        RtcpController.SiemensTraori => "TRAORI(1)",
+        RtcpController.HeidenhainM128 => "M128",
+    }
+}
+
+pub fn RtcpController.rtcp_off_code(c: RtcpController) -> str {
+    match c {
+        RtcpController.FanucG434 => "G49",
+        RtcpController.SiemensTraori => "TRAFOOF",
+        RtcpController.HeidenhainM128 => "M129",
+    }
+}
+
+pub struct MachineKinematicsModel {
+    pub name: str,
+    pub kind: MachineKinematicsKind,
+    pub controller: RtcpController,
+    pub x_limits_mm: [f64; 2],
+    pub y_limits_mm: [f64; 2],
+    pub z_limits_mm: [f64; 2],
+    pub tilt_limits_deg: [f64; 2],
+    pub rotary_limits_deg: [f64; 2],
+}
+
+pub fn MachineKinematicsModel.default() -> MachineKinematicsModel {
+    MachineKinematicsModel {
+        name: "5-Achs Bearbeitungszentrum (Tisch-Tisch A/C)",
+        kind: MachineKinematicsKind.TableTableAC,
+        controller: RtcpController.SiemensTraori,
+        x_limits_mm: [-400.0, 400.0],
+        y_limits_mm: [-350.0, 350.0],
+        z_limits_mm: [-250.0, 400.0],
+        tilt_limits_deg: [-120.0, 30.0],
+        rotary_limits_deg: [-360.0, 360.0],
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct KinematicsCheckReport {
+    pub passed: bool,
+    pub travel_violations: Vec<str>,
+    pub singularity_warnings: Vec<str>,
+    pub rtcp_on_command: str,
+    pub rtcp_off_command: str,
+}
+
+fn wrap_deg_180(d_in: f64) -> f64 {
+    let d = d_in
+    while d <= -180.0 { d += 360.0 }
+    while d > 180.0 { d -= 360.0 }
+    d
+}
+
+fn kinematics_c_azimuth_deg(kind: MachineKinematicsKind, ux: f64, uy: f64) -> f64 {
+    match kind {
+        MachineKinematicsKind.TableTableAC => std.f64.atan2(ux, uy) * RAD2DEG,
+        MachineKinematicsKind.TableTableBC => std.f64.atan2(uy, ux) * RAD2DEG,
+        MachineKinematicsKind.HeadTableBC => std.f64.atan2(uy, ux) * RAD2DEG,
+    }
+}
+
+/// Validates a 5-axis toolpath against machine travel limits, dual-branch rotary limits, and pole singularities.
+pub fn validate_5axis_kinematics(
+    model: MachineKinematicsModel,
+    moves: Vec<ToolpathMove5Ax>,
+) -> KinematicsCheckReport {
+    let travel_violations: Vec<str> = Vec.new()
+    let singularity_warnings: Vec<str> = Vec.new()
+
+    let idx = 0u64
+    while idx < moves.len() {
+        let m = moves[idx]
+        let sn = idx + 1u64
+        if !m.x.is_finite() || !m.y.is_finite() || !m.z.is_finite()
+            || !m.axis[0].is_finite() || !m.axis[1].is_finite() || !m.axis[2].is_finite()
+        {
+            travel_violations.push("Satz #${sn}: Nicht-endliche Koordinaten oder Werkzeugachse")
+            idx += 1u64
+            continue
+        }
+        if m.x < model.x_limits_mm[0] || m.x > model.x_limits_mm[1] {
+            let xs = cad_core.sha256.fmt_f64_fixed(m.x, 2u64)
+            let l0 = cad_core.sha256.fmt_f64_fixed(model.x_limits_mm[0], 1u64)
+            let l1 = cad_core.sha256.fmt_f64_fixed(model.x_limits_mm[1], 1u64)
+            travel_violations.push("Satz #${sn}: X=${xs} mm außerhalb [${l0}, ${l1}]")
+        }
+        if m.y < model.y_limits_mm[0] || m.y > model.y_limits_mm[1] {
+            let ys = cad_core.sha256.fmt_f64_fixed(m.y, 2u64)
+            let l0 = cad_core.sha256.fmt_f64_fixed(model.y_limits_mm[0], 1u64)
+            let l1 = cad_core.sha256.fmt_f64_fixed(model.y_limits_mm[1], 1u64)
+            travel_violations.push("Satz #${sn}: Y=${ys} mm außerhalb [${l0}, ${l1}]")
+        }
+        if m.z < model.z_limits_mm[0] || m.z > model.z_limits_mm[1] {
+            let zs = cad_core.sha256.fmt_f64_fixed(m.z, 2u64)
+            let l0 = cad_core.sha256.fmt_f64_fixed(model.z_limits_mm[0], 1u64)
+            let l1 = cad_core.sha256.fmt_f64_fixed(model.z_limits_mm[1], 1u64)
+            travel_violations.push("Satz #${sn}: Z=${zs} mm außerhalb [${l0}, ${l1}]")
+        }
+
+        let al = max_f64((m.axis[0] * m.axis[0] + m.axis[1] * m.axis[1] + m.axis[2] * m.axis[2]).sqrt(), 1e-12)
+        let ux = m.axis[0] / al
+        let uy = m.axis[1] / al
+        let az = clamp_f64(m.axis[2] / al, -1.0, 1.0)
+        let tilt_deg = std.f64.acos(az) * RAD2DEG
+        let t_lo = model.tilt_limits_deg[0] - 1e-6
+        let t_hi = model.tilt_limits_deg[1] + 1e-6
+        let c_lo = model.rotary_limits_deg[0] - 1e-6
+        let c_hi = model.rotary_limits_deg[1] + 1e-6
+
+        if tilt_deg <= 1e-3 {
+            if 0.0 < t_lo || 0.0 > t_hi {
+                let tl0 = cad_core.sha256.fmt_f64_fixed(model.tilt_limits_deg[0], 1u64)
+                let tl1 = cad_core.sha256.fmt_f64_fixed(model.tilt_limits_deg[1], 1u64)
+                travel_violations.push("Satz #${sn}: Schwenkwinkel 0.0° außerhalb [${tl0}°, ${tl1}°]")
+            }
+        } else {
+            let c_base = kinematics_c_azimuth_deg(model.kind, ux, uy)
+            let b_tilts: [f64; 2] = [tilt_deg, -tilt_deg]
+            let b_cs: [f64; 2] = [c_base, wrap_deg_180(c_base + 180.0)]
+            let branch_ok = false
+            let valid_tilt_c: Option<f64> = Option<f64>.None
+            let bi = 0u64
+            while bi < 2u64 {
+                let tc = b_tilts[bi]
+                let cc = b_cs[bi]
+                let t_in = tc >= t_lo && tc <= t_hi
+                if t_in {
+                    match valid_tilt_c {
+                        .None => valid_tilt_c = Option<f64>.Some(cc),
+                        .Some(_) => {}
+                    }
+                }
+                let c_in = (cc >= c_lo && cc <= c_hi)
+                    || (cc - 360.0 >= c_lo && cc - 360.0 <= c_hi)
+                    || (cc + 360.0 >= c_lo && cc + 360.0 <= c_hi)
+                if t_in && c_in { branch_ok = true }
+                bi += 1u64
+            }
+            if !branch_ok {
+                match valid_tilt_c {
+                    .Some(cf) => {
+                        let cfs = cad_core.sha256.fmt_f64_fixed(cf, 1u64)
+                        let cl0 = cad_core.sha256.fmt_f64_fixed(model.rotary_limits_deg[0], 1u64)
+                        let cl1 = cad_core.sha256.fmt_f64_fixed(model.rotary_limits_deg[1], 1u64)
+                        travel_violations.push("Satz #${sn}: Rundachse C=${cfs}° außerhalb [${cl0}°, ${cl1}°]")
+                    }
+                    .None => {
+                        let pref_tilt = match model.kind {
+                            MachineKinematicsKind.TableTableAC => -tilt_deg,
+                            MachineKinematicsKind.TableTableBC => tilt_deg,
+                            MachineKinematicsKind.HeadTableBC => tilt_deg,
+                        }
+                        let pts = cad_core.sha256.fmt_f64_fixed(pref_tilt, 1u64)
+                        let tl0 = cad_core.sha256.fmt_f64_fixed(model.tilt_limits_deg[0], 1u64)
+                        let tl1 = cad_core.sha256.fmt_f64_fixed(model.tilt_limits_deg[1], 1u64)
+                        travel_violations.push("Satz #${sn}: Schwenkwinkel ${pts}° außerhalb [${tl0}°, ${tl1}°]")
+                    }
+                }
+            }
+        }
+
+        if idx > 0u64 {
+            let prev = moves[idx - 1u64]
+            let pal = max_f64((prev.axis[0] * prev.axis[0] + prev.axis[1] * prev.axis[1] + prev.axis[2] * prev.axis[2]).sqrt(), 1e-12)
+            let p_tilt = std.f64.acos(clamp_f64(prev.axis[2] / pal, -1.0, 1.0)) * RAD2DEG
+            if min_f64(tilt_deg, p_tilt) < 3.0 && max_f64(tilt_deg, p_tilt) < 15.0 && p_tilt > 1e-3 && tilt_deg > 1e-3 {
+                let c0 = kinematics_c_azimuth_deg(model.kind, prev.axis[0] / pal, prev.axis[1] / pal)
+                let c1 = kinematics_c_azimuth_deg(model.kind, ux, uy)
+                let dc = (c1 - c0).abs()
+                if dc > 180.0 { dc = 360.0 - dc }
+                if dc > 60.0 {
+                    let dcs = cad_core.sha256.fmt_f64_fixed(dc, 1u64)
+                    let tds = cad_core.sha256.fmt_f64_fixed(tilt_deg, 2u64)
+                    singularity_warnings.push("Satz #${sn}: Pol-Singularität nahe Z-Achse (C-Sprung ${dcs}° bei Schwenkwinkel ${tds}°)")
+                }
+            }
+        }
+
+        idx += 1u64
+    }
+
+    KinematicsCheckReport {
+        passed: travel_violations.is_empty(),
+        travel_violations: travel_violations,
+        singularity_warnings: singularity_warnings,
+        rtcp_on_command: RtcpController.rtcp_on_code(model.controller),
+        rtcp_off_command: RtcpController.rtcp_off_code(model.controller),
+    }
+}
+
+// ============================================================================
+// 4. Golden NC Program Syntax Validator (Fanuc / Siemens 840D / Heidenhain)
+// ============================================================================
+
+struct StrippedNcLine {
+    code: str,
+    balanced: bool,
+}
+
+fn strip_nc_comments_and_strings(line: str) -> StrippedNcLine {
+    let bytes = std.bytes.of_str(line)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let paren_depth = 0u64
+    let in_quotes = false
+    let balanced = true
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_quotes {
+            if b == 34u8 {
+                in_quotes = false
+                out.push_byte(34u8)
+            }
+            i += 1u64
+            continue
+        }
+        if paren_depth > 0u64 {
+            if b == 40u8 { paren_depth += 1u64 }
+            else if b == 41u8 { paren_depth -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if b == 59u8 { // ';'
+            break
+        } else if b == 40u8 { // '('
+            paren_depth += 1u64
+        } else if b == 41u8 { // ')'
+            balanced = false
+        } else if b == 34u8 { // '"'
+            in_quotes = true
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    if paren_depth != 0u64 || in_quotes { balanced = false }
+    StrippedNcLine { code: out.into_str_lossy(), balanced: balanced }
+}
+
+fn is_bad_nc_word(w: str) -> bool {
+    let b = std.bytes.of_str(w)
+    let lo = 0u64
+    while lo < b.len() && (b[lo] == 43u8 || b[lo] == 45u8) { lo += 1u64 }
+    let low = to_ascii_lower(w[lo..b.len()].clone())
+    low == "nan" || low == "inf" || low == "infinity"
+}
+
+fn is_nc_sep_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 44u8 || c == 61u8 || c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 34u8
+}
+
+fn nc_line_has_nan_or_inf(code: str) -> bool {
+    let b = std.bytes.of_str(code)
+    let n = b.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_nc_sep_byte(b[i]) { i += 1u64 }
+        let start = i
+        while i < n && !is_nc_sep_byte(b[i]) { i += 1u64 }
+        if i > start {
+            let lo = start
+            let hi = i
+            while lo < hi && b[lo] == 126u8 { lo += 1u64 }
+            while hi > lo && b[hi - 1u64] == 126u8 { hi -= 1u64 }
+            if hi > lo {
+                let tok = code[lo..hi].clone()
+                if is_bad_nc_word(tok) { return true }
+                let first = b[lo]
+                let is_alpha = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)
+                if is_alpha && hi > lo + 1u64 {
+                    if is_bad_nc_word(code[(lo + 1u64)..hi].clone()) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn all_ascii_digits(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0u64 { return false }
+    let i = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn strip_leading_block_num(code: str) -> str {
+    let trimmed = code.trim()
+    let b = std.bytes.of_str(trimmed)
+    let sp = 0u64
+    while sp < b.len() && b[sp] != 32u8 && b[sp] != 9u8 { sp += 1u64 }
+    if sp < b.len() {
+        let first = trimmed[0u64..sp].clone()
+        let rest = trimmed[sp..b.len()].trim()
+        if all_ascii_digits(first) { return rest }
+        let fb = std.bytes.of_str(first)
+        if fb.len() >= 2u64 && (fb[0] == 78u8 || fb[0] == 110u8) {
+            if all_ascii_digits(first[1u64..fb.len()].clone()) { return rest }
+        }
+    }
+    trimmed
+}
+
+fn is_nc_motion_block(body: str) -> bool {
+    let upper = to_ascii_upper(body)
+    if upper.starts_with("L ") {
+        let after_l = upper[2u64..upper.len()].trim()
+        let ab = std.bytes.of_str(after_l)
+        if ab.len() > 0u64 {
+            let c = ab[0]
+            if c == 88u8 || c == 89u8 || c == 90u8 || c == 65u8 || c == 66u8 || c == 67u8
+                || c == 73u8 || c == 74u8 || c == 75u8 || c == 82u8 || c == 70u8 || c == 77u8
+            {
+                return true
+            }
+        }
+    }
+    if upper.starts_with("C ") || upper.starts_with("CR ") || upper.starts_with("CT ")
+        || upper.starts_with("CYCL CALL") || upper.starts_with("CYCLE81(")
+        || upper.starts_with("CYCLE82(") || upper.starts_with("CYCLE83(") || upper.starts_with("CYCLE84(")
+    {
+        return true
+    }
+    let toks = split_whitespace(upper)
+    for tok in toks {
+        if tok == "G0" || tok == "G00" || tok == "G1" || tok == "G01"
+            || tok == "G2" || tok == "G02" || tok == "G3" || tok == "G03"
+            || tok == "G33" || tok == "G73" || tok == "G74"
+            || tok == "G81" || tok == "G82" || tok == "G83" || tok == "G84"
+        {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+fn is_nc_end_block(body: str) -> bool {
+    let upper = to_ascii_upper(body)
+    if upper.starts_with("END PGM ") || upper == "END PGM" { return true }
+    let toks = split_whitespace(upper)
+    for tok in toks {
+        if tok == "M30" || tok == "M02" || tok == "M2" || tok == "RET" {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct NcSyntaxVerificationReport {
+    pub valid: bool,
+    pub motion_blocks: u64,
+    pub errors: Vec<str>,
+}
+
+/// Validates generated NC G-code syntax against strict controller parser rules.
+pub fn verify_nc_program_syntax(nc: str, controller: RtcpController) -> NcSyntaxVerificationReport {
+    let errors: Vec<str> = Vec.new()
+    let motion_blocks = 0u64
+    let has_end = false
+    let lines = split_lines(nc)
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        let ln = li + 1u64
+        li += 1u64
+        if line.is_empty() { continue }
+        let stripped = strip_nc_comments_and_strings(line)
+        if !stripped.balanced {
+            errors.push("Zeile ${ln}: Unbalancierte Kommentar-Klammern oder Anführungszeichen")
+        }
+        let code_trim = stripped.code.trim()
+        if code_trim.is_empty() { continue }
+        if nc_line_has_nan_or_inf(code_trim) {
+            errors.push("Zeile ${ln}: Ungültiger Zahlenwert (NaN/Inf)")
+        }
+        let body = strip_leading_block_num(code_trim)
+        if is_nc_end_block(body) { has_end = true }
+        if is_nc_motion_block(body) { motion_blocks += 1u64 }
+    }
+    if motion_blocks == 0u64 {
+        errors.push("NC-Programm enthält keine Verfahrsätze")
+    }
+    if !has_end {
+        let ctrl_name = match controller {
+            RtcpController.FanucG434 => "FanucG434",
+            RtcpController.SiemensTraori => "SiemensTraori",
+            RtcpController.HeidenhainM128 => "HeidenhainM128",
+        }
+        errors.push("NC-Programm für ${ctrl_name} hat kein Programmende (M30 / M02 / END PGM)")
+    }
+    NcSyntaxVerificationReport {
+        valid: errors.is_empty(),
+        motion_blocks: motion_blocks,
+        errors: errors,
+    }
+}

@@ -1,0 +1,1439 @@
+namespace cad_core.openfoam
+
+// Dedicated OpenFOAM CFD case generator, KSS coolant jet / annular gap leakage /
+// aerodynamic windage physics analyzer, and strict solver log & postProcessing parser.
+// 1:1 port of crates/hainbuch-core/src/openfoam.rs.
+
+const PI: f64 = 3.14159265358979323846264338327950288
+const K_ENTRANCE: f64 = 0.5
+const K_EXIT: f64 = 1.0
+const K_TOTAL: f64 = 1.5
+const RHO_AIR: f64 = 1.2
+const NU_AIR: f64 = 1.5e-5
+const MAX_LOCAL_CONTINUITY_ERR: f64 = 1.0e-3
+const MAX_CUMULATIVE_CONTINUITY_ERR: f64 = 1.0e-2
+
+@derive(std.Eq, std.Json)
+pub struct OpenFoamError {
+    pub message: str,
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        Option<f64>.Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => Option<f64>.None,
+    }
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 10u8 {
+            let end = if i > start && bytes[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start <= bytes.len() {
+        let end = if bytes.len() > start && bytes[bytes.len() - 1u64] == 13u8 {
+            bytes.len() - 1u64
+        } else {
+            bytes.len()
+        }
+        if start < bytes.len() || out.is_empty() {
+            out.push(s[start..end].clone())
+        }
+    }
+    out
+}
+
+fn split_whitespace(s: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    let n = bytes.len()
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 13u8 || bytes[i] == 10u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && bytes[i] != 32u8 && bytes[i] != 9u8 && bytes[i] != 13u8 && bytes[i] != 10u8 {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+fn find_substr(haystack: str, needle: str) -> Option<u64> {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let hn = hb.len()
+    let nn = nb.len()
+    if nn == 0u64 { return Option<u64>.Some(0u64) }
+    if nn > hn { return Option<u64>.None }
+    let i = 0u64
+    while i + nn <= hn {
+        let matched = true
+        let j = 0u64
+        while j < nn {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return Option<u64>.Some(i) }
+        i += 1u64
+    }
+    Option<u64>.None
+}
+
+fn first_token_before_delim(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 44u8 || b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            break
+        }
+        i += 1u64
+    }
+    s[0u64..i].clone()
+}
+
+fn is_explicit_non_finite_tok(tok: str) -> bool {
+    let low = to_ascii_lower(tok.trim())
+    low == "nan" || low == "-nan" || low == "+nan" || low == "inf" || low == "-inf" || low == "+inf" || low == "infinity" || low == "-infinity"
+}
+
+fn join_strs(items: Vec<str>, sep: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < items.len() {
+        if i > 0u64 { buf.push_str(sep) }
+        buf.push_str(items[i])
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+// ============================================================================
+// 1. Coolant Fluid & OpenFOAM Configuration
+// ============================================================================
+
+/// Working fluid properties for internal coolant flushing and sealing gap leakage.
+@derive(std.Eq, std.Json)
+pub enum CoolantFluid {
+    /// Standard 5% water-miscible CNC cooling emulsion (`995 kg/m³`, `1.2e-6 m²/s`).
+    Emulsion5Pct,
+    /// Neat mineral/ester cutting oil (`860 kg/m³`, `1.8e-5 m²/s`).
+    NeatCuttingOil,
+    /// Dry shop compressed air / air-curtain purge (`1.2 kg/m³`, `1.5e-5 m²/s`).
+    CompressedAir,
+    /// User-defined fluid properties.
+    Custom {
+        name: str,
+        density_kg_m3: f64,
+        kinematic_viscosity_m2_s: f64,
+    },
+}
+
+pub fn CoolantFluid.density_kg_m3(f: CoolantFluid) -> f64 {
+    match f {
+        CoolantFluid.Emulsion5Pct => 995.0,
+        CoolantFluid.NeatCuttingOil => 860.0,
+        CoolantFluid.CompressedAir => 1.2,
+        CoolantFluid.Custom { density_kg_m3, .. } => {
+            if density_kg_m3.is_finite() && density_kg_m3 > 0.0 { density_kg_m3 } else { 995.0 }
+        }
+    }
+}
+
+pub fn CoolantFluid.kinematic_viscosity_m2_s(f: CoolantFluid) -> f64 {
+    match f {
+        CoolantFluid.Emulsion5Pct => 1.2e-6,
+        CoolantFluid.NeatCuttingOil => 1.8e-5,
+        CoolantFluid.CompressedAir => 1.5e-5,
+        CoolantFluid.Custom { kinematic_viscosity_m2_s, .. } => {
+            if kinematic_viscosity_m2_s.is_finite() && kinematic_viscosity_m2_s > 0.0 {
+                kinematic_viscosity_m2_s
+            } else {
+                1.2e-6
+            }
+        }
+    }
+}
+
+pub fn CoolantFluid.dynamic_viscosity_pa_s(f: CoolantFluid) -> f64 {
+    CoolantFluid.density_kg_m3(f) * CoolantFluid.kinematic_viscosity_m2_s(f)
+}
+
+pub fn CoolantFluid.label_de(f: CoolantFluid) -> str {
+    match f {
+        CoolantFluid.Emulsion5Pct => "KSS-Emulsion 5 % (995 kg/m³)",
+        CoolantFluid.NeatCuttingOil => "Schneidöl pur (860 kg/m³)",
+        CoolantFluid.CompressedAir => "Druckluft / Sperrluft (1,2 kg/m³)",
+        CoolantFluid.Custom { name, density_kg_m3, .. } => {
+            let trimmed = name.trim()
+            let rho = if density_kg_m3.is_finite() && density_kg_m3 > 0.0 { density_kg_m3 } else { 995.0 }
+            let rs = cad_core.sha256.fmt_f64_fixed(rho, 1u64)
+            if trimmed.is_empty() {
+                "Benutzerdefiniertes Fluid (${rs} kg/m³)"
+            } else {
+                "${trimmed} (${rs} kg/m³)"
+            }
+        }
+    }
+}
+
+/// Complete physical and meshing configuration for OpenFOAM CFD & quick KSS/windage analysis.
+pub struct OpenFoamConfig {
+    pub case_name: str,
+    pub fluid: CoolantFluid,
+    pub supply_pressure_bar: f64,
+    pub spindle_rpm: f64,
+    pub flush_bore_count: u32,
+    pub flush_bore_dia_mm: f64,
+    pub flush_bore_length_mm: f64,
+    pub bore_roughness_um: f64,
+    pub outer_diameter_mm: f64,
+    pub body_length_mm: f64,
+    pub joint_gap_um: f64,
+    pub gap_seal_length_mm: f64,
+    pub domain_padding_factor: f64,
+    pub mesh_base_cells: [u32; 3],
+    pub end_time_iters: u32,
+    pub auto_defeature: bool,
+}
+
+pub fn OpenFoamConfig.default() -> OpenFoamConfig {
+    OpenFoamConfig {
+        case_name: "hainbuch_kss_cfd",
+        fluid: CoolantFluid.Emulsion5Pct,
+        supply_pressure_bar: 40.0,
+        spindle_rpm: 6000.0,
+        flush_bore_count: 6u32,
+        flush_bore_dia_mm: 5.0,
+        flush_bore_length_mm: 85.0,
+        bore_roughness_um: 3.2,
+        outer_diameter_mm: 165.0,
+        body_length_mm: 111.0,
+        joint_gap_um: 5.0,
+        gap_seal_length_mm: 18.0,
+        domain_padding_factor: 1.6,
+        mesh_base_cells: [28u32, 28u32, 28u32],
+        end_time_iters: 300u32,
+        auto_defeature: true,
+    }
+}
+
+/// Strictly validated OpenFOAM/KSS physical input parameters.
+pub struct ValidatedOpenFoamConfig {
+    pub fluid_name: str,
+    pub rho_kg_m3: f64,
+    pub nu_m2_s: f64,
+    pub supply_pressure_bar: f64,
+    pub spindle_rpm: f64,
+    pub flush_bore_count: u32,
+    pub flush_bore_dia_mm: f64,
+    pub flush_bore_length_mm: f64,
+    pub bore_roughness_um: f64,
+    pub outer_diameter_mm: f64,
+    pub body_length_mm: f64,
+    pub joint_gap_um: f64,
+    pub gap_seal_length_mm: f64,
+}
+
+/// Validates every physical parameter in `OpenFoamConfig` without silent fallback substitution.
+pub fn validate_openfoam_config(cfg: OpenFoamConfig) -> ValidatedOpenFoamConfig fails { OpenFoamError } {
+    let errs: Vec<str> = Vec.new()
+    let rho_kg_m3 = 995.0f64
+    let nu_m2_s = 1.2e-6f64
+    match cfg.fluid {
+        CoolantFluid.Custom { density_kg_m3, kinematic_viscosity_m2_s, .. } => {
+            if !density_kg_m3.is_finite() || density_kg_m3 <= 0.0 {
+                errs.push("Custom-Fluid Dichte (${density_kg_m3}) muss endlich und > 0 kg/m³ sein")
+            }
+            if !kinematic_viscosity_m2_s.is_finite() || kinematic_viscosity_m2_s <= 0.0 {
+                errs.push("Custom-Fluid Viskosität (${kinematic_viscosity_m2_s}) muss endlich und > 0 m²/s sein")
+            }
+            rho_kg_m3 = density_kg_m3
+            nu_m2_s = kinematic_viscosity_m2_s
+        }
+        other => {
+            rho_kg_m3 = CoolantFluid.density_kg_m3(other)
+            nu_m2_s = CoolantFluid.kinematic_viscosity_m2_s(other)
+        }
+    }
+
+    if !cfg.supply_pressure_bar.is_finite() || cfg.supply_pressure_bar < 0.0 {
+        errs.push("supply_pressure_bar (${cfg.supply_pressure_bar}) muss endlich und >= 0 bar sein")
+    }
+    if !cfg.spindle_rpm.is_finite() || cfg.spindle_rpm < 0.0 {
+        errs.push("spindle_rpm (${cfg.spindle_rpm}) muss endlich und >= 0 U/min sein")
+    }
+    if cfg.flush_bore_count > 0u32 {
+        if !cfg.flush_bore_dia_mm.is_finite() || cfg.flush_bore_dia_mm <= 0.1 {
+            errs.push("flush_bore_dia_mm (${cfg.flush_bore_dia_mm}) muss bei ${cfg.flush_bore_count} Bohrungen endlich und > 0.1 mm sein")
+        }
+        if !cfg.flush_bore_length_mm.is_finite() || cfg.flush_bore_length_mm <= 0.1 {
+            errs.push("flush_bore_length_mm (${cfg.flush_bore_length_mm}) muss bei ${cfg.flush_bore_count} Bohrungen endlich und > 0.1 mm sein")
+        }
+    }
+    if !cfg.bore_roughness_um.is_finite() || cfg.bore_roughness_um < 0.0 {
+        errs.push("bore_roughness_um (${cfg.bore_roughness_um}) muss endlich und >= 0 µm sein")
+    }
+    if !cfg.outer_diameter_mm.is_finite() || cfg.outer_diameter_mm <= 1.0 {
+        errs.push("outer_diameter_mm (${cfg.outer_diameter_mm}) muss endlich und > 1.0 mm sein")
+    }
+    if !cfg.body_length_mm.is_finite() || cfg.body_length_mm <= 1.0 {
+        errs.push("body_length_mm (${cfg.body_length_mm}) muss endlich und > 1.0 mm sein")
+    }
+    if !cfg.joint_gap_um.is_finite() || cfg.joint_gap_um < 0.0 {
+        errs.push("joint_gap_um (${cfg.joint_gap_um}) muss endlich und >= 0 µm sein")
+    }
+    if cfg.joint_gap_um > 0.0 && (!cfg.gap_seal_length_mm.is_finite() || cfg.gap_seal_length_mm <= 0.1) {
+        errs.push("gap_seal_length_mm (${cfg.gap_seal_length_mm}) muss bei Spalt > 0 endlich und > 0.1 mm sein")
+    }
+
+    if !errs.is_empty() {
+        let joined = join_strs(errs, "; ")
+        fail OpenFoamError { message: "Ungültige CFD-/KSS-Eingabeparameter: ${joined}" }
+    }
+
+    ValidatedOpenFoamConfig {
+        fluid_name: CoolantFluid.label_de(cfg.fluid),
+        rho_kg_m3: rho_kg_m3,
+        nu_m2_s: nu_m2_s,
+        supply_pressure_bar: cfg.supply_pressure_bar,
+        spindle_rpm: cfg.spindle_rpm,
+        flush_bore_count: cfg.flush_bore_count,
+        flush_bore_dia_mm: if cfg.flush_bore_count > 0u32 { cfg.flush_bore_dia_mm } else { max_f64(cfg.flush_bore_dia_mm, 0.1) },
+        flush_bore_length_mm: if cfg.flush_bore_count > 0u32 { cfg.flush_bore_length_mm } else { max_f64(cfg.flush_bore_length_mm, 0.1) },
+        bore_roughness_um: cfg.bore_roughness_um,
+        outer_diameter_mm: cfg.outer_diameter_mm,
+        body_length_mm: cfg.body_length_mm,
+        joint_gap_um: cfg.joint_gap_um,
+        gap_seal_length_mm: if cfg.joint_gap_um > 0.0 { cfg.gap_seal_length_mm } else { max_f64(cfg.gap_seal_length_mm, 0.1) },
+    }
+}
+
+// ============================================================================
+// 2. Analytical KSS Pipe Flow, Poiseuille Gap Leakage & Rotating Windage
+// ============================================================================
+
+/// Instant analytical CFD assessment of KSS flushing jets, gap leakage, and chuck windage.
+@derive(std.Json)
+pub struct OpenFoamQuickResult {
+    pub fluid_name: str,
+    pub supply_pressure_bar: f64,
+    pub spindle_rpm: f64,
+    pub reynolds_bore: f64,
+    pub flow_regime: str,
+    pub jet_velocity_m_s: f64,
+    pub total_flow_l_min: f64,
+    pub pressure_drop_bar: f64,
+    pub outlet_pressure_bar: f64,
+    pub friction_loss_bar: f64,
+    pub entrance_loss_bar: f64,
+    pub exit_jet_dynamic_pressure_bar: f64,
+    pub total_loss_balance_bar: f64,
+    pub energy_balance_error_rel: f64,
+    pub conservation_passed: bool,
+    pub gap_leakage_ml_min: f64,
+    pub chip_ingress_risk: bool,
+    pub windage_power_loss_w: f64,
+    pub windage_torque_nm: f64,
+    pub chip_evacuation_score: f64,
+    pub used_fallback_defaults: bool,
+    pub input_warnings: Vec<str>,
+    pub verdict_de: str,
+    pub recommendations_de: Vec<str>,
+}
+
+fn haaland_darcy(r: f64, rel_roughness: f64) -> f64 {
+    let term = std.f64.pow(rel_roughness / 3.7, 1.11) + 6.9 / r
+    let inv_sqrt_f = -1.8 * max_f64(term, 1.0e-18).log10()
+    1.0 / (inv_sqrt_f * inv_sqrt_f)
+}
+
+/// Computes Darcy-Weisbach friction factor `f` using exact Hagen-Poiseuille (`64/Re`) in laminar
+/// flow (`Re < 2300`), Haaland's explicit Colebrook-White approximation for turbulent flow
+/// (`Re >= 4000`), and linear blending in the transition band `2300..4000`.
+pub fn darcy_friction_factor(re: f64, rel_roughness: f64) -> f64 {
+    if re <= 1.0e-6 { return 64.0 / 1.0e-6 }
+    if re < 2300.0 { return 64.0 / re }
+    if re >= 4000.0 {
+        haaland_darcy(re, rel_roughness)
+    } else {
+        let t = (re - 2300.0) / 1700.0
+        let f_lam = 64.0 / 2300.0
+        let f_turb = haaland_darcy(4000.0, rel_roughness)
+        f_lam * (1.0 - t) + f_turb * t
+    }
+}
+
+fn compute_kss_windage_from_validated(
+    vcfg: ValidatedOpenFoamConfig,
+    used_fallback_defaults: bool,
+    input_warnings: Vec<str>,
+) -> OpenFoamQuickResult {
+    let rho = vcfg.rho_kg_m3
+    let nu = vcfg.nu_m2_s
+    let mu = rho * nu
+
+    let supply_pressure_bar = vcfg.supply_pressure_bar
+    let dp_pa = supply_pressure_bar * 1.0e5
+
+    let spindle_rpm = vcfg.spindle_rpm
+    let omega = 2.0 * PI * spindle_rpm / 60.0
+
+    let bore_count = vcfg.flush_bore_count
+    let d_m = vcfg.flush_bore_dia_mm * 1.0e-3
+    let l_m = vcfg.flush_bore_length_mm * 1.0e-3
+    let l_over_d = l_m / d_m
+    let rel_roughness = clamp_f64((vcfg.bore_roughness_um * 1.0e-6) / d_m, 1.0e-6, 0.05)
+
+    // 1. Fixed-point solution of Δp = (f(Re) * L/D + K_TOTAL) * 0.5 * ρ * v²
+    let jet_velocity_m_s = 0.0f64
+    let reynolds_bore = 0.0f64
+    let f_darcy = 0.0f64
+    if dp_pa > 0.0 && bore_count > 0u32 {
+        let v = (2.0 * dp_pa / (rho * (0.025 * l_over_d + K_TOTAL))).sqrt()
+        let re = v * d_m / nu
+        let f = darcy_friction_factor(re, rel_roughness)
+        let it = 0u64
+        while it < 80u64 {
+            re = max_f64(v * d_m / nu, 1.0e-9)
+            f = darcy_friction_factor(re, rel_roughness)
+            let denom = rho * (f * l_over_d + K_TOTAL)
+            let v_new = (2.0 * dp_pa / denom).sqrt()
+            let err = (v_new - v).abs()
+            v = 0.5 * v + 0.5 * v_new
+            if err <= 1.0e-10 * max_f64(v, 1.0) {
+                re = v * d_m / nu
+                f = darcy_friction_factor(re, rel_roughness)
+                break
+            }
+            it += 1u64
+        }
+        jet_velocity_m_s = v
+        reynolds_bore = re
+        f_darcy = f
+    }
+
+    let flow_regime = if reynolds_bore <= 1.0e-6 {
+        "Kein Durchfluss"
+    } else if reynolds_bore < 2300.0 {
+        "Laminar (Re < 2300)"
+    } else if reynolds_bore < 4000.0 {
+        "Übergangsbereich (2300 ≤ Re < 4000)"
+    } else {
+        "Turbulent (Re ≥ 4000)"
+    }
+
+    let bore_area_m2 = 0.25 * PI * d_m * d_m
+    let total_flow_m3_s = if bore_count == 0u32 || jet_velocity_m_s == 0.0 {
+        0.0
+    } else {
+        bore_count.to_f64() * bore_area_m2 * jet_velocity_m_s
+    }
+    let total_flow_l_min = total_flow_m3_s * 60_000.0
+
+    // Unclamped hydraulic energy balance
+    let q_dyn_pa = 0.5 * rho * jet_velocity_m_s * jet_velocity_m_s
+    let raw_friction_loss_bar = f_darcy * l_over_d * q_dyn_pa * 1.0e-5
+    let raw_entrance_loss_bar = K_ENTRANCE * q_dyn_pa * 1.0e-5
+    let raw_exit_jet_bar = K_EXIT * q_dyn_pa * 1.0e-5
+    let total_loss_balance_bar = raw_friction_loss_bar + raw_entrance_loss_bar + raw_exit_jet_bar
+    let friction_loss_bar = max_f64(raw_friction_loss_bar, 0.0)
+    let entrance_loss_bar = max_f64(raw_entrance_loss_bar, 0.0)
+    let pressure_drop_bar = friction_loss_bar + entrance_loss_bar
+    let exit_jet_dynamic_pressure_bar = max_f64(raw_exit_jet_bar, 0.0)
+    let outlet_pressure_bar = max_f64(supply_pressure_bar - pressure_drop_bar, 0.0)
+    let energy_balance_error_rel = if supply_pressure_bar > 1e-9 && bore_count > 0u32 {
+        (total_loss_balance_bar - supply_pressure_bar).abs() / supply_pressure_bar
+    } else {
+        0.0
+    }
+    let conservation_passed = energy_balance_error_rel.is_finite()
+        && energy_balance_error_rel <= 1.0e-4
+        && total_flow_l_min.is_finite()
+        && jet_velocity_m_s.is_finite()
+
+    // 2. Exact annular Poiseuille gap leakage: Q_leak = (π * D_seal * h³ * Δp) / (12 * μ * L_seal)
+    let outer_d_m = vcfg.outer_diameter_mm * 1.0e-3
+    let body_l_m = vcfg.body_length_mm * 1.0e-3
+    let d_seal_m = 0.72 * outer_d_m
+    let joint_gap_um = vcfg.joint_gap_um
+    let h_m = joint_gap_um * 1.0e-6
+    let l_seal_m = vcfg.gap_seal_length_mm * 1.0e-3
+    let q_leak_m3_s = (PI * d_seal_m * h_m * h_m * h_m * dp_pa) / (12.0 * mu * l_seal_m)
+    let gap_leakage_ml_min = q_leak_m3_s * 6.0e7
+    let chip_ingress_risk = joint_gap_um > 10.0 || gap_leakage_ml_min > 50.0
+
+    // 3. Rotating cylinder aerodynamic windage (Bilgen-Boulos / Theodorsen-Regier)
+    let r_outer = 0.5 * outer_d_m
+    let re_theta = omega * r_outer * r_outer / NU_AIR
+    let c_m = if re_theta <= 1.0e-9 {
+        0.0
+    } else {
+        let c_m_lam = 1.935 * std.f64.pow(re_theta, -0.5)
+        let c_m_turb = 0.073 * std.f64.pow(re_theta, -0.2)
+        max_f64(c_m_lam, c_m_turb)
+    }
+    let r5 = r_outer * r_outer * r_outer * r_outer * r_outer
+    let windage_torque_nm = 0.5 * c_m * RHO_AIR * omega * omega * r5 * (2.0 * PI * body_l_m / r_outer + 1.0)
+    let windage_power_loss_w = windage_torque_nm * omega
+
+    // 4. Chip evacuation score (0..100) & German engineering recommendations
+    let vel_pts = if jet_velocity_m_s >= 30.0 {
+        55.0
+    } else if jet_velocity_m_s >= 15.0 {
+        35.0 + 20.0 * (jet_velocity_m_s - 15.0) / 15.0
+    } else {
+        35.0 * clamp_f64(jet_velocity_m_s / 15.0, 0.0, 1.0)
+    }
+    let flow_pts = 25.0 * clamp_f64(total_flow_l_min / 20.0, 0.0, 1.0)
+    let seal_pts = if !chip_ingress_risk {
+        20.0
+    } else if joint_gap_um <= 15.0 && gap_leakage_ml_min <= 200.0 {
+        8.0
+    } else {
+        0.0
+    }
+    let windage_penalty = if windage_power_loss_w > 1500.0 {
+        min_f64((windage_power_loss_w - 1500.0) / 150.0, 10.0)
+    } else {
+        0.0
+    }
+    let chip_evacuation_score = clamp_f64(vel_pts + flow_pts + seal_pts - windage_penalty, 0.0, 100.0)
+
+    let recommendations_de: Vec<str> = Vec.new()
+    let gap_s = cad_core.sha256.fmt_f64_fixed(joint_gap_um, 1u64)
+    let leak_s = cad_core.sha256.fmt_f64_fixed(gap_leakage_ml_min, 1u64)
+    let vel_s = cad_core.sha256.fmt_f64_fixed(jet_velocity_m_s, 1u64)
+    let flow_s = cad_core.sha256.fmt_f64_fixed(total_flow_l_min, 1u64)
+    let wind_w_s = cad_core.sha256.fmt_f64_fixed(windage_power_loss_w, 0u64)
+    let wind_t_s = cad_core.sha256.fmt_f64_fixed(windage_torque_nm, 2u64)
+    let rpm_s = cad_core.sha256.fmt_f64_fixed(spindle_rpm, 0u64)
+    let score_s = cad_core.sha256.fmt_f64_fixed(chip_evacuation_score, 0u64)
+
+    if chip_ingress_risk {
+        recommendations_de.push(
+            "Spaltklaffen (${gap_s} µm -> ${leak_s} ml/min Leckage, kubisches h³-Gesetz): Flansch-Schraubenvorspannung erhöhen oder Dichtlippe/O-Ring vorsehen, um Späne- und KSS-Eintritt zu verhindern."
+        )
+    }
+    if jet_velocity_m_s < 15.0 {
+        recommendations_de.push(
+            "Strahlgeschwindigkeit (${vel_s} m/s) unter Zielwert >= 15 m/s: KSS-Versorgungsdruck erhöhen oder Düsen-/Spülbohrungsdurchmesser reduzieren."
+        )
+    } else if jet_velocity_m_s < 30.0 {
+        recommendations_de.push(
+            "Strahlgeschwindigkeit (${vel_s} m/s) gut; für schwere Langspan-Abfuhr (>= 30 m/s) KSS-Druck auf >= 40 bar anheben."
+        )
+    }
+    if total_flow_l_min < 15.0 {
+        recommendations_de.push(
+            "Gesamtvolumenstrom (${flow_s} l/min) gering: zusätzliche Spülkanäle (z. B. 6x Ø5 mm) am Umfang anordnen."
+        )
+    }
+    if windage_power_loss_w > 500.0 {
+        recommendations_de.push(
+            "Hohe aerodynamische Ventilationsverluste (${wind_w_s} W / ${wind_t_s} Nm bei ${rpm_s} rpm): Außenkontur glätten und Schraubenköpfe bündig versenken."
+        )
+    }
+    if recommendations_de.is_empty() {
+        recommendations_de.push(
+            "KSS-Auslegung optimal: ${vel_s} m/s Strahlgeschwindigkeit, ${flow_s} l/min Durchfluss und dichter Fügespalt (${leak_s} ml/min)."
+        )
+    }
+
+    let verdict_de = if chip_ingress_risk {
+        "KRITISCH (Score ${score_s}/100): Späne-/KSS-Eintrittsrisiko am Fügespalt (${gap_s} µm, ${leak_s} ml/min)."
+    } else if chip_evacuation_score >= 80.0 {
+        "EXZELLENT (Score ${score_s}/100): Sichere Spanabfuhr (${vel_s} m/s) bei dichtem Flansch (${leak_s} ml/min) und ${wind_w_s} W Windage."
+    } else if chip_evacuation_score >= 55.0 {
+        "GUT (Score ${score_s}/100): Ausreichende Spülwirkung (${vel_s} m/s), Optimierungspotenzial vorhanden."
+    } else {
+        "UNZUREICHEND (Score ${score_s}/100): Spülleistung zu niedrig (${vel_s} m/s, ${flow_s} l/min)."
+    }
+
+    OpenFoamQuickResult {
+        fluid_name: vcfg.fluid_name.clone(),
+        supply_pressure_bar: supply_pressure_bar,
+        spindle_rpm: spindle_rpm,
+        reynolds_bore: reynolds_bore,
+        flow_regime: flow_regime,
+        jet_velocity_m_s: jet_velocity_m_s,
+        total_flow_l_min: total_flow_l_min,
+        pressure_drop_bar: pressure_drop_bar,
+        outlet_pressure_bar: outlet_pressure_bar,
+        friction_loss_bar: friction_loss_bar,
+        entrance_loss_bar: entrance_loss_bar,
+        exit_jet_dynamic_pressure_bar: exit_jet_dynamic_pressure_bar,
+        total_loss_balance_bar: total_loss_balance_bar,
+        energy_balance_error_rel: energy_balance_error_rel,
+        conservation_passed: conservation_passed,
+        gap_leakage_ml_min: gap_leakage_ml_min,
+        chip_ingress_risk: chip_ingress_risk,
+        windage_power_loss_w: windage_power_loss_w,
+        windage_torque_nm: windage_torque_nm,
+        chip_evacuation_score: chip_evacuation_score,
+        used_fallback_defaults: used_fallback_defaults,
+        input_warnings: input_warnings.clone(),
+        verdict_de: verdict_de,
+        recommendations_de: recommendations_de,
+    }
+}
+
+/// Strictly validates `OpenFoamConfig` and computes KSS pipe flow, Poiseuille gap leakage, and windage.
+pub fn compute_kss_windage_analysis_strict(cfg: OpenFoamConfig) -> OpenFoamQuickResult fails { OpenFoamError } {
+    let valid = validate_openfoam_config(cfg)?
+    compute_kss_windage_from_validated(valid, false, Vec.new())
+}
+
+/// Lenient preview wrapper for UI sliders that records explicit `used_fallback_defaults` and `input_warnings`.
+pub fn compute_kss_windage_analysis(cfg: OpenFoamConfig) -> OpenFoamQuickResult {
+    let strict_ok: Option<ValidatedOpenFoamConfig> = try {
+        Option<ValidatedOpenFoamConfig>.Some(validate_openfoam_config(cfg)?)
+    } catch {
+        OpenFoamError { .. } => Option<ValidatedOpenFoamConfig>.None,
+    }
+    match strict_ok {
+        .Some(v) => return compute_kss_windage_from_validated(v, false, Vec.new()),
+        .None => {}
+    }
+
+    let input_warnings: Vec<str> = Vec.new()
+    let supply_pressure_bar = if cfg.supply_pressure_bar.is_finite() && cfg.supply_pressure_bar >= 0.0 {
+        cfg.supply_pressure_bar
+    } else {
+        input_warnings.push("Ersatzwert verwendet: supply_pressure_bar (${cfg.supply_pressure_bar}) -> 0.0 bar")
+        0.0
+    }
+    let spindle_rpm = if cfg.spindle_rpm.is_finite() && cfg.spindle_rpm >= 0.0 {
+        cfg.spindle_rpm
+    } else {
+        input_warnings.push("Ersatzwert verwendet: spindle_rpm (${cfg.spindle_rpm}) -> 0.0 U/min")
+        0.0
+    }
+    let flush_bore_dia_mm = if cfg.flush_bore_dia_mm.is_finite() && cfg.flush_bore_dia_mm > 0.1 {
+        cfg.flush_bore_dia_mm
+    } else {
+        if cfg.flush_bore_count > 0u32 {
+            input_warnings.push("Ersatzwert verwendet: flush_bore_dia_mm (${cfg.flush_bore_dia_mm}) -> 5.0 mm (starker d⁴-Einfluss!)")
+        }
+        5.0
+    }
+    let flush_bore_length_mm = if cfg.flush_bore_length_mm.is_finite() && cfg.flush_bore_length_mm > 0.1 {
+        cfg.flush_bore_length_mm
+    } else {
+        if cfg.flush_bore_count > 0u32 {
+            input_warnings.push("Ersatzwert verwendet: flush_bore_length_mm (${cfg.flush_bore_length_mm}) -> 85.0 mm")
+        }
+        85.0
+    }
+    let bore_roughness_um = if cfg.bore_roughness_um.is_finite() && cfg.bore_roughness_um >= 0.0 {
+        cfg.bore_roughness_um
+    } else {
+        input_warnings.push("Ersatzwert verwendet: bore_roughness_um (${cfg.bore_roughness_um}) -> 3.2 µm")
+        3.2
+    }
+    let outer_diameter_mm = if cfg.outer_diameter_mm.is_finite() && cfg.outer_diameter_mm > 1.0 {
+        cfg.outer_diameter_mm
+    } else {
+        input_warnings.push("Ersatzwert verwendet: outer_diameter_mm (${cfg.outer_diameter_mm}) -> 165.0 mm")
+        165.0
+    }
+    let body_length_mm = if cfg.body_length_mm.is_finite() && cfg.body_length_mm > 1.0 {
+        cfg.body_length_mm
+    } else {
+        input_warnings.push("Ersatzwert verwendet: body_length_mm (${cfg.body_length_mm}) -> 111.0 mm")
+        111.0
+    }
+    let joint_gap_um = if cfg.joint_gap_um.is_finite() && cfg.joint_gap_um >= 0.0 {
+        cfg.joint_gap_um
+    } else {
+        input_warnings.push("Ersatzwert verwendet: joint_gap_um (${cfg.joint_gap_um}) -> 0.0 µm")
+        0.0
+    }
+    let gap_seal_length_mm = if cfg.gap_seal_length_mm.is_finite() && cfg.gap_seal_length_mm > 0.1 {
+        cfg.gap_seal_length_mm
+    } else {
+        if joint_gap_um > 0.0 {
+            input_warnings.push("Ersatzwert verwendet: gap_seal_length_mm (${cfg.gap_seal_length_mm}) -> 18.0 mm")
+        }
+        18.0
+    }
+    match cfg.fluid {
+        CoolantFluid.Custom { density_kg_m3, kinematic_viscosity_m2_s, .. } => {
+            if !density_kg_m3.is_finite() || density_kg_m3 <= 0.0 {
+                input_warnings.push("Ersatzwert verwendet: custom fluid density_kg_m3 (${density_kg_m3}) -> 995.0 kg/m³")
+            }
+            if !kinematic_viscosity_m2_s.is_finite() || kinematic_viscosity_m2_s <= 0.0 {
+                input_warnings.push("Ersatzwert verwendet: custom fluid kinematic_viscosity_m2_s (${kinematic_viscosity_m2_s}) -> 1.2e-6 m²/s")
+            }
+        }
+        _ => {}
+    }
+
+    let valid = ValidatedOpenFoamConfig {
+        fluid_name: CoolantFluid.label_de(cfg.fluid),
+        rho_kg_m3: max_f64(CoolantFluid.density_kg_m3(cfg.fluid), 1e-3),
+        nu_m2_s: max_f64(CoolantFluid.kinematic_viscosity_m2_s(cfg.fluid), 1e-12),
+        supply_pressure_bar: supply_pressure_bar,
+        spindle_rpm: spindle_rpm,
+        flush_bore_count: cfg.flush_bore_count,
+        flush_bore_dia_mm: flush_bore_dia_mm,
+        flush_bore_length_mm: flush_bore_length_mm,
+        bore_roughness_um: bore_roughness_um,
+        outer_diameter_mm: outer_diameter_mm,
+        body_length_mm: body_length_mm,
+        joint_gap_um: joint_gap_um,
+        gap_seal_length_mm: gap_seal_length_mm,
+    }
+    let used_fb = !input_warnings.is_empty()
+    compute_kss_windage_from_validated(valid, used_fb, input_warnings)
+}
+
+// ============================================================================
+// 3. Complete OpenFOAM (v2312 / OpenFOAM-11) Case Tree Generator
+// ============================================================================
+
+/// Sanitizes an arbitrary CAD name into a valid OpenFOAM dictionary identifier (leading digits prefixed with `part_`).
+pub fn sanitize_case_identifier(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev_under = false
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if is_alnum || b == 95u8 || b == 45u8 {
+            out.push_byte(b)
+            prev_under = b == 95u8
+        } else if (b == 32u8 || b == 9u8 || b == 46u8 || b == 47u8) && !prev_under && out.len() > 0u64 {
+            out.push_byte(95u8)
+            prev_under = true
+        }
+        i += 1u64
+    }
+    let s = out.into_str_lossy()
+    let sb = std.bytes.of_str(s)
+    let lo = 0u64
+    let hi = sb.len()
+    while lo < hi && (sb[lo] == 95u8 || sb[lo] == 45u8) { lo += 1u64 }
+    while hi > lo && (sb[hi - 1u64] == 95u8 || sb[hi - 1u64] == 45u8) { hi -= 1u64 }
+    if lo >= hi {
+        return ""
+    }
+    let trimmed = s[lo..hi].clone()
+    let first = sb[lo]
+    if first >= 48u8 && first <= 57u8 {
+        "part_${trimmed}"
+    } else {
+        trimmed
+    }
+}
+
+/// Single generated OpenFOAM dictionary/script file entry (`relative_path` -> ASCII content).
+@derive(std.Json)
+pub struct OpenFoamCaseFile {
+    pub relative_path: str,
+    pub content: str,
+}
+
+/// Complete solver-ready OpenFOAM v2312/11 case bundle generated in pure Blood.
+@derive(std.Json)
+pub struct OpenFoamCaseBundle {
+    pub case_name: str,
+    pub stl_filename: str,
+    pub omega_rad_s: f64,
+    pub domain_scope: str,
+    pub mrf_zone_generated: bool,
+    pub quick_analysis: OpenFoamQuickResult,
+    pub files: Vec<OpenFoamCaseFile>,
+}
+
+/// Generates all 15 OpenFOAM v2312/11 case files (`0/*`, `constant/*`, `system/*`, `Allrun`)
+/// from a strictly validated `OpenFoamConfig` and bounding box (`bbox_min_mm`, `bbox_max_mm`).
+pub fn generate_openfoam_case_files(
+    cfg: OpenFoamConfig,
+    bbox_min_mm: [f64; 3],
+    bbox_max_mm: [f64; 3],
+) -> OpenFoamCaseBundle fails { OpenFoamError } {
+    let quick_analysis = compute_kss_windage_analysis_strict(cfg)?
+    let safe = sanitize_case_identifier(cfg.case_name)
+    let safe_name = if safe.is_empty() { "hainbuch_part" } else { safe }
+    let stl_filename = "${safe_name}.stl"
+    let e_mesh_name = "${safe_name}.eMesh"
+
+    let pad = if cfg.domain_padding_factor.is_finite() {
+        clamp_f64(cfg.domain_padding_factor, 1.15, 5.0)
+    } else {
+        1.6
+    }
+
+    let dom_min: [f64; 3] = [0.0, 0.0, 0.0]
+    let dom_max: [f64; 3] = [0.0, 0.0, 0.0]
+    let center_mm: [f64; 3] = [0.0, 0.0, 0.0]
+    let k = 0u64
+    while k < 3u64 {
+        let lo = bbox_min_mm[k]
+        let hi = bbox_max_mm[k]
+        if !lo.is_finite() || !hi.is_finite() || hi < lo {
+            fail OpenFoamError { message: "Ungültige Bauteil-Bounding-Box für OpenFOAM-Case" }
+        }
+        let mid = 0.5 * (lo + hi)
+        let half = max_f64(0.5 * (hi - lo), 5.0)
+        center_mm[k] = mid
+        dom_min[k] = mid - half * pad
+        dom_max[k] = mid + half * pad
+        k += 1u64
+    }
+
+    let cx = cad_core.sha256.fmt_f64_fixed(center_mm[0] * 1.0e-3, 6u64)
+    let cy = cad_core.sha256.fmt_f64_fixed(center_mm[1] * 1.0e-3, 6u64)
+    let cz = cad_core.sha256.fmt_f64_fixed(center_mm[2] * 1.0e-3, 6u64)
+    let lx = cad_core.sha256.fmt_f64_fixed((dom_min[0] + 0.05 * (dom_max[0] - dom_min[0])) * 1.0e-3, 6u64)
+    let ly = cad_core.sha256.fmt_f64_fixed((dom_min[1] + 0.05 * (dom_max[1] - dom_min[1])) * 1.0e-3, 6u64)
+    let lz = cad_core.sha256.fmt_f64_fixed((dom_min[2] + 0.05 * (dom_max[2] - dom_min[2])) * 1.0e-3, 6u64)
+
+    let omega_rad_s = 2.0 * PI * max_f64(cfg.spindle_rpm, 0.0) / 60.0
+    let omega_s = cad_core.sha256.fmt_f64_fixed(omega_rad_s, 6u64)
+    let rho = max_f64(CoolantFluid.density_kg_m3(cfg.fluid), 1e-3)
+    let nu = max_f64(CoolantFluid.kinematic_viscosity_m2_s(cfg.fluid), 1e-12)
+    let rho_s = cad_core.sha256.fmt_f64_fixed(rho, 4u64)
+    let nu_s = cad_core.sha256.fmt_f64_sci(nu, 6u64)
+
+    let u_in = max_f64(quick_analysis.jet_velocity_m_s, 0.1)
+    let u_s = cad_core.sha256.fmt_f64_fixed(u_in, 6u64)
+    let k_in = max_f64(1.5 * (0.05 * u_in) * (0.05 * u_in), 1.0e-4)
+    let d_hyd_m = max_f64(cfg.flush_bore_dia_mm, 1.0) * 1.0e-3
+    let l_turb = max_f64(0.07 * d_hyd_m, 1.0e-4)
+    let omega_turb_in = max_f64(k_in.sqrt() / (std.f64.pow(0.09, 0.25) * l_turb), 1.0)
+    let k_s = cad_core.sha256.fmt_f64_sci(k_in, 6u64)
+    let om_t_s = cad_core.sha256.fmt_f64_sci(omega_turb_in, 6u64)
+
+    let nx = clamp_u32(cfg.mesh_base_cells[0], 8u32, 256u32)
+    let ny = clamp_u32(cfg.mesh_base_cells[1], 8u32, 256u32)
+    let nz = clamp_u32(cfg.mesh_base_cells[2], 8u32, 256u32)
+    let end_iters = clamp_u32(cfg.end_time_iters, 10u32, 50_000u32)
+    let write_interval = if end_iters / 5u32 > 10u32 { end_iters / 5u32 } else { 10u32 }
+
+    let x0 = cad_core.sha256.fmt_f64_fixed(dom_min[0], 4u64)
+    let y0 = cad_core.sha256.fmt_f64_fixed(dom_min[1], 4u64)
+    let z0 = cad_core.sha256.fmt_f64_fixed(dom_min[2], 4u64)
+    let x1 = cad_core.sha256.fmt_f64_fixed(dom_max[0], 4u64)
+    let y1 = cad_core.sha256.fmt_f64_fixed(dom_max[1], 4u64)
+    let z1 = cad_core.sha256.fmt_f64_fixed(dom_max[2], 4u64)
+
+    let files: Vec<OpenFoamCaseFile> = Vec.with_capacity(15u64)
+    files.push(OpenFoamCaseFile {
+        relative_path: "0/U",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volVectorField;\n    location    \"0\";\n    object      U;\n}\n\ndimensions      [0 1 -1 0 0 0 0];\n\ninternalField   uniform (0 ${u_s} 0);\n\nboundaryField\n{\n    inlet\n    {\n        type            fixedValue;\n        value           uniform (0 ${u_s} 0);\n    }\n    outlet\n    {\n        type            inletOutlet;\n        inletValue      uniform (0 0 0);\n        value           uniform (0 ${u_s} 0);\n    }\n    outerWalls\n    {\n        type            slip;\n    }\n    chuckWall\n    {\n        type            rotatingWallVelocity;\n        origin          (${cx} ${cy} ${cz});\n        axis            (0 1 0);\n        omega           constant ${omega_s};\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "0/p",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      p;\n}\n\ndimensions      [0 2 -2 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n    inlet\n    {\n        type            zeroGradient;\n    }\n    outlet\n    {\n        type            fixedValue;\n        value           uniform 0;\n    }\n    outerWalls\n    {\n        type            zeroGradient;\n    }\n    chuckWall\n    {\n        type            zeroGradient;\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "0/k",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      k;\n}\n\ndimensions      [0 2 -2 0 0 0 0];\n\ninternalField   uniform ${k_s};\n\nboundaryField\n{\n    inlet\n    {\n        type            fixedValue;\n        value           uniform ${k_s};\n    }\n    outlet\n    {\n        type            zeroGradient;\n    }\n    outerWalls\n    {\n        type            kqRWallFunction;\n        value           uniform ${k_s};\n    }\n    chuckWall\n    {\n        type            kqRWallFunction;\n        value           uniform ${k_s};\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "0/omega",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      omega;\n}\n\ndimensions      [0 0 -1 0 0 0 0];\n\ninternalField   uniform ${om_t_s};\n\nboundaryField\n{\n    inlet\n    {\n        type            fixedValue;\n        value           uniform ${om_t_s};\n    }\n    outlet\n    {\n        type            zeroGradient;\n    }\n    outerWalls\n    {\n        type            omegaWallFunction;\n        value           uniform ${om_t_s};\n    }\n    chuckWall\n    {\n        type            omegaWallFunction;\n        value           uniform ${om_t_s};\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "0/nut",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      nut;\n}\n\ndimensions      [0 2 -1 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n    inlet\n    {\n        type            calculated;\n        value           uniform 0;\n    }\n    outlet\n    {\n        type            calculated;\n        value           uniform 0;\n    }\n    outerWalls\n    {\n        type            nutkWallFunction;\n        value           uniform 0;\n    }\n    chuckWall\n    {\n        type            nutkWallFunction;\n        value           uniform 0;\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "constant/transportProperties",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"constant\";\n    object      transportProperties;\n}\n\ntransportModel  Newtonian;\n\nnu              [0 2 -1 0 0 0 0] ${nu_s};\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "constant/turbulenceProperties",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"constant\";\n    object      turbulenceProperties;\n}\n\nsimulationType  RAS;\n\nRAS\n{\n    RASModel        kOmegaSST;\n    turbulence      on;\n    printCoeffs     on;\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "constant/MRFProperties",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"constant\";\n    object      MRFProperties;\n}\n\nchuckMRF\n{\n    // Disabled by default because chuckWall already prescribes rotatingWallVelocity in 0/U\n    // and no cellZone 'rotorZone' is created until topoSet/cellZone meshing is configured.\n    cellZone        rotorZone;\n    active          no;\n    nonRotatingPatches (inlet outlet outerWalls);\n    origin          (${cx} ${cy} ${cz});\n    axis            (0 1 0);\n    omega           constant ${omega_s};\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/blockMeshDict",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      blockMeshDict;\n}\n\nconvertToMeters 0.001;\n\nvertices\n(\n    (${x0} ${y0} ${z0})\n    (${x1} ${y0} ${z0})\n    (${x1} ${y1} ${z0})\n    (${x0} ${y1} ${z0})\n    (${x0} ${y0} ${z1})\n    (${x1} ${y0} ${z1})\n    (${x1} ${y1} ${z1})\n    (${x0} ${y1} ${z1})\n);\n\nblocks\n(\n    hex (0 1 2 3 4 5 6 7) (${nx} ${ny} ${nz}) simpleGrading (1 1 1)\n);\n\nedges ();\n\nboundary\n(\n    inlet\n    {\n        type patch;\n        faces ( (0 1 5 4) );\n    }\n    outlet\n    {\n        type patch;\n        faces ( (3 7 6 2) );\n    }\n    outerWalls\n    {\n        type wall;\n        faces ( (0 3 2 1) (4 5 6 7) (0 4 7 3) (1 2 6 5) );\n    }\n);\n\nmergePatchPairs ();\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/surfaceFeatureExtractDict",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      surfaceFeatureExtractDict;\n}\n\n\"${stl_filename}\"\n{\n    extractionMethod    extractFromSurface;\n    extractFromSurfaceCoeffs\n    {\n        includedAngle   150;\n    }\n    writeObj            no;\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/snappyHexMeshDict",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      snappyHexMeshDict;\n}\n\ncastellatedMesh true;\nsnap            true;\naddLayers       true;\n\ngeometry\n{\n    \"${stl_filename}\"\n    {\n        type triSurfaceMesh;\n        name chuckWall;\n    }\n}\n\ncastellatedMeshControls\n{\n    maxLocalCells 1000000;\n    maxGlobalCells 2000000;\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels 2;\n    features ( { file \"${e_mesh_name}\"; level 2; } );\n    refinementSurfaces\n    {\n        chuckWall { level (2 3); patchInfo { type wall; } }\n    }\n    resolveFeatureAngle 30;\n    refinementRegions {}\n    locationInMesh (${lx} ${ly} ${lz});\n    allowFreeStandingZoneFaces true;\n}\n\nsnapControls\n{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap false;\n    explicitFeatureSnap true;\n    multiRegionFeatureSnap false;\n}\n\naddLayersControls\n{\n    relativeSizes true;\n    layers { \"chuckWall.*\" { nSurfaceLayers 3; } }\n    expansionRatio 1.2;\n    finalLayerThickness 0.35;\n    minThickness 0.05;\n    nLayerIter 50;\n}\n\nmeshQualityControls\n{\n    maxNonOrtho 65;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minDeterminant 0.001;\n}\n\nmergeTolerance 1e-6;\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/controlDict",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      controlDict;\n}\n\napplication     simpleFoam;\nstartFrom       startTime;\nstartTime       0;\nstopAt          endTime;\nendTime         ${end_iters};\ndeltaT          1;\nwriteControl    timeStep;\nwriteInterval   ${write_interval};\npurgeWrite      2;\nwriteFormat     ascii;\nwritePrecision  7;\nwriteCompression off;\ntimeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n\nfunctions\n{\n    forces\n    {\n        type            forces;\n        libs            (forces);\n        writeControl    timeStep;\n        writeInterval   10;\n        patches         (chuckWall);\n        rho             rhoInf;\n        rhoInf          ${rho_s};\n        CofR            (${cx} ${cy} ${cz});\n    }\n    inletPressure\n    {\n        type            surfaceFieldValue;\n        libs            (fieldFunctionObjects);\n        writeControl    timeStep;\n        writeInterval   10;\n        writeFields     false;\n        regionType      patch;\n        name            inlet;\n        operation       areaAverage;\n        fields          (p);\n    }\n    outletPressure\n    {\n        type            surfaceFieldValue;\n        libs            (fieldFunctionObjects);\n        writeControl    timeStep;\n        writeInterval   10;\n        writeFields     false;\n        regionType      patch;\n        name            outlet;\n        operation       areaAverage;\n        fields          (p);\n    }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/fvSchemes",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      fvSchemes;\n}\n\nddtSchemes { default steadyState; }\ngradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }\ndivSchemes\n{\n    default none;\n    div(phi,U) bounded Gauss linearUpwind grad(U);\n    div(phi,k) bounded Gauss upwind;\n    div(phi,omega) bounded Gauss upwind;\n    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\nlaplacianSchemes { default Gauss linear limited corrected 0.5; }\ninterpolationSchemes { default linear; }\nsnGradSchemes { default limited corrected 0.5; }\nwallDist { method meshWave; }\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "system/fvSolution",
+        content: "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"system\";\n    object      fvSolution;\n}\n\nsolvers\n{\n    p { solver GAMG; smoother GaussSeidel; tolerance 1e-06; relTol 0.05; }\n    \"(U|k|omega)\" { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-06; relTol 0.1; }\n}\n\nSIMPLE\n{\n    nNonOrthogonalCorrectors 1;\n    consistent yes;\n    residualControl\n    {\n        p 1e-4;\n        U 1e-4;\n        \"(k|omega)\" 1e-4;\n    }\n}\n\nrelaxationFactors\n{\n    fields { p 0.3; }\n    equations { U 0.7; k 0.7; omega 0.7; }\n}\n",
+    })
+    files.push(OpenFoamCaseFile {
+        relative_path: "Allrun",
+        content: "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$${0%/*}\" || exit 1\nblockMesh\nsurfaceFeatureExtract\nsnappyHexMesh -overwrite\ncheckMesh\nif command -v simpleFoam >/dev/null 2>&1; then\n    simpleFoam\nelif command -v foamRun >/dev/null 2>&1; then\n    foamRun -solver incompressibleFluid\nelse\n    echo \"ERROR: Neither simpleFoam nor foamRun found in PATH\" >&2\n    exit 127\nfi\n",
+    })
+
+    OpenFoamCaseBundle {
+        case_name: safe_name,
+        stl_filename: stl_filename,
+        omega_rad_s: omega_rad_s,
+        domain_scope: "external_rotating_wall (chuckWall rotatingWallVelocity in SI meters; internal KSS flushing & annular gap leakage evaluated analytically)",
+        mrf_zone_generated: false,
+        quick_analysis: quick_analysis,
+        files: files,
+    }
+}
+
+// ============================================================================
+// 4. OpenFOAM Solver Log Convergence & Mass Conservation Parser
+// ============================================================================
+
+/// Explicit solver convergence classification separating process completion, missing conservation
+/// evidence, and true numerical convergence.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum OpenFoamConvergenceStatus {
+    Converged,
+    NotConverged,
+    NotVerified,
+    Failed,
+}
+
+/// Explicit mass-conservation verification status parsed from OpenFOAM continuity diagnostics.
+@derive(std.Copy, std.Eq, std.Json)
+pub enum ConservationStatus {
+    Verified,
+    Violated,
+    Missing,
+    Invalid,
+}
+
+/// Complete parsed convergence & conservation assessment of an OpenFOAM `simpleFoam`/`foamRun` log.
+@derive(std.Json)
+pub struct OpenFoamLogAnalysis {
+    pub completed: bool,
+    pub converged: bool,
+    pub status: OpenFoamConvergenceStatus,
+    pub iterations: u64,
+    pub final_residuals: Map<str, f64>,
+    pub final_local_continuity_error: Option<f64>,
+    pub final_continuity_error: Option<f64>,
+    pub conservation_status: ConservationStatus,
+    pub continuity_ok: bool,
+    pub termination_reason: str,
+}
+
+pub fn default_openfoam_residual_targets() -> Map<str, f64> {
+    let m: Map<str, f64> = Map.new()
+    let _ = m.insert("p", 1.0e-4)
+    let _ = m.insert("Ux", 1.0e-4)
+    let _ = m.insert("Uy", 1.0e-4)
+    let _ = m.insert("Uz", 1.0e-4)
+    let _ = m.insert("k", 1.0e-4)
+    let _ = m.insert("omega", 1.0e-4)
+    m
+}
+
+/// Parses `residualControl` entries from an OpenFOAM `system/fvSolution` text string.
+pub fn parse_openfoam_residual_targets_str(txt: str) -> Map<str, f64> {
+    let targets = default_openfoam_residual_targets()
+    let lines = split_lines(txt)
+    let in_rc = false
+    let brace_depth = 0u64
+    for raw_line in lines {
+        let stripped = match find_substr(raw_line, "//") {
+            .Some(pos) => raw_line[0u64..pos].trim(),
+            .None => raw_line.trim(),
+        }
+        if stripped.is_empty() { continue }
+        if !in_rc {
+            if stripped.starts_with("residualControl") {
+                in_rc = true
+                if stripped.contains("{") { brace_depth = 1u64 }
+            }
+            continue
+        }
+        let sb = std.bytes.of_str(stripped)
+        let opens = 0u64
+        let closes = 0u64
+        let bi = 0u64
+        while bi < sb.len() {
+            if sb[bi] == 123u8 { opens += 1u64 }
+            if sb[bi] == 125u8 { closes += 1u64 }
+            bi += 1u64
+        }
+        brace_depth += opens
+        if closes > 0u64 {
+            if closes >= brace_depth { break }
+            brace_depth -= closes
+        }
+        let cleaned = if stripped.ends_with(";") {
+            stripped[0u64..(stripped.len() - 1u64)].trim()
+        } else {
+            stripped
+        }
+        let parts = split_whitespace(cleaned)
+        if parts.len() >= 2u64 {
+            match parse_f64_opt(parts[1]) {
+                .Some(val) => {
+                    if val.is_finite() && val > 0.0 {
+                        let raw_k = parts[0]
+                        let klen = raw_k.len()
+                        let key = if klen >= 2u64 && raw_k.starts_with("\"") && raw_k.ends_with("\"") {
+                            raw_k[1u64..(klen - 1u64)].clone()
+                        } else {
+                            raw_k.clone()
+                        }
+                        if key == "p" {
+                            let _ = targets.insert("p", val)
+                        } else if key == "U" {
+                            let _ = targets.insert("Ux", val)
+                            let _ = targets.insert("Uy", val)
+                            let _ = targets.insert("Uz", val)
+                        } else if key == "(k|omega)" || key == "k|omega" {
+                            let _ = targets.insert("k", val)
+                            let _ = targets.insert("omega", val)
+                        } else {
+                            let _ = targets.insert(key, val)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    targets
+}
+
+@derive(std.Copy)
+struct ContinuityMetric {
+    val: f64,
+    bad: bool,
+}
+
+fn parse_continuity_metric(line: str, key: str) -> Option<ContinuityMetric> {
+    let pos = match find_substr(line, key) {
+        .Some(p) => p,
+        .None => return Option<ContinuityMetric>.None,
+    }
+    let after = line[(pos + key.len())..line.len()].clone()
+    let tok = first_token_before_delim(after)
+    if is_explicit_non_finite_tok(tok) {
+        return Option<ContinuityMetric>.Some(ContinuityMetric { val: 0.0 / 0.0, bad: true })
+    }
+    match parse_f64_opt(tok) {
+        .Some(v) => Option<ContinuityMetric>.Some(ContinuityMetric { val: v, bad: !v.is_finite() }),
+        .None => Option<ContinuityMetric>.None,
+    }
+}
+
+/// Parses OpenFOAM `simpleFoam`/`foamRun` stdout to distinguish process completion (`End`),
+/// missing mass-continuity evidence (`NotVerified`), unconverged residuals (`NotConverged`),
+/// and verified convergence (`Converged`).
+pub fn parse_openfoam_solver_log(
+    stdout: str,
+    exit_code: i32,
+    residual_targets: Map<str, f64>,
+) -> OpenFoamLogAnalysis {
+    let iterations = 0u64
+    let final_residuals: Map<str, f64> = Map.new()
+    let seen_fields_in_step: Set<str> = Set.new()
+    let residual_non_finite = false
+    let final_local_continuity_error: Option<f64> = Option<f64>.None
+    let final_continuity_error: Option<f64> = Option<f64>.None
+    let continuity_non_finite = false
+    let saw_simple_converged = false
+    let saw_end_marker = false
+    let saw_fatal_error = false
+
+    let lines = split_lines(stdout)
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line == "End" { saw_end_marker = true }
+        if line.contains("FOAM FATAL ERROR") || line.contains("FOAM FATAL IO ERROR") {
+            saw_fatal_error = true
+        }
+        if line.contains("SIMPLE solution converged") {
+            saw_simple_converged = true
+            match find_substr(line, " in ") {
+                .Some(pos) => {
+                    let tail = line[(pos + 4u64)..line.len()].clone()
+                    let toks = split_whitespace(tail)
+                    if !toks.is_empty() {
+                        match parse_u64_opt(toks[0]) {
+                            .Some(n) => { if n > iterations { iterations = n } }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if line.starts_with("Time = ") {
+            saw_end_marker = false
+            seen_fields_in_step = Set.new()
+            let rest = line[7u64..line.len()].clone()
+            let toks = split_whitespace(rest)
+            if !toks.is_empty() {
+                match parse_u64_opt(toks[0]) {
+                    .Some(n) => { if n > iterations { iterations = n } }
+                    .None => {
+                        match parse_f64_opt(toks[0]) {
+                            .Some(t) => { if t.is_finite() && t > 0.0 { iterations += 1u64 } }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        if line.contains("continuity errors") {
+            match parse_continuity_metric(line, "sum local = ") {
+                .Some(m) => {
+                    final_local_continuity_error = Option<f64>.Some(m.val)
+                    if m.bad { continuity_non_finite = true }
+                }
+                .None => {}
+            }
+            match parse_continuity_metric(line, "cumulative = ") {
+                .Some(m) => {
+                    final_continuity_error = Option<f64>.Some(m.val)
+                    if m.bad { continuity_non_finite = true }
+                }
+                .None => {}
+            }
+        }
+        match find_substr(line, "Solving for ") {
+            .Some(sf_pos) => {
+                let after_sf = line[(sf_pos + 12u64)..line.len()].clone()
+                match find_substr(after_sf, ",") {
+                    .Some(cpos) => {
+                        let field = after_sf[0u64..cpos].trim()
+                        if !field.is_empty() {
+                            match find_substr(after_sf, "Initial residual = ") {
+                                .Some(ir_pos) => {
+                                    let after_ir = after_sf[(ir_pos + 19u64)..after_sf.len()].clone()
+                                    let val_str = first_token_before_delim(after_ir)
+                                    if is_explicit_non_finite_tok(val_str) {
+                                        residual_non_finite = true
+                                        let _ = final_residuals.insert(field.clone(), 0.0 / 0.0)
+                                    } else {
+                                        match parse_f64_opt(val_str) {
+                                            .Some(val) => {
+                                                if !val.is_finite() || val < 0.0 {
+                                                    residual_non_finite = true
+                                                    let _ = final_residuals.insert(field.clone(), 0.0 / 0.0)
+                                                } else if !seen_fields_in_step.contains(field) {
+                                                    let _ = seen_fields_in_step.insert(field.clone())
+                                                    let _ = final_residuals.insert(field.clone(), val)
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match find_substr(after_sf, "Final residual = ") {
+                                .Some(fr_pos) => {
+                                    let after_fr = after_sf[(fr_pos + 17u64)..after_sf.len()].clone()
+                                    let val_str = first_token_before_delim(after_fr)
+                                    if is_explicit_non_finite_tok(val_str) {
+                                        residual_non_finite = true
+                                        let _ = final_residuals.insert(field.clone(), 0.0 / 0.0)
+                                    } else {
+                                        match parse_f64_opt(val_str) {
+                                            .Some(val) => {
+                                                if !val.is_finite() || val < 0.0 {
+                                                    residual_non_finite = true
+                                                    let _ = final_residuals.insert(field.clone(), 0.0 / 0.0)
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let conservation_status = if continuity_non_finite {
+        ConservationStatus.Invalid
+    } else {
+        match (final_local_continuity_error, final_continuity_error) {
+            (.Some(loc), .Some(cum)) => {
+                let loc_bad = !loc.is_finite() || loc.abs() > MAX_LOCAL_CONTINUITY_ERR
+                let cum_bad = !cum.is_finite() || cum.abs() > MAX_CUMULATIVE_CONTINUITY_ERR
+                if loc_bad || cum_bad { ConservationStatus.Violated } else { ConservationStatus.Verified }
+            }
+            _ => ConservationStatus.Missing,
+        }
+    }
+    let continuity_ok = conservation_status == ConservationStatus.Verified
+
+    if exit_code != 0i32 || saw_fatal_error {
+        return OpenFoamLogAnalysis {
+            completed: false,
+            converged: false,
+            status: OpenFoamConvergenceStatus.Failed,
+            iterations: iterations,
+            final_residuals: final_residuals,
+            final_local_continuity_error: final_local_continuity_error,
+            final_continuity_error: final_continuity_error,
+            conservation_status: conservation_status,
+            continuity_ok: continuity_ok,
+            termination_reason: if saw_fatal_error {
+                "OpenFOAM FATAL ERROR (exit code ${exit_code})"
+            } else {
+                "OpenFOAM solver exited with non-zero code ${exit_code}"
+            },
+        }
+    }
+
+    let completed = saw_simple_converged || saw_end_marker
+    if !completed {
+        return OpenFoamLogAnalysis {
+            completed: false,
+            converged: false,
+            status: OpenFoamConvergenceStatus.Failed,
+            iterations: iterations,
+            final_residuals: final_residuals,
+            final_local_continuity_error: final_local_continuity_error,
+            final_continuity_error: final_continuity_error,
+            conservation_status: conservation_status,
+            continuity_ok: continuity_ok,
+            termination_reason: "Process exited 0 without OpenFOAM 'End' or convergence marker",
+        }
+    }
+
+    if conservation_status == ConservationStatus.Violated || conservation_status == ConservationStatus.Invalid {
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus.NotConverged,
+            iterations: iterations,
+            final_residuals: final_residuals,
+            final_local_continuity_error: final_local_continuity_error,
+            final_continuity_error: final_continuity_error,
+            conservation_status: conservation_status,
+            continuity_ok: false,
+            termination_reason: "Mass conservation violation at iteration ${iterations}",
+        }
+    }
+
+    let missing_fields: Vec<str> = Vec.new()
+    let failing_fields: Vec<str> = Vec.new()
+    let t_keys = residual_targets.keys()
+    let tk_i = 0u64
+    while tk_i < t_keys.len() {
+        let field = t_keys[tk_i]
+        let limit = residual_targets.lookup_str(field) ?? 1.0e-4
+        match final_residuals.lookup_str(field) {
+            .None => missing_fields.push(field.clone()),
+            .Some(val) => {
+                if !val.is_finite() || val > limit {
+                    let vs = cad_core.sha256.fmt_f64_sci(val, 2u64)
+                    let ls = cad_core.sha256.fmt_f64_sci(limit, 1u64)
+                    failing_fields.push("${field}=${vs} > ${ls}")
+                }
+            }
+        }
+        tk_i += 1u64
+    }
+
+    let residuals_converged = !residual_non_finite
+        && (saw_simple_converged
+            || (iterations > 0u64 && !t_keys.is_empty() && missing_fields.is_empty() && failing_fields.is_empty()))
+
+    if !residuals_converged {
+        let reasons: Vec<str> = Vec.new()
+        if residual_non_finite {
+            reasons.push("non-finite (NaN/Inf) or negative residual detected")
+        }
+        if iterations == 0u64 {
+            reasons.push("0 solver iterations parsed")
+        }
+        if !missing_fields.is_empty() {
+            let ms = join_strs(missing_fields, ", ")
+            reasons.push("missing residualControl fields [${ms}]")
+        }
+        if !failing_fields.is_empty() {
+            reasons.push(join_strs(failing_fields, ", "))
+        }
+        let detail = if reasons.is_empty() { "residualControl criteria not satisfied" } else { join_strs(reasons, "; ") }
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus.NotConverged,
+            iterations: iterations,
+            final_residuals: final_residuals,
+            final_local_continuity_error: final_local_continuity_error,
+            final_continuity_error: final_continuity_error,
+            conservation_status: conservation_status,
+            continuity_ok: continuity_ok,
+            termination_reason: "Completed at End (${iterations} iterations), NOT converged: ${detail}",
+        }
+    }
+
+    if conservation_status == ConservationStatus.Missing {
+        return OpenFoamLogAnalysis {
+            completed: true,
+            converged: false,
+            status: OpenFoamConvergenceStatus.NotVerified,
+            iterations: iterations,
+            final_residuals: final_residuals,
+            final_local_continuity_error: final_local_continuity_error,
+            final_continuity_error: final_continuity_error,
+            conservation_status: conservation_status,
+            continuity_ok: false,
+            termination_reason: "NOT_VERIFIED at iteration ${iterations}: residuals satisfied, but mass continuity diagnostics ('time step continuity errors') are missing from OpenFOAM log",
+        }
+    }
+
+    OpenFoamLogAnalysis {
+        completed: true,
+        converged: true,
+        status: OpenFoamConvergenceStatus.Converged,
+        iterations: iterations,
+        final_residuals: final_residuals,
+        final_local_continuity_error: final_local_continuity_error,
+        final_continuity_error: final_continuity_error,
+        conservation_status: conservation_status,
+        continuity_ok: true,
+        termination_reason: if saw_simple_converged {
+            "SIMPLE solution converged in ${iterations} iterations (residualControl + mass continuity verified)"
+        } else {
+            "Completed at iteration ${iterations} with all ${t_keys.len()} residualControl fields below targets + mass continuity verified"
+        },
+    }
+}
+
+/// Extracts the latest scalar from OpenFOAM `postProcessing/*/surfaceFieldValue.dat` text.
+pub fn parse_surface_field_value_latest(text: str) -> Option<f64> {
+    let lines = split_lines(text)
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let cols = split_whitespace(t)
+        if cols.len() >= 2u64 {
+            match parse_f64_opt(cols[1]) {
+                .Some(v) => { if v.is_finite() { return Option<f64>.Some(v) } }
+                .None => {}
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Extracts latest Y-axis aerodynamic drag torque `|M_y|` (Nm) from OpenFOAM `forces.dat` or `moment.dat`.
+pub fn parse_forces_dat_drag_torque_y(text: str, is_moment_file: bool) -> Option<f64> {
+    let lines = split_lines(text)
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let tb = std.bytes.of_str(t)
+        let cleaned_b = std.bytes.Bytes.with_capacity(tb.len())
+        let bi = 0u64
+        while bi < tb.len() {
+            let b = tb[bi]
+            if b == 40u8 || b == 41u8 { cleaned_b.push_byte(32u8) } else { cleaned_b.push_byte(b) }
+            bi += 1u64
+        }
+        let toks = split_whitespace(cleaned_b.into_str_lossy())
+        let nums: Vec<f64> = Vec.with_capacity(toks.len())
+        for tok in toks {
+            match parse_f64_opt(tok) {
+                .Some(v) => nums.push(v),
+                .None => {}
+            }
+        }
+        if is_moment_file {
+            if nums.len() >= 4u64 && nums[2].is_finite() {
+                return Option<f64>.Some(nums[2].abs())
+            }
+        } else if nums.len() >= 19u64 {
+            let my = nums[11] + nums[14] + nums[17]
+            if my.is_finite() { return Option<f64>.Some(my.abs()) }
+        } else if nums.len() >= 13u64 {
+            let my = nums[8] + nums[11]
+            if my.is_finite() { return Option<f64>.Some(my.abs()) }
+        }
+    }
+    Option<f64>.None
+}

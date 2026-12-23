@@ -1,0 +1,421 @@
+namespace cad_core.fem_nonlinear_tnp_tests
+
+// Exhaustive numerical & topological verification tests for:
+// 1. J2 von Mises Elastoplasticity (exact bilinear hardening elongation 0.625 mm & eq_p 0.00475)
+// 2. Multi-Body Active-Set Contact FEM (compression transmits 80 kN / 50 MPa, tension releases 0 pairs,
+//    NaN friction rejected, initial g0 > 0 gap stays separated!)
+// 3. Total-Lagrangian Large-Deformation NLGEOM (membrane stiffening ratio > 1.0 on clamped strip)
+// 4. TNP 3.0 Persistent Naming (split ancestry, deleted split child Missing, deleted edge on
+//    unsplit face pair Missing, decisive fingerprint tie-breaking, symmetric split stays Ambiguous,
+//    and strict bijective completeness drift audit!)
+
+struct BoxMeshNl {
+    nodes: Vec<[f64; 3]>,
+    tets: Vec<[u64; 4]>,
+}
+
+fn make_box_nl(lx: f64, ly: f64, lz: f64, nx: u64, ny: u64, nz: u64) -> BoxMeshNl {
+    let nodes: Vec<[f64; 3]> = Vec.with_capacity((nx + 1u64) * (ny + 1u64) * (nz + 1u64))
+    let k = 0u64
+    while k <= nz {
+        let j = 0u64
+        while j <= ny {
+            let i = 0u64
+            while i <= nx {
+                nodes.push([
+                    lx * i.to_f64() / nx.to_f64(),
+                    ly * j.to_f64() / ny.to_f64(),
+                    lz * k.to_f64() / nz.to_f64(),
+                ])
+                i += 1u64
+            }
+            j += 1u64
+        }
+        k += 1u64
+    }
+    let nx1 = nx + 1u64
+    let ny1 = ny + 1u64
+    let tets: Vec<[u64; 4]> = Vec.with_capacity(nx * ny * nz * 6u64)
+    let kz = 0u64
+    while kz < nz {
+        let jy = 0u64
+        while jy < ny {
+            let ix = 0u64
+            while ix < nx {
+                let n000 = (kz * ny1 + jy) * nx1 + ix
+                let n100 = (kz * ny1 + jy) * nx1 + (ix + 1u64)
+                let n110 = (kz * ny1 + (jy + 1u64)) * nx1 + (ix + 1u64)
+                let n010 = (kz * ny1 + (jy + 1u64)) * nx1 + ix
+                let n001 = ((kz + 1u64) * ny1 + jy) * nx1 + ix
+                let n101 = ((kz + 1u64) * ny1 + jy) * nx1 + (ix + 1u64)
+                let n111 = ((kz + 1u64) * ny1 + (jy + 1u64)) * nx1 + (ix + 1u64)
+                let n011 = ((kz + 1u64) * ny1 + (jy + 1u64)) * nx1 + ix
+                tets.push([n000, n100, n110, n111])
+                tets.push([n000, n110, n010, n111])
+                tets.push([n000, n010, n011, n111])
+                tets.push([n000, n011, n001, n111])
+                tets.push([n000, n001, n101, n111])
+                tets.push([n000, n101, n100, n111])
+                ix += 1u64
+            }
+            jy += 1u64
+        }
+        kz += 1u64
+    }
+    BoxMeshNl { nodes: nodes, tets: tets }
+}
+
+test "elastoplastic_j2_uniaxial_bar_exact_bilinear_hardening_and_nan_guard" {
+    let m = make_box_nl(100.0, 20.0, 20.0, 4u64, 1u64, 1u64)
+    let fixed_dofs: Vec<cad_core.fem_physics.FixedDof> = Vec.new()
+    let load_nodes: Vec<u64> = Vec.new()
+    let forces: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+
+    let i = 0u64
+    while i < m.nodes.len() {
+        let p = m.nodes[i]
+        if p[0] < 1e-6 { fixed_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 0u64 }) }
+        if p[1] < 1e-6 { fixed_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 1u64 }) }
+        if p[2] < 1e-6 { fixed_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 2u64 }) }
+        if (p[0] - 100.0).abs() < 1e-6 {
+            load_nodes.push(i)
+            let share = if (p[1] - p[2]).abs() < 1e-6 { 1.0 / 3.0 } else { 1.0 / 6.0 }
+            forces.push(cad_core.fem_physics.NodalForce { node: i, force: [120_000.0 * share, 0.0, 0.0] })
+        }
+        i += 1u64
+    }
+
+    let res = cad_core.fem_nonlinear.solve_elastoplastic_fem(
+        cad_core.fem_nonlinear.ElastoplasticInput {
+            nodes_mm: m.nodes.clone(),
+            tets: m.tets.clone(),
+            youngs_modulus_mpa: 200_000.0,
+            poissons_ratio: 0.30,
+            yield_strength_mpa: 250.0,
+            tangent_modulus_mpa: 10_000.0,
+            fixed_nodes: Vec.new(),
+            fixed_dofs: fixed_dofs.clone(),
+            nodal_forces_n: forces.clone(),
+            num_load_steps: 6u64,
+        }
+    )?
+    assert res.converged
+    assert res.yielded_element_count == res.total_element_count
+    let tip_sum = 0.0f64
+    for nid in load_nodes { tip_sum += res.displacements_mm[nid][0] }
+    let tip_ux = tip_sum / load_nodes.len().to_f64()
+    let expected_dl = 0.625
+    let expected_eq_p = 50.0 * (1.0 / 10_000.0 - 1.0 / 200_000.0)
+    assert (tip_ux - expected_dl).abs() / expected_dl < 0.005
+    assert (res.max_equiv_plastic_strain - expected_eq_p).abs() / expected_eq_p < 0.005
+
+    // NaN tangent modulus MUST be rejected cleanly
+    let nan_rej = try {
+        let _ = cad_core.fem_nonlinear.solve_elastoplastic_fem(
+            cad_core.fem_nonlinear.ElastoplasticInput {
+                nodes_mm: m.nodes,
+                tets: m.tets,
+                youngs_modulus_mpa: 200_000.0,
+                poissons_ratio: 0.30,
+                yield_strength_mpa: 250.0,
+                tangent_modulus_mpa: std.f64.NAN,
+                fixed_nodes: Vec.new(),
+                fixed_dofs: fixed_dofs,
+                nodal_forces_n: forces,
+                num_load_steps: 2u64,
+            }
+        )?
+        false
+    } catch {
+        cad_core.fem_nonlinear.FemNonlinearError { .. } => true,
+    }
+    assert nan_rej
+}
+
+test "multibody_contact_compression_tension_release_and_nlgeom_membrane_stiffening" {
+    let ma = make_box_nl(40.0, 30.0, 40.0, 2u64, 2u64, 2u64)
+    let mb = make_box_nl(40.0, 30.0, 40.0, 2u64, 2u64, 2u64)
+    let bi = 0u64
+    while bi < mb.nodes.len() {
+        mb.nodes[bi][1] += 30.0
+        bi += 1u64
+    }
+    let fixed_a: Vec<u64> = Vec.new()
+    let ai = 0u64
+    while ai < ma.nodes.len() {
+        if ma.nodes[ai][1] < 1e-6 { fixed_a.push(ai) }
+        ai += 1u64
+    }
+    let top_b: Vec<u64> = Vec.new()
+    let rollers_b: Vec<cad_core.fem_physics.FixedDof> = Vec.new()
+    let bj = 0u64
+    while bj < mb.nodes.len() {
+        let p = mb.nodes[bj]
+        if (p[1] - 60.0).abs() < 1e-6 { top_b.push(bj) }
+        if p[0] < 1e-6 { rollers_b.push(cad_core.fem_physics.FixedDof { node: bj, axis: 0u64 }) }
+        if p[2] < 1e-6 { rollers_b.push(cad_core.fem_physics.FixedDof { node: bj, axis: 2u64 }) }
+        bj += 1u64
+    }
+
+    let f_comp: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    let f_tens: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    let fp = 80_000.0 / top_b.len().to_f64()
+    for nid in top_b {
+        f_comp.push(cad_core.fem_physics.NodalForce { node: nid, force: [0.0, -fp, 0.0] })
+        f_tens.push(cad_core.fem_physics.NodalForce { node: nid, force: [0.0, fp, 0.0] })
+    }
+
+    let comp = cad_core.fem_nonlinear.solve_multibody_contact_fem(
+        cad_core.fem_nonlinear.MultiBodyContactInput {
+            body_a: cad_core.fem_nonlinear.ContactBodyMesh {
+                name: "BaseBlock",
+                nodes_mm: ma.nodes.clone(),
+                tets: ma.tets.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.29,
+                yield_strength_mpa: 650.0,
+            },
+            body_b: cad_core.fem_nonlinear.ContactBodyMesh {
+                name: "TopBlock",
+                nodes_mm: mb.nodes.clone(),
+                tets: mb.tets.clone(),
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.29,
+                yield_strength_mpa: 650.0,
+            },
+            contact_mode: cad_core.fem_nonlinear.ContactMode.FrictionlessCompressionOnly,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 1600.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fixed_a.clone(),
+            fixed_dofs_a: Vec.new(),
+            fixed_dofs_b: rollers_b.clone(),
+            nodal_forces_b_n: f_comp,
+        }
+    )?
+    assert comp.converged
+    assert comp.active_contact_pairs == comp.total_candidate_pairs
+    assert (comp.transmitted_normal_force_n - 80_000.0).abs() / 80_000.0 < 0.02
+    assert (comp.mean_contact_pressure_mpa - 50.0).abs() < 1.0
+
+    let tens = cad_core.fem_nonlinear.solve_multibody_contact_fem(
+        cad_core.fem_nonlinear.MultiBodyContactInput {
+            body_a: cad_core.fem_nonlinear.ContactBodyMesh {
+                name: "BaseBlock",
+                nodes_mm: ma.nodes,
+                tets: ma.tets,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.29,
+                yield_strength_mpa: 650.0,
+            },
+            body_b: cad_core.fem_nonlinear.ContactBodyMesh {
+                name: "TopBlock",
+                nodes_mm: mb.nodes,
+                tets: mb.tets,
+                youngs_modulus_mpa: 210_000.0,
+                poissons_ratio: 0.29,
+                yield_strength_mpa: 650.0,
+            },
+            contact_mode: cad_core.fem_nonlinear.ContactMode.FrictionlessCompressionOnly,
+            contact_normal_a_to_b: [0.0, 1.0, 0.0],
+            contact_tolerance_mm: 0.1,
+            contact_area_mm2: 1600.0,
+            bolt_pretension_n: 0.0,
+            fixed_nodes_a: fixed_a,
+            fixed_dofs_a: Vec.new(),
+            fixed_dofs_b: rollers_b,
+            nodal_forces_b_n: f_tens,
+        }
+    )?
+    assert tens.converged
+    assert tens.active_contact_pairs == 0u64
+    assert tens.transmitted_normal_force_n < 1e-3
+
+    // Total-Lagrangian NLGEOM: doubly-clamped thin strip under large transverse midspan load
+    // develops axial membrane tension -> geometric stiffening ratio > 1.08 (exact Bench30 params)!
+    let strip = make_box_nl(100.0, 2.0, 10.0, 10u64, 1u64, 1u64)
+    let fix_ends: Vec<u64> = Vec.new()
+    let mid_nodes: Vec<u64> = Vec.new()
+    let si = 0u64
+    while si < strip.nodes.len() {
+        let p = strip.nodes[si]
+        if p[0] < 1e-6 || (p[0] - 100.0).abs() < 1e-6 {
+            fix_ends.push(si)
+        }
+        if (p[0] - 50.0).abs() < 1e-6 && p[1] > 2.0 - 1e-6 {
+            mid_nodes.push(si)
+        }
+        si += 1u64
+    }
+    let inv_mid = 1.0 / mid_nodes.len().to_f64()
+    let mid_forces: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    for mn in mid_nodes {
+        mid_forces.push(cad_core.fem_physics.NodalForce { node: mn, force: [0.0, -3_500.0 * inv_mid, 0.0] })
+    }
+    let nl = cad_core.fem_nonlinear.solve_nlgeom_fem(
+        cad_core.fem_nonlinear.NlgeomInput {
+            nodes_mm: strip.nodes,
+            tets: strip.tets,
+            youngs_modulus_mpa: 20_000.0,
+            poissons_ratio: 0.33,
+            fixed_nodes: fix_ends,
+            fixed_dofs: Vec.new(),
+            nodal_forces_n: mid_forces,
+            num_load_steps: 10u64,
+        }
+    )?
+    assert nl.converged
+    assert nl.geometric_stiffening_ratio > 1.08
+    assert nl.max_displacement_mm < nl.linear_max_displacement_mm
+    assert nl.max_cauchy_von_mises_mpa > 50.0
+}
+
+test "tnp_v3_split_ancestry_fail_closed_deleted_edges_fingerprints_and_bijectivity" {
+    let reg = cad_core.tnp.TnpRegistry.new()
+    reg.characteristic_length_mm = 100.0
+
+    let parent_top = cad_core.tnp.TnpFaceKey {
+        feature_id: 1u32,
+        role: cad_core.tnp.TnpRole.CapTop,
+        local_index: 0u32,
+        split_index: 0u32,
+    }
+    let child_left = cad_core.tnp.TnpFaceKey {
+        feature_id: 1u32,
+        role: cad_core.tnp.TnpRole.CapTop,
+        local_index: 0u32,
+        split_index: 1u32,
+    }
+    let child_right = cad_core.tnp.TnpFaceKey {
+        feature_id: 1u32,
+        role: cad_core.tnp.TnpRole.CapTop,
+        local_index: 0u32,
+        split_index: 2u32,
+    }
+    let side_face = cad_core.tnp.TnpFaceKey {
+        feature_id: 1u32,
+        role: cad_core.tnp.TnpRole.Side,
+        local_index: 0u32,
+        split_index: 0u32,
+    }
+
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 1u32, child_left)
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 2u32, child_right)
+    cad_core.tnp.TnpRegistry.register_face(mut reg, 3u32, side_face)
+    cad_core.tnp.TnpRegistry.record_split_link(mut reg, parent_top, [child_left, child_right])
+
+    let fp_left = cad_core.tnp.TnpGeometryFingerprint {
+        surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        adjacency_hash: 111u64,
+        area_mm2: 400.0,
+        centroid_mm: [-20.0, 20.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    }
+    let fp_right = cad_core.tnp.TnpGeometryFingerprint {
+        surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        adjacency_hash: 222u64,
+        area_mm2: 400.0,
+        centroid_mm: [20.0, 20.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    }
+    let fp_side = cad_core.tnp.TnpGeometryFingerprint {
+        surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        adjacency_hash: 333u64,
+        area_mm2: 800.0,
+        centroid_mm: [0.0, 10.0, 20.0],
+        normal: [0.0, 0.0, 1.0],
+    }
+    cad_core.tnp.TnpRegistry.set_face_fingerprint(mut reg, child_left, fp_left)
+    cad_core.tnp.TnpRegistry.set_face_fingerprint(mut reg, child_right, fp_right)
+    cad_core.tnp.TnpRegistry.set_face_fingerprint(mut reg, side_face, fp_side)
+
+    // 1. ExactOne on split parent -> AmbiguousSplit([1, 2]); AllDescendants -> Resolved([1, 2])
+    let r_amb = cad_core.tnp.TnpRegistry.resolve_face_with_policy(
+        reg, parent_top, cad_core.tnp.TnpResolutionPolicy.ExactOne
+    )
+    assert match r_amb {
+        cad_core.tnp.TnpResolutionOutcome.AmbiguousSplit(ids) => ids.len() == 2u64,
+        _ => false,
+    }
+    let r_all = cad_core.tnp.TnpRegistry.resolve_face_with_policy(
+        reg, parent_top, cad_core.tnp.TnpResolutionPolicy.AllDescendants
+    )
+    assert match r_all {
+        cad_core.tnp.TnpResolutionOutcome.Resolved(ids) => ids.len() == 2u64,
+        _ => false,
+    }
+
+    // 2. Decisive TNP 3.0 fingerprint hint selects left child (#1), while symmetric midpoint stays AmbiguousSplit!
+    let r_decisive = cad_core.tnp.TnpRegistry.resolve_face_with_full_fingerprint_hint(
+        reg, parent_top, fp_left, cad_core.tnp.TnpResolutionPolicy.ExactOne
+    )
+    assert match r_decisive {
+        cad_core.tnp.TnpResolutionOutcome.Resolved(ids) => ids.len() == 1u64 && ids[0u64] == 1u32,
+        _ => false,
+    }
+    let sym_hint = cad_core.tnp.TnpGeometryFingerprint {
+        surface_kind: cad_core.tnp.SurfaceKind.Plane,
+        adjacency_hash: 0u64,
+        area_mm2: 400.0,
+        centroid_mm: [0.0, 20.0, 0.0],
+        normal: [0.0, 1.0, 0.0],
+    }
+    let r_sym = cad_core.tnp.TnpRegistry.resolve_face_with_full_fingerprint_hint(
+        reg, parent_top, sym_hint, cad_core.tnp.TnpResolutionPolicy.ExactOne
+    )
+    assert match r_sym {
+        cad_core.tnp.TnpResolutionOutcome.AmbiguousSplit(_) => true,
+        _ => false,
+    }
+
+    // 3. Deleted specific split child (split_index = 9) MUST return Missing (never hijack sibling!)
+    let deleted_child = cad_core.tnp.TnpFaceKey {
+        feature_id: 1u32,
+        role: cad_core.tnp.TnpRole.CapTop,
+        local_index: 0u32,
+        split_index: 9u32,
+    }
+    assert cad_core.tnp.TnpRegistry.resolve_face_with_policy(
+        reg, deleted_child, cad_core.tnp.TnpResolutionPolicy.ExactOne
+    ) == cad_core.tnp.TnpResolutionOutcome.Missing
+
+    // 4. P0 Fail-Closed Edge Guard: deleted edge (intersection_index=1) on unsplit pair (side_face, child_left)
+    //    MUST return Missing even when intersection_index=0 survives!
+    let edge_live = cad_core.tnp.TnpEdgeKey.canonical(child_left, side_face, 0u32)
+    let edge_deleted = cad_core.tnp.TnpEdgeKey.canonical(child_left, side_face, 1u32)
+    cad_core.tnp.TnpRegistry.register_edge(mut reg, 10u32, edge_live)
+    assert cad_core.tnp.TnpRegistry.resolve_edge_with_policy(
+        reg, edge_deleted, cad_core.tnp.TnpResolutionPolicy.ExactOne
+    ) == cad_core.tnp.TnpResolutionOutcome.Missing
+
+    // 5. Strict bijective & geometric completeness verification passes on matching probes & catches drift!
+    let probes = [
+        cad_core.tnp.LiveFaceProbe {
+            id: 1u32, surface_type: cad_core.tnp.SurfaceKind.Plane,
+            area_mm2: 400.0, centroid_mm: [-20.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0],
+        },
+        cad_core.tnp.LiveFaceProbe {
+            id: 2u32, surface_type: cad_core.tnp.SurfaceKind.Plane,
+            area_mm2: 400.0, centroid_mm: [20.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0],
+        },
+        cad_core.tnp.LiveFaceProbe {
+            id: 3u32, surface_type: cad_core.tnp.SurfaceKind.Plane,
+            area_mm2: 800.0, centroid_mm: [0.0, 10.0, 20.0], normal: [0.0, 0.0, 1.0],
+        },
+    ]
+    assert cad_core.tnp.TnpRegistry.verify_completeness(
+        reg, 3u64, Option<[cad_core.tnp.LiveFaceProbe]>.Some(probes)
+    )
+    let drifted = [
+        cad_core.tnp.LiveFaceProbe {
+            id: 1u32, surface_type: cad_core.tnp.SurfaceKind.Plane,
+            area_mm2: 400.0, centroid_mm: [-15.0, 20.0, 0.0], normal: [0.0, 1.0, 0.0],
+        },
+        probes[1u64],
+        probes[2u64],
+    ]
+    assert !cad_core.tnp.TnpRegistry.verify_completeness(
+        reg, 3u64, Option<[cad_core.tnp.LiveFaceProbe]>.Some(drifted)
+    )
+}

@@ -1,0 +1,375 @@
+namespace cad_core.fem_physics_tests
+
+// Exhaustive analytical verification tests for `cad_core.fem_physics`:
+// 1. 1D thermal conduction exact linear profile & 33,600 W/m^2 Fourier flux + First-Law heat balance
+// 2. Robin convection exact end temperature + conflicting Dirichlet BC rejection
+// 3. Parabolic volumetric heat generation peak T_max = T_wall + q_dot * L^2 / (8 * k)
+// 4. Linear Euler column buckling 1/P exact scaling + Rayleigh-Ritz upper bound + indefinite bending
+// 5. Coupled thermo-mechanical free expansion (exact alpha*dT*L, 0 MPa stress)
+// 6. Coupled thermo-mechanical uniaxially restrained bar (exact sigma_xx = -E*alpha*dT = -241.5 MPa)
+
+struct BoxMesh {
+    nodes: Vec<[f64; 3]>,
+    tets: Vec<[u64; 4]>,
+}
+
+fn make_box_tet4_mesh(lx: f64, ly: f64, lz: f64, nx: u64, ny: u64, nz: u64) -> BoxMesh {
+    let nodes: Vec<[f64; 3]> = Vec.with_capacity((nx + 1u64) * (ny + 1u64) * (nz + 1u64))
+    let k = 0u64
+    while k <= nz {
+        let j = 0u64
+        while j <= ny {
+            let i = 0u64
+            while i <= nx {
+                nodes.push([
+                    lx * i.to_f64() / nx.to_f64(),
+                    ly * j.to_f64() / ny.to_f64(),
+                    lz * k.to_f64() / nz.to_f64(),
+                ])
+                i += 1u64
+            }
+            j += 1u64
+        }
+        k += 1u64
+    }
+    let nx1 = nx + 1u64
+    let ny1 = ny + 1u64
+    let tets: Vec<[u64; 4]> = Vec.with_capacity(nx * ny * nz * 6u64)
+    let kz = 0u64
+    while kz < nz {
+        let jy = 0u64
+        while jy < ny {
+            let ix = 0u64
+            while ix < nx {
+                let n000 = (kz * ny1 + jy) * nx1 + ix
+                let n100 = (kz * ny1 + jy) * nx1 + (ix + 1u64)
+                let n110 = (kz * ny1 + (jy + 1u64)) * nx1 + (ix + 1u64)
+                let n010 = (kz * ny1 + (jy + 1u64)) * nx1 + ix
+                let n001 = ((kz + 1u64) * ny1 + jy) * nx1 + ix
+                let n101 = ((kz + 1u64) * ny1 + jy) * nx1 + (ix + 1u64)
+                let n111 = ((kz + 1u64) * ny1 + (jy + 1u64)) * nx1 + (ix + 1u64)
+                let n011 = ((kz + 1u64) * ny1 + (jy + 1u64)) * nx1 + ix
+                tets.push([n000, n100, n110, n111])
+                tets.push([n000, n110, n010, n111])
+                tets.push([n000, n010, n011, n111])
+                tets.push([n000, n011, n001, n111])
+                tets.push([n000, n001, n101, n111])
+                tets.push([n000, n101, n100, n111])
+                ix += 1u64
+            }
+            jy += 1u64
+        }
+        kz += 1u64
+    }
+    BoxMesh { nodes: nodes, tets: tets }
+}
+
+test "thermal_1d_conduction_robin_convection_heat_gen_and_bc_validation" {
+    // 1. 1D Linear conduction: 100 C -> 20 C across 100 mm steel bar (k = 42 W/mK)
+    let m1 = make_box_tet4_mesh(100.0, 20.0, 20.0, 5u64, 2u64, 2u64)
+    let left: Vec<u64> = Vec.new()
+    let right: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < m1.nodes.len() {
+        if m1.nodes[i][0] < 1e-6 { left.push(i) }
+        if (m1.nodes[i][0] - 100.0).abs() < 1e-6 { right.push(i) }
+        i += 1u64
+    }
+    let dir_bcs: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    dir_bcs.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: left.clone(), temperature_c: 100.0 })
+    dir_bcs.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: right, temperature_c: 20.0 })
+
+    let res = cad_core.fem_physics.solve_steady_state_thermal(
+        cad_core.fem_physics.ThermalAnalysisInput {
+            nodes_mm: m1.nodes.clone(),
+            tets: m1.tets.clone(),
+            conductivity_w_mk: 42.0,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: dir_bcs,
+            convection_bcs: Vec.new(),
+            heat_flux_bcs: Vec.new(),
+        }
+    )?
+    assert res.relative_residual < 1e-10
+    assert res.energy_balance_passed
+    assert res.balance_status == cad_core.fem_physics.ThermalBalanceStatus.Balanced
+    assert (res.max_heat_flux_w_m2 - 33_600.0).abs() < 1.0
+    let ni = 0u64
+    while ni < m1.nodes.len() {
+        let expected = 100.0 - 80.0 * (m1.nodes[ni][0] / 100.0)
+        assert (res.temperatures_c[ni] - expected).abs() < 1e-6
+        ni += 1u64
+    }
+
+    // 2. Conflicting Dirichlet temperatures on same node MUST be rejected
+    let conflict_bcs: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    conflict_bcs.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: left.clone(), temperature_c: 100.0 })
+    conflict_bcs.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: left, temperature_c: 50.0 })
+    let conf_rej = try {
+        let _ = cad_core.fem_physics.solve_steady_state_thermal(
+            cad_core.fem_physics.ThermalAnalysisInput {
+                nodes_mm: m1.nodes,
+                tets: m1.tets,
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: conflict_bcs,
+                convection_bcs: Vec.new(),
+                heat_flux_bcs: Vec.new(),
+            }
+        )?
+        false
+    } catch {
+        cad_core.fem_physics.FemPhysicsError { .. } => true,
+    }
+    assert conf_rej
+
+    // 3. Robin convection exact analytical end temperature
+    let nx = 4u64
+    let ny = 2u64
+    let nz = 2u64
+    let m2 = make_box_tet4_mesh(100.0, 20.0, 20.0, nx, ny, nz)
+    let nx1 = nx + 1u64
+    let ny1 = ny + 1u64
+    let left2: Vec<u64> = Vec.new()
+    let right_tris: Vec<[u64; 3]> = Vec.new()
+    let j = 0u64
+    while j <= ny {
+        let k = 0u64
+        while k <= nz {
+            left2.push((k * ny1 + j) * nx1)
+            k += 1u64
+        }
+        j += 1u64
+    }
+    let rj = 0u64
+    while rj < ny {
+        let rk = 0u64
+        while rk < nz {
+            let a = (rk * ny1 + rj) * nx1 + nx
+            let b = (rk * ny1 + (rj + 1u64)) * nx1 + nx
+            let c = ((rk + 1u64) * ny1 + (rj + 1u64)) * nx1 + nx
+            let d = ((rk + 1u64) * ny1 + rj) * nx1 + nx
+            right_tris.push([a, b, c])
+            right_tris.push([a, c, d])
+            rk += 1u64
+        }
+        rj += 1u64
+    }
+    let dir2: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    dir2.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: left2, temperature_c: 120.0 })
+    let conv2: Vec<cad_core.fem_physics.ThermalConvectionBc> = Vec.new()
+    conv2.push(cad_core.fem_physics.ThermalConvectionBc {
+        surface_tris: right_tris,
+        h_w_m2k: 250.0,
+        t_ambient_c: 20.0,
+    })
+    let res2 = cad_core.fem_physics.solve_steady_state_thermal(
+        cad_core.fem_physics.ThermalAnalysisInput {
+            nodes_mm: m2.nodes,
+            tets: m2.tets,
+            conductivity_w_mk: 50.0,
+            internal_heat_w_m3: 0.0,
+            dirichlet_bcs: dir2,
+            convection_bcs: conv2,
+            heat_flux_bcs: Vec.new(),
+        }
+    )?
+    let expected_t_end = ((50.0 / 0.1) * 120.0 + 250.0 * 20.0) / (50.0 / 0.1 + 250.0)
+    assert (res2.temperatures_c[(0u64 * ny1 + 0u64) * nx1 + nx] - expected_t_end).abs() < 1e-3
+
+    // 4. Parabolic volumetric heat generation peak: T_max = 25 + 1e6 * 0.1^2 / (8 * 40) = 56.25 C
+    let m3 = make_box_tet4_mesh(100.0, 10.0, 10.0, 10u64, 1u64, 1u64)
+    let ends: Vec<u64> = Vec.new()
+    let ei = 0u64
+    while ei < m3.nodes.len() {
+        if m3.nodes[ei][0] < 1e-6 || (m3.nodes[ei][0] - 100.0).abs() < 1e-6 {
+            ends.push(ei)
+        }
+        ei += 1u64
+    }
+    let dir3: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    dir3.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: ends, temperature_c: 25.0 })
+    let res3 = cad_core.fem_physics.solve_steady_state_thermal(
+        cad_core.fem_physics.ThermalAnalysisInput {
+            nodes_mm: m3.nodes,
+            tets: m3.tets,
+            conductivity_w_mk: 40.0,
+            internal_heat_w_m3: 1.0e6,
+            dirichlet_bcs: dir3,
+            convection_bcs: Vec.new(),
+            heat_flux_bcs: Vec.new(),
+        }
+    )?
+    let expected_peak = 25.0 + 1.0e6 * 0.1 * 0.1 / (8.0 * 40.0)
+    assert (res3.max_temp_c - expected_peak).abs() < 0.25
+}
+
+test "linear_buckling_1_over_p_scaling_euler_bound_and_indefinite_bending" {
+    let m = make_box_tet4_mesh(120.0, 10.0, 10.0, 12u64, 2u64, 2u64)
+    let fixed: Vec<u64> = Vec.new()
+    let tip: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < m.nodes.len() {
+        if m.nodes[i][0] < 1e-6 { fixed.push(i) }
+        if (m.nodes[i][0] - 120.0).abs() < 1e-6 { tip.push(i) }
+        i += 1u64
+    }
+    let f_each = -1000.0 / tip.len().to_f64()
+    let f1: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    let f2: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    for nid in tip {
+        f1.push(cad_core.fem_physics.NodalForce { node: nid, force: [f_each, 0.0, 0.0] })
+        f2.push(cad_core.fem_physics.NodalForce { node: nid, force: [2.0 * f_each, 0.0, 0.0] })
+    }
+
+    let r1 = cad_core.fem_physics.solve_linear_buckling(
+        cad_core.fem_physics.BucklingAnalysisInput {
+            nodes_mm: m.nodes.clone(),
+            tets: m.tets.clone(),
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.30,
+            fixed_nodes: fixed.clone(),
+            nodal_forces_n: f1,
+            num_modes: 2u64,
+        }
+    )?
+    let r2 = cad_core.fem_physics.solve_linear_buckling(
+        cad_core.fem_physics.BucklingAnalysisInput {
+            nodes_mm: m.nodes,
+            tets: m.tets,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.30,
+            fixed_nodes: fixed,
+            nodal_forces_n: f2,
+            num_modes: 2u64,
+        }
+    )?
+    // Doubling load P MUST exactly halve critical buckling load factor lambda_cr!
+    assert (r1.critical_load_factor - 2.0 * r2.critical_load_factor).abs() < 1e-5 * r1.critical_load_factor
+    let i_mm4 = 10.0 * 1000.0 / 12.0
+    let p_euler = std.f64.PI * std.f64.PI * 210_000.0 * i_mm4 / (4.0 * 120.0 * 120.0)
+    assert r1.critical_load_factor * 1000.0 > p_euler
+
+    // Indefinite transverse bending stress field -> positive compressive buckling mode still found!
+    let mb = make_box_tet4_mesh(100.0, 20.0, 4.0, 10u64, 2u64, 1u64)
+    let fix_b: Vec<u64> = Vec.new()
+    let tip_b: Vec<u64> = Vec.new()
+    let bi = 0u64
+    while bi < mb.nodes.len() {
+        if mb.nodes[bi][0] < 1e-6 { fix_b.push(bi) }
+        if (mb.nodes[bi][0] - 100.0).abs() < 1e-6 { tip_b.push(bi) }
+        bi += 1u64
+    }
+    let fy = -100.0 / tip_b.len().to_f64()
+    let fb: Vec<cad_core.fem_physics.NodalForce> = Vec.new()
+    for nid in tip_b {
+        fb.push(cad_core.fem_physics.NodalForce { node: nid, force: [0.0, fy, 0.0] })
+    }
+    let rb = cad_core.fem_physics.solve_linear_buckling(
+        cad_core.fem_physics.BucklingAnalysisInput {
+            nodes_mm: mb.nodes,
+            tets: mb.tets,
+            youngs_modulus_mpa: 210_000.0,
+            poissons_ratio: 0.30,
+            fixed_nodes: fix_b,
+            nodal_forces_n: fb,
+            num_modes: 2u64,
+        }
+    )?
+    assert rb.critical_load_factor.is_finite() && rb.critical_load_factor > 0.0
+    assert !rb.modes.is_empty()
+}
+
+test "coupled_thermomechanical_free_expansion_and_uniaxial_restrained_bar" {
+    let m = make_box_tet4_mesh(100.0, 20.0, 20.0, 5u64, 2u64, 2u64)
+    let all_nodes: Vec<u64> = Vec.with_capacity(m.nodes.len())
+    let free_dofs: Vec<cad_core.fem_physics.FixedDof> = Vec.new()
+    let restrained_dofs: Vec<cad_core.fem_physics.FixedDof> = Vec.new()
+    let corner_idx = 0u64
+    let i = 0u64
+    while i < m.nodes.len() {
+        all_nodes.push(i)
+        let p = m.nodes[i]
+        if p[0] < 1e-6 {
+            free_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 0u64 })
+            restrained_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 0u64 })
+        }
+        if (p[0] - 100.0).abs() < 1e-6 {
+            restrained_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 0u64 })
+        }
+        if p[1] < 1e-6 {
+            free_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 1u64 })
+            restrained_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 1u64 })
+        }
+        if p[2] < 1e-6 {
+            free_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 2u64 })
+            restrained_dofs.push(cad_core.fem_physics.FixedDof { node: i, axis: 2u64 })
+        }
+        if (p[0] - 100.0).abs() < 1e-6 && (p[1] - 20.0).abs() < 1e-6 && (p[2] - 20.0).abs() < 1e-6 {
+            corner_idx = i
+        }
+        i += 1u64
+    }
+
+    let alpha = 11.5e-6
+    let e_mpa = 210_000.0
+
+    // 1. Free thermal expansion: dL = alpha*dT*L = 0.115 mm, ZERO stress!
+    let d1: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    d1.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: all_nodes.clone(), temperature_c: 120.0 })
+    let r_free = cad_core.fem_physics.solve_coupled_thermomechanical(
+        cad_core.fem_physics.ThermoMechanicalInput {
+            thermal: cad_core.fem_physics.ThermalAnalysisInput {
+                nodes_mm: m.nodes.clone(),
+                tets: m.tets.clone(),
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: d1,
+                convection_bcs: Vec.new(),
+                heat_flux_bcs: Vec.new(),
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: alpha,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: 0.29,
+            yield_strength_mpa: 650.0,
+            fixed_nodes: Vec.new(),
+            fixed_dofs: free_dofs,
+            nodal_forces_n: Vec.new(),
+        }
+    )?
+    assert (r_free.displacements_mm[corner_idx][0] - 0.115).abs() < 1e-9
+    assert (r_free.displacements_mm[corner_idx][1] - 0.023).abs() < 1e-9
+    assert r_free.max_von_mises_mpa < 1e-6
+
+    // 2. Uniaxially restrained bar: exact sigma_xx = -E * alpha * dT = -241.5 MPa!
+    let d2: Vec<cad_core.fem_physics.ThermalDirichletBc> = Vec.new()
+    d2.push(cad_core.fem_physics.ThermalDirichletBc { node_indices: all_nodes, temperature_c: 120.0 })
+    let r_rest = cad_core.fem_physics.solve_coupled_thermomechanical(
+        cad_core.fem_physics.ThermoMechanicalInput {
+            thermal: cad_core.fem_physics.ThermalAnalysisInput {
+                nodes_mm: m.nodes,
+                tets: m.tets,
+                conductivity_w_mk: 42.0,
+                internal_heat_w_m3: 0.0,
+                dirichlet_bcs: d2,
+                convection_bcs: Vec.new(),
+                heat_flux_bcs: Vec.new(),
+            },
+            ref_temp_c: 20.0,
+            alpha_per_k: alpha,
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: 0.29,
+            yield_strength_mpa: 650.0,
+            fixed_nodes: Vec.new(),
+            fixed_dofs: restrained_dofs,
+            nodal_forces_n: Vec.new(),
+        }
+    )?
+    let expected_sxx = -e_mpa * alpha * 100.0
+    for sig in r_rest.element_stress_voigt_mpa {
+        assert (sig[0] - expected_sxx).abs() < 1e-4
+        assert sig[1].abs() < 1e-4 && sig[2].abs() < 1e-4
+    }
+    assert (r_rest.max_von_mises_mpa - expected_sxx.abs()).abs() < 1e-4
+}
