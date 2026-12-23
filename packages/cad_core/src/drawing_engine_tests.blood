@@ -1,0 +1,49 @@
+namespace cad_core.drawing_engine_tests
+
+test "drawing_hlr_views_hatch_clip_svg_dxf_and_native_pdf" {
+    let cube = cad_core.drawing_engine.DrawingMeshInput {
+        positions: [
+            [0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [60.0, 40.0, 0.0], [0.0, 40.0, 0.0],
+            [0.0, 0.0, 30.0], [60.0, 0.0, 30.0], [60.0, 40.0, 30.0], [0.0, 40.0, 30.0],
+        ]
+        indices: [
+            0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+            4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+            0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+            1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+            2u32, 3u32, 7u32, 2u32, 7u32, 6u32,
+            3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+        ]
+    }
+    let cfg = cad_core.drawing_engine.DrawingGenerateConfig.default("Spannflansch_A3")
+    let drw = cad_core.drawing_engine.generate_drawing_from_mesh(cube, cfg)
+    assert(drw.views.len() == 4u64)
+    assert(!drw.views[0].hlr.visible.is_empty())
+    assert(!drw.views[2].hlr.hatch_lines.is_empty())
+    assert(drw.dimensions.len() == 3u64)
+
+    // Circular detail-view segment clip
+    let clipped = cad_core.drawing_engine.clip_segment_to_circle(
+        cad_core.drawing_engine.Seg2D { x0: -20.0, y0: 0.0, x1: 20.0, y1: 0.0 }, 0.0, 0.0, 10.0
+    )
+    match clipped {
+        Option.Some(s) => { assert(std.f64.abs(s.x0 + 10.0) < 1e-6 && std.f64.abs(s.x1 - 10.0) < 1e-6) }
+        Option.None => { assert(false) }
+    }
+
+    // SVG export
+    let svg = cad_core.drawing_engine.render_drawing_svg(drw)
+    assert(svg.contains("<svg") && svg.contains("Spannflansch_A3") && svg.contains("<line"))
+
+    // Multi-layer DXF export
+    let dxf = cad_core.drawing_engine.export_drawing_dxf(drw)
+    assert(dxf.contains("VISIBLE") && dxf.contains("BORDER") && dxf.contains("EOF"))
+
+    // Native PDF 1.4 binary export
+    let pdf_bytes = cad_core.drawing_engine.export_drawing_pdf(drw)
+    let pb = std.bytes.Bytes.with_capacity(pdf_bytes.len())
+    pb.push_bytes(pdf_bytes)
+    let pdf_txt = pb.into_str_lossy()
+    assert(pdf_txt.starts_with("%PDF-1.4"))
+    assert(pdf_txt.contains("/Type /Catalog") && pdf_txt.contains("xref") && pdf_txt.contains("%%EOF"))
+}
