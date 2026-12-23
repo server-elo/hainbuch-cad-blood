@@ -1,0 +1,46 @@
+namespace cad_core.eval_pipeline_tests
+
+test "eval pipeline incremental rebuild cache tnp and certified failure" {
+    let doc = cad_core.part_doc_full.PartDocumentFull.new("Flange_Eval", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+    let p_top = cad_core.part_doc_full.PlaneRefFull { base: cad_core.part_doc_full.BasePlaneFull.Top, offset_mm: 0.0 }
+    let id_sk = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Sketch1",
+        cad_core.part_doc_full.FeatureKindFull.Sketch { plane: p_top, plane_feature_id: Option<u32>.None, sketch_json: "{}" }
+    )
+    let _id_boss = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "Boss",
+        cad_core.part_doc_full.FeatureKindFull.ExtrudeBoss { sketch_id: id_sk, depth_mm: 20.0, symmetric: false, reverse: false }
+    )
+    let _id_hole = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "CenterBore",
+        cad_core.part_doc_full.FeatureKindFull.HoleWizard {
+            plane: p_top, x_mm: 0.0, y_mm: 0.0, diameter_mm: 20.0, depth_mm: 20.0,
+            through_all: true, counterbore_dia_mm: 0.0, counterbore_depth_mm: 0.0,
+            thread_designation: Option<str>.None, countersink_dia_mm: 0.0, countersink_angle_deg: 90.0, modeled_thread_3d: false,
+        }
+    )
+    let _id_fil = cad_core.part_doc_full.PartDocumentFull.push_feature(
+        mut doc, "EdgeFillet",
+        cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids: [1u32], radius_mm: 3.0, radius_end_mm: Option<f64>.None }
+    )
+
+    let cache = cad_core.eval_pipeline.RebuildCache.new()
+    // 1st rebuild: cold cache
+    let out1 = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    assert(out1.solid_state.has_solid)
+    assert(out1.diagnostics.len() == 0u64)
+    assert(out1.evaluated_features == 4u64 && out1.reused_features == 0u64)
+    assert(out1.mass_grams > 500.0)
+
+    // 2nd rebuild: 100% cache hit!
+    let out2 = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    assert(out2.reused_features == 4u64 && out2.evaluated_features == 0u64)
+    assert(std.f64.abs(out2.solid_state.volume_mm3 - out1.solid_state.volume_mm3) < 1e-6)
+
+    // Modify last feature to oversized fillet (radius=15mm > 0.45*20mm=9mm) -> first 3 features cached, 4th emits certified GeometryFailureReport!
+    doc.features[3u64].kind = cad_core.part_doc_full.FeatureKindFull.Fillet { edge_ids: [1u32], radius_mm: 15.0, radius_end_mm: Option<f64>.None }
+    let out3 = cad_core.eval_pipeline.evaluate_part_document_incremental(mut doc, mut cache)
+    assert(out3.reused_features == 3u64 && out3.evaluated_features == 1u64)
+    assert(out3.diagnostics.len() == 1u64)
+    assert(out3.diagnostics[0u64].failure_report.is_some())
+}

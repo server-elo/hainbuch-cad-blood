@@ -1,0 +1,10 @@
+Package {
+    name: "cad_web"
+    version: "2.0.0"
+    entry: "cad_web.server.main"
+    deps: [
+        Dep { name: "cad_core" }
+        Dep { name: "cad_sketch" }
+        Dep { name: "cad_mcp" }
+    ]
+}

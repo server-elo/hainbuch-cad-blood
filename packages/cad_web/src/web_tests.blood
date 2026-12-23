@@ -1,0 +1,56 @@
+namespace cad_web.web_tests
+
+test "cad_web security hardening and all HTTP workbench routes" {
+    // 1. Security policy tests
+    let sec_remote_no_tok = cad_web.security.WebSecurityConfig {
+        bind_loopback_only: false, auth_token: Option<str>.None, max_body_bytes: 1024u64,
+    }
+    assert(cad_web.security.validate_bind_policy(sec_remote_no_tok).is_some())
+    let sec_remote_ok = cad_web.security.WebSecurityConfig {
+        bind_loopback_only: false, auth_token: Option.Some("super-secret-hainbuch-token-2026"), max_body_bytes: 1024u64,
+    }
+    assert(cad_web.security.validate_bind_policy(sec_remote_ok).is_none())
+    assert(cad_web.security.constant_time_eq("abc123", "abc123"))
+    assert(!cad_web.security.constant_time_eq("abc123", "abc124"))
+    assert(!cad_web.security.is_safe_http_path("/api/../etc/passwd"))
+    assert(cad_web.security.is_safe_http_path("/api/mcp"))
+
+    // 2. HTTP Workbench & Live API Routes
+    let sess = cad_mcp.server.McpSession.new()
+    let sec = cad_web.security.WebSecurityConfig.default()
+
+    let r_home = cad_web.server.handle_http_request(mut sess, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_home.status_code == 200u32 && r_home.content_type.contains("text/html"))
+
+    let r_health = cad_web.server.handle_http_request(mut sess, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_health.status_code == 200u32)
+
+    let r_png = cad_web.server.handle_http_request(mut sess, "GET /api/render.png HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_png.status_code == 200u32 && r_png.content_type == "image/png")
+    assert(r_png.body_bytes.len() > 256u64 && r_png.body_bytes[0u64] == 137u8 && r_png.body_bytes[1u64] == 80u8)
+
+    let r_svg = cad_web.server.handle_http_request(mut sess, "GET /api/drawing.svg HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_svg.status_code == 200u32 && r_svg.content_type.contains("image/svg+xml"))
+    let svg_wire = cad_web.server.format_http_response(r_svg)
+    assert(svg_wire.len() > 500u64)
+
+    let mcp_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_iso286_fit\",\"arguments\":{\"nominal_mm\":50.0,\"hole\":\"H7\",\"shaft\":\"g6\"}}}"
+    let r_mcp = cad_web.server.handle_http_request(
+        mut sess,
+        "POST /api/mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n${mcp_body}",
+        sec,
+    )
+    assert(r_mcp.status_code == 200u32)
+
+    // 3. Path traversal & auth rejection
+    let r_trav = cad_web.server.handle_http_request(mut sess, "GET /api/../secret HTTP/1.1\r\nHost: localhost\r\n\r\n", sec)
+    assert(r_trav.status_code == 400u32)
+    let r_unauth = cad_web.server.handle_http_request(mut sess, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n", sec_remote_ok)
+    assert(r_unauth.status_code == 401u32)
+    let r_auth = cad_web.server.handle_http_request(
+        mut sess,
+        "GET /api/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-hainbuch-token-2026\r\n\r\n",
+        sec_remote_ok,
+    )
+    assert(r_auth.status_code == 200u32)
+}
