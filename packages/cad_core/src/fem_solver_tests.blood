@@ -1,0 +1,120 @@
+namespace cad_core.fem_solver_tests
+
+fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "fem_uniaxial_bar_exact_tet4_tet10_hex8_and_equilibrium" {
+    // Uniaxial steel bar: L = 100 mm (X), 20 x 20 mm cross-section (A = 400 mm^2), F = 40,000 N along +X
+    // Exact axial stress = F/A = 100 MPa; exact elongation = F*L / (E*A) = 40000*100 / (210000*400) = 0.047619 mm
+    let cfg = cad_core.fem_solver.FemConfig.default()
+    cfg.fixed_side = cad_core.fem_solver.BoundarySide.LeftX
+    cfg.load_side = cad_core.fem_solver.BoundarySide.RightX
+    cfg.force_n = [40000.0, 0.0, 0.0]
+    cfg.material = cad_core.materials.MaterialKind.AlloySteel42CrMo4
+
+    let ctx = cad_core.job.JobContext.new()
+    let m4 = cad_core.fem_solver.generate_box_tet4_mesh([0.0, 0.0, 0.0], [100.0, 20.0, 20.0], 4u64, 2u64, 2u64)
+    let r4 = cad_core.fem_solver.solve_tet4_structural(m4, cfg, ctx)
+    assert(r4.status == cad_core.fem_solver.FemStatus.Valid && r4.converged)
+    assert(r4.equilibrium_error_rel < 1e-6)
+    assert(r4.moment_equilibrium_error_rel < 1e-5)
+    assert(r4.max_displacement_mm > 0.040 && r4.max_displacement_mm < 0.055)
+    assert(r4.strain_energy_mj > 800.0 && r4.strain_energy_mj < 1100.0)
+    assert(r4.quality.is_some())
+
+    // Promote to quadratic Tet10 and verify even closer convergence & 6-DOF equilibrium
+    let m4_c = cad_core.fem_solver.generate_box_tet4_mesh([0.0, 0.0, 0.0], [100.0, 20.0, 20.0], 2u64, 1u64, 1u64)
+    let m10 = cad_core.fem_solver.promote_tet4_to_tet10(m4_c)
+    let r10 = cad_core.fem_solver.solve_tet10_structural(m10, cfg, ctx)
+    assert(r10.status == cad_core.fem_solver.FemStatus.Valid && r10.converged)
+    assert(r10.equilibrium_error_rel < 1e-6)
+    assert(r10.moment_equilibrium_error_rel < 1e-5)
+    assert(r10.max_displacement_mm > 0.042 && r10.max_displacement_mm < 0.054)
+
+    // Hex8 structural solver
+    let m_hex = cad_core.fem_solver.generate_box_hex8_mesh([0.0, 0.0, 0.0], [100.0, 20.0, 20.0], 4u64, 2u64, 2u64)
+    let rh = cad_core.fem_solver.solve_hex8_structural(m_hex, cfg, ctx)
+    assert(rh.status == cad_core.fem_solver.FemStatus.Valid && rh.converged)
+    assert(rh.equilibrium_error_rel < 1e-6)
+    assert(rh.max_displacement_mm > 0.042 && rh.max_displacement_mm < 0.054)
+
+    let _ = cad_core.job.JobContext.close(move ctx)
+}
+
+test "fem_cantilever_tet10_beats_tet4_shear_locking_and_modal_frequencies" {
+    // Cantilever beam: L = 120 mm (X), b = 12 mm (Z), h = 12 mm (Y)
+    // E = 210,000 MPa, I = b*h^3/12 = 1728 mm^4, F = -100 N along -Y
+    // Euler-Bernoulli tip deflection = F*L^3 / (3*E*I) = 100 * 1.728e6 / (3 * 210000 * 1728) = 0.15873 mm
+    // First cantilever bending natural frequency:
+    //   f1 = (1.8751^2 / (2*pi*L^2)) * sqrt(E*I / (rho*A))
+    //   rho = 7.85e-9 tonne/mm^3, A = 144 mm^2 -> E*I/(rho*A) = 3.2108e14 -> sqrt = 1.7919e7
+    //   f1 = (3.516 / (6.28318 * 14400)) * 1.7919e7 = 696.3 Hz
+    let cfg = cad_core.fem_solver.FemConfig.default()
+    cfg.fixed_side = cad_core.fem_solver.BoundarySide.LeftX
+    cfg.load_side = cad_core.fem_solver.BoundarySide.RightX
+    cfg.force_n = [0.0, -100.0, 0.0]
+    cfg.material = cad_core.materials.MaterialKind.AlloySteel42CrMo4
+
+    let ctx = cad_core.job.JobContext.new()
+    let m4 = cad_core.fem_solver.generate_box_tet4_mesh([0.0, 0.0, 0.0], [120.0, 12.0, 12.0], 5u64, 1u64, 1u64)
+    let r4 = cad_core.fem_solver.solve_tet4_structural(m4, cfg, ctx)
+    let m10 = cad_core.fem_solver.promote_tet4_to_tet10(m4)
+    let r10 = cad_core.fem_solver.solve_tet10_structural(m10, cfg, ctx)
+
+    assert(r4.status == cad_core.fem_solver.FemStatus.Valid)
+    assert(r10.status == cad_core.fem_solver.FemStatus.Valid)
+    // Tet10 eliminates Tet4 shear locking: much closer to 0.15873 mm Euler-Bernoulli!
+    assert(r10.max_displacement_mm > r4.max_displacement_mm)
+    assert(r10.max_displacement_mm > 0.135 && r10.max_displacement_mm < 0.185)
+    assert(r10.moment_equilibrium_error_rel < 1e-5)
+
+    // Modal natural frequency check: quadratic Tet10 HRZ hits analytical ~696.3 Hz Euler-Bernoulli tightly!
+    let mres10 = cad_core.fem_modal.run_modal_tet10(m10, cfg, 3u64, ctx)
+    assert(mres10.status == cad_core.fem_solver.FemStatus.Valid)
+    assert(mres10.modes.len() == 3u64)
+    assert(mres10.modes[0].frequency_hz > 640.0 && mres10.modes[0].frequency_hz < 760.0)
+    assert(approx(mres10.modes[0].frequency_hz, mres10.modes[1].frequency_hz, 25.0))
+    assert(mres10.modes[2].frequency_hz > mres10.modes[1].frequency_hz)
+
+    // Refined Hex8 modal solver (12x2x2 eliminates aspect-ratio locking)
+    let mh = cad_core.fem_solver.generate_box_hex8_mesh([0.0, 0.0, 0.0], [120.0, 12.0, 12.0], 12u64, 2u64, 2u64)
+    let mres = cad_core.fem_modal.run_modal_hex8(mh, cfg, 3u64, ctx)
+    assert(mres.status == cad_core.fem_solver.FemStatus.Valid)
+    assert(mres.modes.len() == 3u64)
+    assert(mres.modes[0].frequency_hz > 600.0 && mres.modes[0].frequency_hz < 900.0)
+    assert(approx(mres.modes[0].frequency_hz, mres.modes[1].frequency_hz, 5.0))
+    assert(mres.modes[2].frequency_hz > mres.modes[1].frequency_hz)
+
+    let _ = cad_core.job.JobContext.close(move ctx)
+}
+
+test "fem_gmsh_msh2_parser_geo_and_adaptive_gci_study" {
+    let geo = cad_core.fem_solver.build_gmsh_healing_geo("/tmp/part.step", 4.0, cad_core.fem_solver.GmshStrategy.Stage3DelaunayFine)
+    assert(geo.contains("SetFactory(\"OpenCASCADE\")") && geo.contains("Mesh.Algorithm3D = 1"))
+
+    let msh = "$$MeshFormat\n2.2 0 8\n$$EndMeshFormat\n$$Nodes\n4\n1 0 0 0\n2 10 0 0\n3 0 10 0\n4 0 0 10\n$$EndNodes\n$$Elements\n1\n1 4 2 0 1 1 2 3 4\n$$EndElements\n"
+    assert(cad_core.fem_solver.msh2_has_volume_elements(msh, 4u64))
+    let parsed = cad_core.fem_solver.parse_msh2_tet4(msh)
+    assert(parsed.node_coords.len() == 4u64 && parsed.tets.len() == 1u64)
+
+    let dims = cad_core.fem_solver.compute_adaptive_hex8_grid([120.0, 12.0, 12.0], 8u64)
+    assert(dims[1] >= 5u64 && dims[2] >= 5u64 && dims[0] > dims[1])
+
+    // 3-grid adaptive convergence on Hex8 uniaxial bar
+    let cfg = cad_core.fem_solver.FemConfig.default()
+    cfg.fixed_side = cad_core.fem_solver.BoundarySide.LeftX
+    cfg.load_side = cad_core.fem_solver.BoundarySide.RightX
+    cfg.force_n = [10000.0, 0.0, 0.0]
+    cfg.mesher = cad_core.fem_gci.FemMesherKind.VoxelHex8
+    let ctx = cad_core.job.JobContext.new()
+    let grids: Vec<[u64; 3]> = [[2u64, 1u64, 1u64], [3u64, 2u64, 2u64], [4u64, 2u64, 2u64]]
+    let rep = cad_core.fem_solver.run_box_adaptive_convergence(
+        [0.0, 0.0, 0.0], [80.0, 20.0, 20.0], cfg, grids,
+        cad_core.fem_gci.AdaptiveConvergenceConfig.default(), ctx
+    )
+    assert(rep.steps.len() == 3u64)
+    assert(rep.final_result.status == cad_core.fem_solver.FemStatus.Valid)
+    assert(rep.gci.is_some())
+    let _ = cad_core.job.JobContext.close(move ctx)
+}

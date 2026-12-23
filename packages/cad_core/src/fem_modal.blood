@@ -1,0 +1,801 @@
+namespace cad_core.fem_modal
+
+// ============================================================================
+// 3D Linear Elastic Modal / Natural Frequency Analysis (`K u = omega^2 M u`)
+// Cyclic Jacobi Rayleigh-Ritz Eigensolver + Shift-Invert Subspace Iteration
+// with Cached Sparse LDL^T Factorization + Iterative Refinement / PCG Fallback
+// (1:1 Pure-Blood Port of crates/hainbuch-core/src/fem.rs lines 6274..7910)
+// ============================================================================
+
+const TAU: f64 = 6.28318530717958647692
+
+@derive(std.Json)
+pub struct ModalModeResult {
+    pub mode_index: u64,
+    pub frequency_hz: f64,
+    pub omega_rad_s: f64,
+    pub node_amplitudes: Vec<f64>,
+}
+
+@derive(std.Json)
+pub struct ModalAnalysisResult {
+    pub status: cad_core.fem_solver.FemStatus,
+    pub mesher_used: str,
+    pub num_elements: u64,
+    pub num_nodes: u64,
+    pub modes: Vec<ModalModeResult>,
+    pub warnings: Vec<str>,
+}
+
+pub struct ModalAssembly {
+    pub mesher_used: str,
+    pub num_elements: u64,
+    pub node_coords: Vec<[f64; 3]>,
+    pub csr_cols: Vec<Vec<cad_core.fem_solver.CsrEntry>>,
+    pub inv_diag: Vec<f64>,
+    pub mass_diag: Vec<f64>,
+    pub free_dofs: Vec<u64>,
+    pub warnings: Vec<str>,
+}
+
+pub struct SymmetricEigenResult {
+    pub eigenvalues_asc: Vec<f64>,
+    pub eigenvectors_cols: Vec<Vec<f64>>,
+}
+
+/// Cyclic Jacobi symmetric eigenvalue solver for small dense `q x q` Rayleigh-Ritz matrices.
+/// Returns `(eigenvalues_asc, eigenvectors_cols)` sorted ascending.
+pub fn jacobi_symmetric_eigen(a_in: [Vec<f64>]) -> SymmetricEigenResult {
+    let q = a_in.len()
+    if q == 0u64 {
+        return SymmetricEigenResult { eigenvalues_asc: [], eigenvectors_cols: [] }
+    }
+    let a = Vec.with_capacity<Vec<f64>>(q)
+    let z = Vec.with_capacity<Vec<f64>>(q)
+    for i in 0..q {
+        let row = Vec.with_capacity<f64>(q)
+        let zrow = Vec.with_capacity<f64>(q)
+        for j in 0..q {
+            row.push(0.5 * (a_in[i][j] + a_in[j][i]))
+            zrow.push(if i == j { 1.0 } else { 0.0 })
+        }
+        a.push(row)
+        z.push(zrow)
+    }
+
+    for _sweep in 0..60 {
+        let max_off = 0.0
+        let max_diag = 1e-30
+        for i in 0..q {
+            let d = std.f64.abs(a[i][i])
+            if d > max_diag { max_diag = d }
+        }
+        for p in 0..q {
+            let r = p + 1u64
+            while r < q {
+                let apq = a[p][r]
+                if std.f64.abs(apq) > 1e-15 * max_diag {
+                    if std.f64.abs(apq) > max_off { max_off = std.f64.abs(apq) }
+                    let tau = (a[r][r] - a[p][p]) / (2.0 * apq)
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+                    } else {
+                        -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+                    }
+                    let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+                    let s = t * c
+                    let app = a[p][p]
+                    let arr = a[r][r]
+                    a[p][p] = app - t * apq
+                    a[r][r] = arr + t * apq
+                    a[p][r] = 0.0
+                    a[r][p] = 0.0
+
+                    for k in 0..q {
+                        if k == p || k == r { continue }
+                        let akp = a[k][p]
+                        let akr = a[k][r]
+                        let nkp = c * akp - s * akr
+                        let nkr = s * akp + c * akr
+                        a[k][p] = nkp
+                        a[p][k] = nkp
+                        a[k][r] = nkr
+                        a[r][k] = nkr
+                    }
+                    for k in 0..q {
+                        let zkp = z[k][p]
+                        let zkr = z[k][r]
+                        z[k][p] = c * zkp - s * zkr
+                        z[k][r] = s * zkp + c * zkr
+                    }
+                }
+                r = r + 1u64
+            }
+        }
+        if max_off <= 1e-13 * max_diag { break }
+    }
+
+    // Insertion sort indices by ascending diagonal eigenvalue
+    let order = Vec.with_capacity<u64>(q)
+    for i in 0..q { order.push(i) }
+    for i in 1..q {
+        let key_idx = order[i]
+        let key_val = a[key_idx][key_idx]
+        let j = i
+        while j > 0u64 && a[order[j - 1u64]][order[j - 1u64]] > key_val {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key_idx
+    }
+
+    let vals = Vec.with_capacity<f64>(q)
+    let vecs = Vec.with_capacity<Vec<f64>>(q)
+    for oi in 0..q {
+        let col = order[oi]
+        vals.push(a[col][col])
+        let ev = Vec.with_capacity<f64>(q)
+        for row in 0..q { ev.push(z[row][col]) }
+        vecs.push(ev)
+    }
+    SymmetricEigenResult { eigenvalues_asc: vals, eigenvectors_cols: vecs }
+}
+
+fn finalize_modal_csr(
+    ndof: u64,
+    rows: [Map<u64, f64>],
+    row_cols: [Vec<u64>],
+    fixed_dof: [bool],
+    mut mass_diag: Vec<f64>,
+) -> (Vec<Vec<cad_core.fem_solver.CsrEntry>>, Vec<f64>, Vec<u64>) {
+    let elim = Vec.with_capacity<bool>(ndof)
+    for i in 0..ndof {
+        let diag = match rows[i].lookup(i) {
+            Option.Some(v) => v,
+            Option.None => 0.0,
+        }
+        if fixed_dof[i] || row_cols[i].is_empty()
+            || !std.f64.is_finite(mass_diag[i]) || mass_diag[i] <= 1e-24
+            || !std.f64.is_finite(diag) || diag <= 0.0
+        {
+            elim.push(true)
+            mass_diag[i] = 0.0
+        } else {
+            elim.push(false)
+        }
+    }
+    let csr = Vec.with_capacity<Vec<cad_core.fem_solver.CsrEntry>>(ndof)
+    let inv_diag = Vec.with_capacity<f64>(ndof)
+    let free_dofs = Vec.new<u64>()
+    for i in 0..ndof {
+        if elim[i] {
+            csr.push([cad_core.fem_solver.CsrEntry { col: i, val: 1.0 }])
+            inv_diag.push(1.0)
+        } else {
+            let diag = match rows[i].lookup(i) {
+                Option.Some(v) => v,
+                Option.None => 1.0,
+            }
+            inv_diag.push(1.0 / diag)
+            let entries = Vec.with_capacity<cad_core.fem_solver.CsrEntry>(row_cols[i].len())
+            for k in 0..row_cols[i].len() {
+                let c = row_cols[i][k]
+                if !elim[c] {
+                    match rows[i].lookup(c) {
+                        Option.Some(v) => { entries.push(cad_core.fem_solver.CsrEntry { col: c, val: v }) }
+                        Option.None => ()
+                    }
+                }
+            }
+            csr.push(entries)
+            free_dofs.push(i)
+        }
+    }
+    (csr, inv_diag, free_dofs)
+}
+
+fn fail_modal(status: cad_core.fem_solver.FemStatus, mesher_used: str, warnings_in: [str], msg: str) -> ModalAnalysisResult {
+    let warnings = Vec.with_capacity<str>(warnings_in.len() + 1u64)
+    for i in 0..warnings_in.len() { warnings.push(warnings_in[i].clone()) }
+    warnings.push(msg.clone())
+    ModalAnalysisResult { status, mesher_used: mesher_used.clone(), num_elements: 0u64, num_nodes: 0u64, modes: [], warnings }
+}
+
+fn m_dot_vec(a: [f64], b: [f64], mass_diag: [f64], free_dofs: [u64]) -> f64 {
+    let s = 0.0
+    for k in 0..free_dofs.len() {
+        let i = free_dofs[k]
+        s = s + a[i] * mass_diag[i] * b[i]
+    }
+    s
+}
+
+/// Two-pass Modified Gram-Schmidt in the M-inner product (`V^T M V = I`).
+fn m_orthonormalize(vecs_in: [Vec<f64>], mass_diag: [f64], free_dofs: [u64]) -> Vec<Vec<f64>> {
+    let basis = Vec.with_capacity<Vec<f64>>(vecs_in.len())
+    for vi in 0..vecs_in.len() {
+        let v = vecs_in[vi].clone()
+        for _pass in 0..2 {
+            for bi in 0..basis.len() {
+                let proj = m_dot_vec(v, basis[bi], mass_diag, free_dofs)
+                if std.f64.is_finite(proj) && proj != 0.0 {
+                    for k in 0..free_dofs.len() {
+                        let i = free_dofs[k]
+                        v[i] = v[i] - proj * basis[bi][i]
+                    }
+                }
+            }
+        }
+        let nrm = std.f64.sqrt(m_dot_vec(v, v, mass_diag, free_dofs))
+        if std.f64.is_finite(nrm) && nrm > 1e-24 {
+            let inv = 1.0 / nrm
+            for k in 0..free_dofs.len() {
+                let i = free_dofs[k]
+                v[i] = v[i] * inv
+            }
+            basis.push(v)
+        }
+    }
+    basis
+}
+
+/// Runs Shift-Invert Subspace Iteration with cached Sparse LDL^T (+ iterative refinement) or
+/// PCG solves and Rayleigh-Ritz cyclic Jacobi projection to extract the lowest `num_modes` modes.
+pub fn solve_modal_subspace(
+    asm: ModalAssembly,
+    num_modes: u64,
+    ctx: cad_core.job.JobContext,
+) -> ModalAnalysisResult {
+    let k_req = std.num.clamp(num_modes, 1u64, 6u64)
+    let warnings = asm.warnings.clone()
+    let num_nodes = asm.node_coords.len()
+    let ndof = num_nodes * 3u64
+    let n_free = asm.free_dofs.len()
+    if n_free == 0u64 {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidInsufficientSupports, asm.mesher_used, warnings, "Keine freien Freiheitsgrade fuer Modalanalyse.")
+    }
+
+    let est_bytes = cad_core.fem_gci.estimate_actual_fem_solver_bytes(ndof, asm.num_elements, 8u64)
+    let berr = try {
+        cad_core.job.JobContext.check_mesh_budget(ctx, ndof, est_bytes)?
+        Option<str>.None
+    } catch {
+        e => Option.Some(cad_core.job.JobError.message_de(e))
+    }
+    match berr {
+        Option.Some(m) => { return fail_modal(cad_core.fem_solver.FemStatus.ResourceBudgetExceeded, asm.mesher_used, warnings, m) }
+        Option.None => ()
+    }
+
+    let k = std.num.min(k_req, n_free)
+    let q = std.num.min(std.num.min(k + 6u64, 2u64 * k + 4u64), n_free)
+
+    // Pre-factorize K via Sparse LDL^T once for fast shift-invert solves (ndof <= 3600)
+    let has_ldlt = false
+    let k_csc_opt: Option<cad_core.fem_direct.SparseSymCsc> = Option.None
+    let factor_opt: Option<cad_core.fem_direct.SparseLdltFactor> = Option.None
+    if ndof <= 3600u64 {
+        let triplets = Vec.with_capacity<cad_core.fem_direct.SparseTriplet>(ndof * 16u64)
+        for r in 0..ndof {
+            for j in 0..asm.csr_cols[r].len() {
+                let e = asm.csr_cols[r][j]
+                if r <= e.col && e.val != 0.0 {
+                    triplets.push(cad_core.fem_direct.SparseTriplet { row: r, col: e.col, val: e.val })
+                }
+            }
+        }
+        let built = try {
+            let kc = cad_core.fem_direct.SparseSymCsc.try_from_triplets(ndof, triplets)?
+            let fac = cad_core.fem_direct.SparseLdltFactor.factorize(kc)?
+            if cad_core.fem_direct.SparseLdltFactor.is_spd(fac) {
+                k_csc_opt = Option.Some(kc)
+                factor_opt = Option.Some(fac)
+                true
+            } else {
+                false
+            }
+        } catch {
+            cad_core.fem_direct.FemDirectError { .. } => false
+        }
+        has_ldlt = built
+    }
+
+    // Deterministic initial subspace spanning translation/bending/torsion across all 3 axes
+    let bmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let bmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    for nid in 0..num_nodes {
+        let p = asm.node_coords[nid]
+        for c in 0..3 {
+            bmin[c] = std.num.min(bmin[c], p[c])
+            bmax[c] = std.num.max(bmax[c], p[c])
+        }
+    }
+    let mid: [f64; 3] = [0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])]
+    let inv_span: [f64; 3] = [
+        1.0 / std.num.max(std.f64.abs(bmax[0] - bmin[0]), 1.0),
+        1.0 / std.num.max(std.f64.abs(bmax[1] - bmin[1]), 1.0),
+        1.0 / std.num.max(std.f64.abs(bmax[2] - bmin[2]), 1.0),
+    ]
+
+    let init_vecs = Vec.with_capacity<Vec<f64>>(q)
+    for j in 0..q {
+        let v = Vec.with_capacity<f64>(ndof)
+        for _ in 0..ndof { v.push(0.0) }
+        for fi in 0..n_free {
+            let dof = asm.free_dofs[fi]
+            let nid = dof / 3u64
+            let comp = dof % 3u64
+            let p = asm.node_coords[nid]
+            let sx = (p[0] - mid[0]) * inv_span[0]
+            let sy = (p[1] - mid[1]) * inv_span[1]
+            let sz = (p[2] - mid[2]) * inv_span[2]
+            // Deterministic overflow-free LCG perturbation avoiding accidental symmetry orthogonality
+            let h_u = ((dof % 1048576u64) * 2654435761u64 + (j + 1u64) * 40503u64) % 2147483647u64
+            let h = h_u.to_f64() / 2147483647.0 - 0.5
+            let jm = j % 9u64
+            let smooth = if jm == 0u64 {
+                if comp == 1u64 { 1.0 + sx } else { 0.05 * h }
+            } else if jm == 1u64 {
+                if comp == 2u64 { 1.0 + sx } else { 0.05 * h }
+            } else if jm == 2u64 {
+                if comp == 0u64 { 1.0 + sy + sz } else { 0.05 * h }
+            } else if jm == 3u64 {
+                if comp == 1u64 { sx * sx + 0.3 * sz } else if comp == 2u64 { -sy } else { 0.05 * h }
+            } else if jm == 4u64 {
+                if comp == 2u64 { sx * sx - 0.3 * sy } else if comp == 1u64 { sz } else { 0.05 * h }
+            } else if jm == 5u64 {
+                if comp == 0u64 { sx + sy * sz } else { 0.1 * h }
+            } else if jm == 6u64 {
+                if comp == 1u64 { std.f64.sin(3.0 * sx) } else { 0.05 * h }
+            } else if jm == 7u64 {
+                if comp == 2u64 { std.f64.cos(3.0 * sx) } else { 0.05 * h }
+            } else {
+                (sx + 2.0 * sy - sz) + 0.25 * h
+            }
+            v[dof] = smooth + 1e-2 * h
+        }
+        init_vecs.push(v)
+    }
+    let subspace = m_orthonormalize(init_vecs, asm.mass_diag, asm.free_dofs)
+    if subspace.len() < k {
+        return fail_modal(cad_core.fem_solver.FemStatus.NotConverged, asm.mesher_used, warnings, "Startunterraum zu klein.")
+    }
+
+    let max_pcg_iters = std.num.clamp(ndof * 3u64, 4000u64, 15000u64)
+    let prev_lambdas = Vec.with_capacity<f64>(k)
+    for _ in 0..k { prev_lambdas.push(1e300) }
+    let final_lambdas = Vec.new<f64>()
+
+    let converged = for iter in 0..32 {
+        let chk = try {
+            cad_core.job.JobContext.check(ctx)?
+            Option<str>.None
+        } catch {
+            e => Option.Some(cad_core.job.JobError.message_de(e))
+        }
+        match chk {
+            Option.Some(m) => { return fail_modal(cad_core.fem_solver.FemStatus.Cancelled, asm.mesher_used, warnings, m) }
+            Option.None => ()
+        }
+
+        let cur_q = subspace.len()
+        let y_raw = Vec.with_capacity<Vec<f64>>(cur_q)
+        for si in 0..cur_q {
+            let rhs = Vec.with_capacity<f64>(ndof)
+            for _ in 0..ndof { rhs.push(0.0) }
+            for fi in 0..n_free {
+                let i = asm.free_dofs[fi]
+                rhs[i] = asm.mass_diag[i] * subspace[si][i]
+            }
+            let y_sol: Vec<f64> = if has_ldlt {
+                match (k_csc_opt, factor_opt) {
+                    (Option.Some(kc), Option.Some(fac)) => {
+                        let sol = cad_core.fem_direct.SparseLdltFactor.solve(fac, rhs)
+                        let ku = cad_core.fem_direct.SparseSymCsc.matvec(kc, sol)
+                        let r1 = Vec.with_capacity<f64>(ndof)
+                        for i in 0..ndof { r1.push(rhs[i] - ku[i]) }
+                        let d1 = cad_core.fem_direct.SparseLdltFactor.solve(fac, r1)
+                        for i in 0..ndof { sol[i] = sol[i] + d1[i] }
+                        sol
+                    }
+                    _ => []
+                }
+            } else {
+                try {
+                    let pr = cad_core.fem_solver.solve_pcg_linear_ctx(asm.csr_cols, asm.inv_diag, rhs, 1e-8, max_pcg_iters, ctx)?
+                    pr.u
+                } catch {
+                    cad_core.fem_solver.PcgError.Cancelled { error } => {
+                        return fail_modal(cad_core.fem_solver.FemStatus.Cancelled, asm.mesher_used, warnings, cad_core.job.JobError.message_de(error))
+                    }
+                    cad_core.fem_solver.PcgError.NotConverged { .. } => {
+                        return fail_modal(cad_core.fem_solver.FemStatus.NotConverged, asm.mesher_used, warnings, "PCG in Modalanalyse fehlgeschlagen.")
+                    }
+                }
+            }
+            y_raw.push(y_sol)
+        }
+
+        let y_vecs = m_orthonormalize(y_raw, asm.mass_diag, asm.free_dofs)
+        let rq = y_vecs.len()
+        if rq < k {
+            return fail_modal(cad_core.fem_solver.FemStatus.NotConverged, asm.mesher_used, warnings, "Unterraum-Rangverlust in Modalanalyse.")
+        }
+
+        // Rayleigh-Ritz projection K_proj = Q^T * K * Q
+        let kq_vecs = Vec.with_capacity<Vec<f64>>(rq)
+        for a in 0..rq {
+            let kq = Vec.with_capacity<f64>(ndof)
+            for _ in 0..ndof { kq.push(0.0) }
+            for fi in 0..n_free {
+                let i = asm.free_dofs[fi]
+                let sum = 0.0
+                for j in 0..asm.csr_cols[i].len() {
+                    let e = asm.csr_cols[i][j]
+                    sum = sum + e.val * y_vecs[a][e.col]
+                }
+                kq[i] = sum
+            }
+            kq_vecs.push(kq)
+        }
+        let k_proj = Vec.with_capacity<Vec<f64>>(rq)
+        for _ in 0..rq {
+            let row = Vec.with_capacity<f64>(rq)
+            for _ in 0..rq { row.push(0.0) }
+            k_proj.push(row)
+        }
+        for a in 0..rq {
+            for b in a..rq {
+                let s = 0.0
+                for fi in 0..n_free {
+                    let i = asm.free_dofs[fi]
+                    s = s + y_vecs[a][i] * kq_vecs[b][i]
+                }
+                k_proj[a][b] = s
+                k_proj[b][a] = s
+            }
+        }
+
+        let eig = jacobi_symmetric_eigen(k_proj)
+        let next_sub = Vec.with_capacity<Vec<f64>>(rq)
+        for ci in 0..eig.eigenvectors_cols.len() {
+            let col = eig.eigenvectors_cols[ci]
+            let v = Vec.with_capacity<f64>(ndof)
+            for _ in 0..ndof { v.push(0.0) }
+            for a in 0..rq {
+                let coef = col[a]
+                if std.f64.abs(coef) < 1e-16 { continue }
+                for fi in 0..n_free {
+                    let i = asm.free_dofs[fi]
+                    v[i] = v[i] + coef * y_vecs[a][i]
+                }
+            }
+            next_sub.push(v)
+        }
+        subspace = next_sub
+
+        let max_rel: f64 = 0.0
+        let all_pos = true
+        for j in 0..k {
+            let lam = eig.eigenvalues_asc[j]
+            if !std.f64.is_finite(lam) || lam <= 0.0 {
+                all_pos = false
+                max_rel = 1e300
+            } else {
+                let prev = prev_lambdas[j]
+                if prev < 1e299 && prev > 0.0 {
+                    let rel = std.f64.abs(lam - prev) / std.num.max(lam, 1e-12)
+                    if rel > max_rel { max_rel = rel }
+                } else {
+                    max_rel = 1e300
+                }
+                prev_lambdas[j] = lam
+            }
+        }
+        final_lambdas = eig.eigenvalues_asc
+        if all_pos && iter >= 2u64 && max_rel < 1e-4 {
+            break true
+        }
+    } else { false }
+
+    if !converged {
+        return fail_modal(cad_core.fem_solver.FemStatus.NotConverged, asm.mesher_used, warnings, "Subspace-Iteration nicht konvergiert.")
+    }
+
+    let modes = Vec.with_capacity<ModalModeResult>(k)
+    for j in 0..k {
+        let lam = final_lambdas[j]
+        if !std.f64.is_finite(lam) || lam <= 1e-12 {
+            return fail_modal(cad_core.fem_solver.FemStatus.InvalidInsufficientSupports, asm.mesher_used, warnings, "Starrkoerpermodus oder ungueltiger Eigenwert erkannt.")
+        }
+        let omega = std.f64.sqrt(lam)
+        let freq_hz = omega / TAU
+        let u_mode = subspace[j]
+        let amps = Vec.with_capacity<f64>(num_nodes)
+        let max_a = 0.0
+        for nid in 0..num_nodes {
+            let ax = u_mode[3u64 * nid]
+            let ay = u_mode[3u64 * nid + 1u64]
+            let az = u_mode[3u64 * nid + 2u64]
+            let a = std.f64.sqrt(ax * ax + ay * ay + az * az)
+            if a > max_a { max_a = a }
+            amps.push(a)
+        }
+        if max_a > 1e-30 {
+            let inv_a = 1.0 / max_a
+            for nid in 0..num_nodes { amps[nid] = amps[nid] * inv_a }
+        }
+        modes.push(ModalModeResult {
+            mode_index: j + 1u64
+            frequency_hz: freq_hz
+            omega_rad_s: omega
+            node_amplitudes: amps
+        })
+    }
+
+    ModalAnalysisResult {
+        status: cad_core.fem_solver.FemStatus.Valid
+        mesher_used: asm.mesher_used.clone()
+        num_elements: asm.num_elements
+        num_nodes
+        modes
+        warnings
+    }
+}
+
+/// Assembles and solves 3D natural frequencies (`K u = omega^2 M u`) on a `Tet4VolumeMesh`.
+pub fn run_modal_tet4(
+    mesh: cad_core.fem_solver.Tet4VolumeMesh,
+    cfg: cad_core.fem_solver.FemConfig,
+    num_modes: u64,
+    ctx: cad_core.job.JobContext,
+) -> ModalAnalysisResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let rho_tonne_mm3 = cad_core.materials.MaterialKind.density_g_cm3(cfg.material) * 1e-9
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 4u64 || mesh.tets.is_empty() {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidEmptyMesh, "Tet4 Modal", [], "Leeres Netz.")
+    }
+    let ndof = num_nodes * 3u64
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab = cad_core.fem_solver.recompute_anchored_bounds(mesh.node_coords, all_true)
+    let (_, bbox_diag) = cad_core.fem_solver.compute_mesh_pivot_and_lchar(mesh.node_coords)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false) }
+    for nid in 0..num_nodes {
+        if cad_core.fem_solver.side_matches(cfg.fixed_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+        }
+    }
+    if !cad_core.fem_solver.fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidInsufficientSupports, "Tet4 Modal", [], "Unzureichende Einspannung fuer Modalanalyse.")
+    }
+
+    let dmat = cad_core.fem_solver.elasticity_matrix(e_mpa, nu)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    let mass_diag = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rows.push(Map.new<u64, f64>()); row_cols.push([]); mass_diag.push(0.0) }
+    let valid_elems = 0u64
+
+    for ti in 0..mesh.tets.len() {
+        let t = mesh.tets[ti]
+        let pts: [[f64; 3]; 4] = [mesh.node_coords[t[0]], mesh.node_coords[t[1]], mesh.node_coords[t[2]], mesh.node_coords[t[3]]]
+        match cad_core.fem_solver.tet4_stiffness_and_b(pts, dmat) {
+            Option.Some(sd) => {
+                valid_elems = valid_elems + 1u64
+                let m_node = 0.25 * rho_tonne_mm3 * sd.vol
+                let gdofs: [u64; 12] = [
+                    3u64 * t[0], 3u64 * t[0] + 1u64, 3u64 * t[0] + 2u64,
+                    3u64 * t[1], 3u64 * t[1] + 1u64, 3u64 * t[1] + 2u64,
+                    3u64 * t[2], 3u64 * t[2] + 1u64, 3u64 * t[2] + 2u64,
+                    3u64 * t[3], 3u64 * t[3] + 1u64, 3u64 * t[3] + 2u64,
+                ]
+                for k in 0..12 { mass_diag[gdofs[k]] = mass_diag[gdofs[k]] + m_node }
+                for i in 0..12 {
+                    let ri = gdofs[i]
+                    for j in 0..12 {
+                        let cj = gdofs[j]
+                        let val = sd.ke[i][j]
+                        if std.f64.abs(val) > 1e-24 {
+                            match rows[ri].lookup(cj) {
+                                Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                                Option.None => { rows[ri].insert(cj, val); row_cols[ri].push(cj) }
+                            }
+                        }
+                    }
+                }
+            }
+            Option.None => ()
+        }
+    }
+    let (csr, inv_diag, free_dofs) = finalize_modal_csr(ndof, rows, row_cols, fixed_dof, mut mass_diag)
+    let asm = ModalAssembly {
+        mesher_used: "Conformal Tet4 Modal (Pure Blood)"
+        num_elements: valid_elems
+        node_coords: mesh.node_coords.clone()
+        csr_cols: csr, inv_diag, mass_diag, free_dofs
+        warnings: []
+    }
+    solve_modal_subspace(asm, num_modes, ctx)
+}
+
+/// Assembles and solves 3D natural frequencies (`K u = omega^2 M u`) on a `Hex8VolumeMesh`.
+pub fn run_modal_hex8(
+    mesh: cad_core.fem_solver.Hex8VolumeMesh,
+    cfg: cad_core.fem_solver.FemConfig,
+    num_modes: u64,
+    ctx: cad_core.job.JobContext,
+) -> ModalAnalysisResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let rho_tonne_mm3 = cad_core.materials.MaterialKind.density_g_cm3(cfg.material) * 1e-9
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 8u64 || mesh.hexes.is_empty() {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidEmptyMesh, "Hex8 Modal", [], "Leeres Hex8-Netz.")
+    }
+    let ndof = num_nodes * 3u64
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab = cad_core.fem_solver.recompute_anchored_bounds(mesh.node_coords, all_true)
+    let (_, bbox_diag) = cad_core.fem_solver.compute_mesh_pivot_and_lchar(mesh.node_coords)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false) }
+    for nid in 0..num_nodes {
+        if cad_core.fem_solver.side_matches(cfg.fixed_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+        }
+    }
+    if !cad_core.fem_solver.fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidInsufficientSupports, "Hex8 Modal", [], "Unzureichende Einspannung fuer Hex8-Modalanalyse.")
+    }
+
+    let dmat = cad_core.fem_solver.elasticity_matrix(e_mpa, nu)
+    let ke = cad_core.fem_solver.hex8_stiffness(mesh.hx, mesh.hy, mesh.hz, dmat)
+    let m_node = 0.125 * rho_tonne_mm3 * (mesh.hx * mesh.hy * mesh.hz)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    let mass_diag = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rows.push(Map.new<u64, f64>()); row_cols.push([]); mass_diag.push(0.0) }
+
+    for hi in 0..mesh.hexes.len() {
+        let h = mesh.hexes[hi]
+        let gdofs: [u64; 24] = [0u64; 24]
+        for k in 0..8 {
+            gdofs[3u64 * k] = 3u64 * h[k]
+            gdofs[3u64 * k + 1u64] = 3u64 * h[k] + 1u64
+            gdofs[3u64 * k + 2u64] = 3u64 * h[k] + 2u64
+        }
+        for k in 0..24 { mass_diag[gdofs[k]] = mass_diag[gdofs[k]] + m_node }
+        for i in 0..24 {
+            let ri = gdofs[i]
+            for j in 0..24 {
+                let cj = gdofs[j]
+                let val = ke[i][j]
+                if std.f64.abs(val) > 1e-24 {
+                    match rows[ri].lookup(cj) {
+                        Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                        Option.None => { rows[ri].insert(cj, val); row_cols[ri].push(cj) }
+                    }
+                }
+            }
+        }
+    }
+
+    let (csr, inv_diag, free_dofs) = finalize_modal_csr(ndof, rows, row_cols, fixed_dof, mut mass_diag)
+    let asm = ModalAssembly {
+        mesher_used: "Voxel Hex8 Modal (Pure Blood)"
+        num_elements: mesh.hexes.len()
+        node_coords: mesh.node_coords.clone()
+        csr_cols: csr, inv_diag, mass_diag, free_dofs
+        warnings: []
+    }
+    solve_modal_subspace(asm, num_modes, ctx)
+}
+
+/// Assembles and solves 3D natural frequencies (`K u = omega^2 M u`) on a quadratic `Tet10VolumeMesh`
+/// using strictly positive HRZ diagonal mass lumping (corners = 1/36, mid-edges = 4/27).
+pub fn run_modal_tet10(
+    mesh: cad_core.fem_solver.Tet10VolumeMesh,
+    cfg: cad_core.fem_solver.FemConfig,
+    num_modes: u64,
+    ctx: cad_core.job.JobContext,
+) -> ModalAnalysisResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let rho_tonne_mm3 = cad_core.materials.MaterialKind.density_g_cm3(cfg.material) * 1e-9
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 10u64 || mesh.tets.is_empty() {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidEmptyMesh, "Tet10 Modal", [], "Leeres Tet10-Netz.")
+    }
+    let ndof = num_nodes * 3u64
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab = cad_core.fem_solver.recompute_anchored_bounds(mesh.node_coords, all_true)
+    let (_, bbox_diag) = cad_core.fem_solver.compute_mesh_pivot_and_lchar(mesh.node_coords)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false) }
+    for nid in 0..num_nodes {
+        if cad_core.fem_solver.side_matches(cfg.fixed_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+        }
+    }
+    if !cad_core.fem_solver.fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_modal(cad_core.fem_solver.FemStatus.InvalidInsufficientSupports, "Tet10 Modal", [], "Unzureichende Einspannung fuer Tet10-Modalanalyse.")
+    }
+
+    let dmat = cad_core.fem_solver.elasticity_matrix(e_mpa, nu)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    let mass_diag = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rows.push(Map.new<u64, f64>()); row_cols.push([]); mass_diag.push(0.0) }
+    let valid_elems = 0u64
+
+    for ti in 0..mesh.tets.len() {
+        let t = mesh.tets[ti]
+        let pts: [[f64; 3]; 10] = [
+            mesh.node_coords[t[0]], mesh.node_coords[t[1]], mesh.node_coords[t[2]], mesh.node_coords[t[3]],
+            mesh.node_coords[t[4]], mesh.node_coords[t[5]], mesh.node_coords[t[6]], mesh.node_coords[t[7]],
+            mesh.node_coords[t[8]], mesh.node_coords[t[9]],
+        ]
+        match cad_core.fem_solver.tet10_stiffness_and_gp(pts, dmat) {
+            Option.Some(sd) => {
+                valid_elems = valid_elems + 1u64
+                let elem_vol = 0.0
+                for g in 0..sd.gps.len() { elem_vol = elem_vol + sd.gps[g].w_vol }
+                let elem_mass = rho_tonne_mm3 * elem_vol
+                let m_corner = elem_mass / 36.0
+                let m_mid = elem_mass * (4.0 / 27.0)
+                let gdofs: [u64; 30] = [0u64; 30]
+                for a in 0..10 {
+                    let nid = t[a]
+                    let mn = if a < 4u64 { m_corner } else { m_mid }
+                    gdofs[3u64 * a] = 3u64 * nid
+                    gdofs[3u64 * a + 1u64] = 3u64 * nid + 1u64
+                    gdofs[3u64 * a + 2u64] = 3u64 * nid + 2u64
+                    if !fixed_dof[3u64 * nid] {
+                        mass_diag[3u64 * nid] = mass_diag[3u64 * nid] + mn
+                        mass_diag[3u64 * nid + 1u64] = mass_diag[3u64 * nid + 1u64] + mn
+                        mass_diag[3u64 * nid + 2u64] = mass_diag[3u64 * nid + 2u64] + mn
+                    }
+                }
+                for i in 0..30 {
+                    let ri = gdofs[i]
+                    if fixed_dof[ri] { continue }
+                    for j in 0..30 {
+                        let cj = gdofs[j]
+                        if fixed_dof[cj] { continue }
+                        let val = sd.ke[i][j]
+                        if std.f64.abs(val) > 1e-14 {
+                            match rows[ri].lookup(cj) {
+                                Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                                Option.None => { rows[ri].insert(cj, val); row_cols[ri].push(cj) }
+                            }
+                        }
+                    }
+                }
+            }
+            Option.None => ()
+        }
+    }
+    let (csr, inv_diag, free_dofs) = finalize_modal_csr(ndof, rows, row_cols, fixed_dof, mut mass_diag)
+    let asm = ModalAssembly {
+        mesher_used: "Conformal Tet10 Modal HRZ (Pure Blood)"
+        num_elements: valid_elems
+        node_coords: mesh.node_coords.clone()
+        csr_cols: csr, inv_diag, mass_diag, free_dofs
+        warnings: []
+    }
+    solve_modal_subspace(asm, num_modes, ctx)
+}

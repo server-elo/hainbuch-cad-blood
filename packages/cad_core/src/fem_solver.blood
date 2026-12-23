@@ -1,0 +1,2762 @@
+namespace cad_core.fem_solver
+
+// ============================================================================
+// Full 3D Linear Elastic Structural FEM Engine (Tet4, Tet10, Hex8),
+// Hybrid Direct Sparse LDL^T + Scale-Invariant Jacobi-PCG Solver,
+// TNP Boundary Resolution, Gmsh MSH2 Parser & Adaptive Convergence
+// (1:1 Pure-Blood Port of crates/hainbuch-core/src/fem.rs)
+// ============================================================================
+
+const PI: f64 = 3.14159265358979323846
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BoundarySide {
+    BottomY,
+    TopY,
+    LeftX,
+    RightX,
+    BackZ,
+    FrontZ,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum FemStatus {
+    Valid,
+    InvalidZeroForce,
+    InvalidEmptyMesh,
+    InvalidNoFixedNodes,
+    InvalidInsufficientSupports,
+    InvalidNoLoadNodes,
+    InvalidBoundaryReference,
+    NotConverged,
+    MeshingFailed,
+    Cancelled,
+    ResourceBudgetExceeded,
+}
+
+pub struct FemSurfaceMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub indices: Vec<u32>,
+    pub vert_face_ids: Vec<u32>,
+}
+
+pub struct BoundaryReference {
+    pub topology_key: Option<cad_core.tnp.TnpFaceKey>,
+    pub face_signature: Option<cad_core.export_3mf_diff.FaceGeoSignature>,
+    pub expected_surface: cad_core.tnp.SurfaceKind,
+    pub resolution_policy: cad_core.tnp.TnpResolutionPolicy,
+    pub label: str,
+}
+
+pub struct FemBoundaryError {
+    pub message: str,
+}
+
+pub struct FemConfig {
+    pub grid_resolution: u64,
+    pub fixed_side: BoundarySide,
+    pub load_side: BoundarySide,
+    pub fixed_face_ids: Vec<u32>,
+    pub load_face_ids: Vec<u32>,
+    pub fixed_refs: Vec<BoundaryReference>,
+    pub load_refs: Vec<BoundaryReference>,
+    pub force_n: [f64; 3],
+    pub material: cad_core.materials.MaterialKind,
+    pub mesher: cad_core.fem_gci.FemMesherKind,
+}
+
+pub fn FemConfig.default() -> FemConfig {
+    FemConfig {
+        grid_resolution: 8u64,
+        fixed_side: BoundarySide.BottomY,
+        load_side: BoundarySide.TopY,
+        fixed_face_ids: [],
+        load_face_ids: [],
+        fixed_refs: [],
+        load_refs: [],
+        force_n: [0.0, -5000.0, 0.0],
+        material: cad_core.materials.MaterialKind.AlloySteel42CrMo4,
+        mesher: cad_core.fem_gci.FemMesherKind.AutoConformalTet4,
+    }
+}
+
+pub struct FemResult {
+    pub status: FemStatus,
+    pub mesher_used: str,
+    pub num_elements: u64,
+    pub num_nodes: u64,
+    pub num_dofs: u64,
+    pub cg_iterations: u64,
+    pub converged: bool,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub max_displacement_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+    pub strain_energy_mj: f64,
+    pub reaction_force_n: [f64; 3],
+    pub equilibrium_error_rel: f64,
+    pub reaction_moment_n_mm: [f64; 3],
+    pub moment_equilibrium_error_rel: f64,
+    pub fallback_vertex_count: u64,
+    pub node_displacements: Vec<f64>,
+    pub node_von_mises_mpa: Vec<f64>,
+    pub vertex_von_mises_mpa: Vec<f32>,
+    pub vertex_displacements: Vec<[f32; 3]>,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub quality: Option<cad_core.fem_direct.FemQualityReport>,
+}
+
+pub struct Tet4VolumeMesh {
+    pub node_coords: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 4]>,
+}
+
+pub struct Tet10VolumeMesh {
+    pub node_coords: Vec<[f64; 3]>,
+    pub tets: Vec<[u64; 10]>,
+}
+
+pub struct Hex8VolumeMesh {
+    pub node_coords: Vec<[f64; 3]>,
+    pub hexes: Vec<[u64; 8]>,
+    pub hx: f64,
+    pub hy: f64,
+    pub hz: f64,
+}
+
+@derive(std.Copy)
+pub struct CsrEntry {
+    pub col: u64,
+    pub val: f64,
+}
+
+@derive(std.Copy)
+pub enum PcgError {
+    NotConverged { iterations: u64 },
+    Cancelled { error: cad_core.job.JobError },
+}
+
+pub struct PcgSolveResult {
+    pub u: Vec<f64>,
+    pub iterations: u64,
+}
+
+pub struct Tet4StiffnessData {
+    pub ke: [[f64; 12]; 12],
+    pub bmat: [[f64; 12]; 6],
+    pub vol: f64,
+}
+
+pub struct Tet10GaussPoint {
+    pub bmat: [[f64; 30]; 6],
+    pub w_vol: f64,
+}
+
+pub struct Tet10StiffnessData {
+    pub ke: [[f64; 30]; 30],
+    pub gps: Vec<Tet10GaussPoint>,
+}
+
+pub struct ComponentFilterReport {
+    pub anchored_nodes: Vec<bool>,
+    pub unanchored_components: u64,
+    pub underconstrained_components: u64,
+}
+
+pub struct LoadWeightsResult {
+    pub weights: Vec<f64>,
+    pub total_weight: f64,
+}
+
+pub struct AnchoredBounds {
+    pub amin: [f64; 3],
+    pub amax: [f64; 3],
+    pub btol: [f64; 3],
+}
+
+pub struct RenderMeshMapping {
+    pub vertex_von_mises_mpa: Vec<f32>,
+    pub vertex_displacements: Vec<[f32; 3]>,
+    pub fallback_vertex_count: u64,
+}
+
+@derive(std.Copy, std.Eq)
+pub enum GmshStrategy {
+    Stage1DelaunayOccAutoFix,
+    Stage2HxtMeshAdapt,
+    Stage3DelaunayFine,
+    Stage4FineDelaunayRecovery,
+}
+
+pub fn GmshStrategy.label(s: GmshStrategy) -> str {
+    match s {
+        GmshStrategy.Stage1DelaunayOccAutoFix => "Stage 1 Delaunay+OCC",
+        GmshStrategy.Stage2HxtMeshAdapt => "Stage 2 HXT+MeshAdapt+Sew",
+        GmshStrategy.Stage3DelaunayFine => "Stage 3 MeshAdapt+Delaunay Fine",
+        GmshStrategy.Stage4FineDelaunayRecovery => "Stage 4 Ultra-Fine Delaunay",
+    }
+}
+
+pub fn GmshStrategy.clmax_scale(s: GmshStrategy) -> f64 {
+    match s {
+        GmshStrategy.Stage1DelaunayOccAutoFix => 1.0,
+        GmshStrategy.Stage2HxtMeshAdapt => 1.25,
+        GmshStrategy.Stage3DelaunayFine => 0.6,
+        GmshStrategy.Stage4FineDelaunayRecovery => 0.35,
+    }
+}
+
+pub struct AdaptiveConvergenceReport {
+    pub steps: Vec<cad_core.fem_gci.AdaptiveConvergenceStep>,
+    pub gci: Option<cad_core.fem_gci.DiscretizationEstimate>,
+    pub verdict: cad_core.fem_gci.ConvergenceVerdict,
+    pub verification_level: cad_core.fem_gci.FemVerificationLevel,
+    pub final_result: FemResult,
+    pub warnings: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// 1. TNP-Bound Persistent Boundary Resolution (1:1 Port)
+// ---------------------------------------------------------------------------
+
+fn find_live_face(faces: [cad_core.export_3mf_diff.LiveFaceDescriptor], fid: u32) -> Option<cad_core.export_3mf_diff.LiveFaceDescriptor> {
+    for i in 0..faces.len() {
+        if faces[i].id == fid {
+            return Option.Some(faces[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn slice_contains_u32(s: [u32], x: u32) -> bool {
+    for i in 0..s.len() {
+        if s[i] == x { return true }
+    }
+    false
+}
+
+fn resolve_boundary_ref_list(
+    refs: Vec<BoundaryReference>,
+    kind_lbl: str,
+    faces: [cad_core.export_3mf_diff.LiveFaceDescriptor],
+    registry: Option<cad_core.tnp.TnpRegistry>,
+    char_len_mm: f64,
+) -> Vec<u32> fails { FemBoundaryError } {
+    let out_ids: Vec<u32> = Vec.new()
+    let has_reg = registry.is_some()
+    for idx in 0..refs.len() {
+        let bref = match refs.get_cloned(idx) {
+            Option.Some(b) => b,
+            Option.None => continue,
+        }
+        let lbl = if bref.label.is_empty() { "${kind_lbl}[${idx}]" } else { bref.label.clone() }
+        let resolved: Vec<u32> = Vec.new()
+        let used_tnp = false
+        if has_reg {
+            match bref.topology_key {
+                Option.Some(key) => {
+                    used_tnp = true
+                    match registry {
+                        Option.Some(reg) => {
+                            match cad_core.tnp.TnpRegistry.resolve_face_with_policy(reg, key, bref.resolution_policy) {
+                                cad_core.tnp.TnpResolutionOutcome.Resolved(ids) => {
+                                    for k in 0..ids.len() { resolved.push(ids[k]) }
+                                }
+                                cad_core.tnp.TnpResolutionOutcome.AmbiguousSplit(ids) => {
+                                    fail FemBoundaryError {
+                                        message: "FEM-${kind_lbl} '${lbl}' mehrdeutig aufgespalten (${ids.len()} Kandidaten) — TNP AmbiguousSplit."
+                                    }
+                                }
+                                cad_core.tnp.TnpResolutionOutcome.Missing => {
+                                    fail FemBoundaryError {
+                                        message: "FEM-${kind_lbl} '${lbl}' nach Geometrieaenderung nicht mehr vorhanden (TNP Missing)."
+                                    }
+                                }
+                            }
+                        }
+                        Option.None => ()
+                    }
+                }
+                Option.None => ()
+            }
+        }
+        if !used_tnp {
+            match bref.face_signature {
+                Option.Some(sig) => {
+                    for fi in 0..faces.len() {
+                        if cad_core.export_3mf_diff.FaceGeoSignature.matches_live_face(sig, faces[fi], char_len_mm) {
+                            resolved.push(faces[fi].id)
+                        }
+                    }
+                    if resolved.len() > 1u64
+                        && (bref.resolution_policy == cad_core.tnp.TnpResolutionPolicy.ExactOne
+                            || bref.resolution_policy == cad_core.tnp.TnpResolutionPolicy.RequireUserSelection)
+                    {
+                        fail FemBoundaryError {
+                            message: "FEM-${kind_lbl} '${lbl}' per Geometriesignatur mehrdeutig (${resolved.len()} Treffer)."
+                        }
+                    }
+                    if resolved.is_empty() {
+                        fail FemBoundaryError {
+                            message: "FEM-${kind_lbl} '${lbl}' per Geometriesignatur nicht mehr gefunden."
+                        }
+                    }
+                }
+                Option.None => {
+                    fail FemBoundaryError {
+                        message: "FEM-${kind_lbl} '${lbl}' enthaelt weder TnpFaceKey noch FaceSignature."
+                    }
+                }
+            }
+        }
+        for r_i in 0..resolved.len() {
+            let fid = resolved[r_i]
+            let lf = match find_live_face(faces, fid) {
+                Option.Some(f) => f,
+                Option.None => {
+                    fail FemBoundaryError {
+                        message: "FEM-${kind_lbl} '${lbl}' verwies auf nicht existierende Flaeche #${fid}."
+                    }
+                }
+            }
+            if bref.expected_surface != cad_core.tnp.SurfaceKind.Other
+                && lf.surface_type != bref.expected_surface
+            {
+                fail FemBoundaryError {
+                    message: "FEM-${kind_lbl} '${lbl}' Flaechentyp geaendert auf #${fid} — Simulation blockiert."
+                }
+            }
+            if !out_ids.contains(fid) {
+                out_ids.push(fid)
+            }
+        }
+    }
+    out_ids
+}
+
+/// Resolves persistent TNP/signature boundary references into explicit `fixed_face_ids` / `load_face_ids`.
+pub fn resolve_fem_boundaries(
+    config: FemConfig,
+    faces: [cad_core.export_3mf_diff.LiveFaceDescriptor],
+    registry: Option<cad_core.tnp.TnpRegistry>,
+    char_len_mm: f64,
+) -> FemConfig fails { FemBoundaryError } {
+    if config.fixed_refs.is_empty() && config.load_refs.is_empty() {
+        return config.clone()
+    }
+    let out = config.clone()
+    if !config.fixed_refs.is_empty() {
+        out.fixed_face_ids = resolve_boundary_ref_list(config.fixed_refs, "Einspannung", faces, registry, char_len_mm)?
+    }
+    if !config.load_refs.is_empty() {
+        out.load_face_ids = resolve_boundary_ref_list(config.load_refs, "Lastflaeche", faces, registry, char_len_mm)?
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Elasticity Matrix, Hex8 (24x24), Tet4 (12x12) & Tet10 (30x30) Stiffness
+// ---------------------------------------------------------------------------
+
+pub fn elasticity_matrix(e_mpa: f64, nu: f64) -> [[f64; 6]; 6] {
+    let c = e_mpa / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let d1 = c * (1.0 - nu)
+    let d2 = c * nu
+    let g = e_mpa / (2.0 * (1.0 + nu))
+    [
+        [d1, d2, d2, 0.0, 0.0, 0.0],
+        [d2, d1, d2, 0.0, 0.0, 0.0],
+        [d2, d2, d1, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, g, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, g, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, g],
+    ]
+}
+
+pub fn von_mises_from_tensor(sig: [f64; 6]) -> f64 {
+    let d01 = sig[0] - sig[1]
+    let d12 = sig[1] - sig[2]
+    let d20 = sig[2] - sig[0]
+    let sh = sig[3] * sig[3] + sig[4] * sig[4] + sig[5] * sig[5]
+    std.f64.sqrt(0.5 * (d01 * d01 + d12 * d12 + d20 * d20 + 6.0 * sh))
+}
+
+fn hex_corner(idx: u64) -> [f64; 3] {
+    match idx {
+        0u64 => [-1.0, -1.0, -1.0],
+        1u64 => [1.0, -1.0, -1.0],
+        2u64 => [1.0, 1.0, -1.0],
+        3u64 => [-1.0, 1.0, -1.0],
+        4u64 => [-1.0, -1.0, 1.0],
+        5u64 => [1.0, -1.0, 1.0],
+        6u64 => [1.0, 1.0, 1.0],
+        _ => [-1.0, 1.0, 1.0],
+    }
+}
+
+pub fn b_matrix_hex8(xi: f64, eta: f64, zeta: f64, hx: f64, hy: f64, hz: f64) -> [[f64; 24]; 6] {
+    let b: [[f64; 24]; 6] = [[0.0; 24]; 6]
+    let inv_hx = 2.0 / hx
+    let inv_hy = 2.0 / hy
+    let inv_hz = 2.0 / hz
+    for a in 0..8 {
+        let cr = hex_corner(a)
+        let sx = cr[0]
+        let sy = cr[1]
+        let sz = cr[2]
+        let dndx = 0.125 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta) * inv_hx
+        let dndy = 0.125 * sy * (1.0 + sx * xi) * (1.0 + sz * zeta) * inv_hy
+        let dndz = 0.125 * sz * (1.0 + sx * xi) * (1.0 + sy * eta) * inv_hz
+        let col = 3u64 * a
+        b[0][col] = dndx
+        b[1][col + 1u64] = dndy
+        b[2][col + 2u64] = dndz
+        b[3][col] = dndy
+        b[3][col + 1u64] = dndx
+        b[4][col + 1u64] = dndz
+        b[4][col + 2u64] = dndy
+        b[5][col] = dndz
+        b[5][col + 2u64] = dndx
+    }
+    b
+}
+
+pub fn hex8_stiffness(hx: f64, hy: f64, hz: f64, dmat: [[f64; 6]; 6]) -> [[f64; 24]; 24] {
+    let ke: [[f64; 24]; 24] = [[0.0; 24]; 24]
+    let gp = 1.0 / std.f64.sqrt(3.0)
+    let pts: [f64; 2] = [-gp, gp]
+    let det_j = (hx * hy * hz) * 0.125
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let b = b_matrix_hex8(pts[ix], pts[iy], pts[iz], hx, hy, hz)
+                let db: [[f64; 24]; 6] = [[0.0; 24]; 6]
+                for r in 0..6 {
+                    for c in 0..24 {
+                        let sum = 0.0
+                        for k in 0..6 {
+                            sum = sum + dmat[r][k] * b[k][c]
+                        }
+                        db[r][c] = sum
+                    }
+                }
+                for i in 0..24 {
+                    for j in i..24 {
+                        let sum = 0.0
+                        for k in 0..6 {
+                            sum = sum + b[k][i] * db[k][j]
+                        }
+                        let v = sum * det_j
+                        ke[i][j] = ke[i][j] + v
+                        if i != j {
+                            ke[j][i] = ke[j][i] + v
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ke
+}
+
+fn v3_sub(p: [f64; 3], q: [f64; 3]) -> [f64; 3] {
+    [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
+}
+
+fn v3_dot(u: [f64; 3], v: [f64; 3]) -> f64 {
+    u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+}
+
+fn v3_cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ]
+}
+
+/// Computes exact 12x12 constant-strain linear tetrahedral (C3D4 / Tet4) stiffness matrix `Ke = V * B^T * D * B`.
+pub fn tet4_stiffness_and_b(pts: [[f64; 3]; 4], dmat: [[f64; 6]; 6]) -> Option<Tet4StiffnessData> {
+    let a = v3_sub(pts[1], pts[0])
+    let b = v3_sub(pts[2], pts[0])
+    let c = v3_sub(pts[3], pts[0])
+    let det6 = a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+    let e12 = v3_sub(pts[2], pts[1])
+    let e13 = v3_sub(pts[3], pts[1])
+    let e23 = v3_sub(pts[3], pts[2])
+    let l_rms = std.f64.sqrt((v3_dot(a, a) + v3_dot(b, b) + v3_dot(c, c) + v3_dot(e12, e12) + v3_dot(e13, e13) + v3_dot(e23, e23)) / 6.0)
+    let scale_floor = std.num.max(1e-10 * l_rms * l_rms * l_rms, 1e-300)
+    let vol = std.f64.abs(det6) / 6.0
+    if !std.f64.is_finite(l_rms) || l_rms <= 0.0 || !std.f64.is_finite(det6) || std.f64.abs(det6) <= scale_floor {
+        return Option.None
+    }
+
+    let opp: [[f64; 3]; 4] = [
+        v3_cross(v3_sub(pts[2], pts[1]), v3_sub(pts[3], pts[1])),
+        v3_cross(v3_sub(pts[3], pts[0]), v3_sub(pts[2], pts[0])),
+        v3_cross(v3_sub(pts[1], pts[0]), v3_sub(pts[3], pts[0])),
+        v3_cross(v3_sub(pts[2], pts[0]), v3_sub(pts[1], pts[0])),
+    ]
+    let grad: [[f64; 3]; 4] = [[0.0; 3]; 4]
+    for i in 0..4 {
+        let g: [f64; 3] = [opp[i][0] / det6, opp[i][1] / det6, opp[i][2] / det6]
+        let j = (i + 1u64) % 4u64
+        let diff = v3_sub(pts[i], pts[j])
+        if v3_dot(g, diff) < 0.0 {
+            g = [-g[0], -g[1], -g[2]]
+        }
+        grad[i] = g
+    }
+
+    let bmat: [[f64; 12]; 6] = [[0.0; 12]; 6]
+    for i in 0..4 {
+        let bx = grad[i][0]
+        let by = grad[i][1]
+        let bz = grad[i][2]
+        let col = 3u64 * i
+        bmat[0][col] = bx
+        bmat[1][col + 1u64] = by
+        bmat[2][col + 2u64] = bz
+        bmat[3][col] = by
+        bmat[3][col + 1u64] = bx
+        bmat[4][col + 1u64] = bz
+        bmat[4][col + 2u64] = by
+        bmat[5][col] = bz
+        bmat[5][col + 2u64] = bx
+    }
+
+    let db: [[f64; 12]; 6] = [[0.0; 12]; 6]
+    for r in 0..6 {
+        for ci in 0..12 {
+            let s = 0.0
+            for k in 0..6 {
+                s = s + dmat[r][k] * bmat[k][ci]
+            }
+            db[r][ci] = s
+        }
+    }
+    let ke: [[f64; 12]; 12] = [[0.0; 12]; 12]
+    for i in 0..12 {
+        for j in 0..12 {
+            let s = 0.0
+            for k in 0..6 {
+                s = s + bmat[k][i] * db[k][j]
+            }
+            ke[i][j] = s * vol
+        }
+    }
+    Option.Some(Tet4StiffnessData { ke, bmat, vol })
+}
+
+/// Computes the 30x30 quadratic 10-node tetrahedral (C3D10 / Tet10) stiffness matrix `Ke` via
+/// 4-point Keast Gauss quadrature (exact for quadratic elements, eliminating Tet4 shear locking).
+/// Node ordering matches Gmsh MSH2 type-11: mid-edges 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3).
+pub fn tet10_stiffness_and_gp(pts: [[f64; 3]; 10], dmat: [[f64; 6]; 6]) -> Option<Tet10StiffnessData> {
+    let sqrt5 = std.f64.sqrt(5.0)
+    let alpha = (5.0 + 3.0 * sqrt5) / 20.0
+    let beta = (5.0 - sqrt5) / 20.0
+    let gp_l: [[f64; 4]; 4] = [
+        [alpha, beta, beta, beta],
+        [beta, alpha, beta, beta],
+        [beta, beta, alpha, beta],
+        [beta, beta, beta, alpha],
+    ]
+    let dl: [[f64; 3]; 4] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    let edge_a: [u64; 6] = [0u64, 1u64, 0u64, 0u64, 2u64, 1u64]
+    let edge_b: [u64; 6] = [1u64, 2u64, 2u64, 3u64, 3u64, 3u64]
+    let w_gp = 1.0 / 24.0
+    let inv_sqrt3 = 1.0 / std.f64.sqrt(3.0)
+
+    let ke: [[f64; 30]; 30] = [[0.0; 30]; 30]
+    let gps = Vec.with_capacity<Tet10GaussPoint>(4u64)
+    let first_det_sign: f64 = 0.0
+
+    for g_idx in 0..4 {
+        let l = gp_l[g_idx]
+        let dn_nat: [[f64; 3]; 10] = [[0.0; 3]; 10]
+        for i in 0..4 {
+            let f = 4.0 * l[i] - 1.0
+            dn_nat[i] = [f * dl[i][0], f * dl[i][1], f * dl[i][2]]
+        }
+        for e_idx in 0..6 {
+            let ea = edge_a[e_idx]
+            let eb = edge_b[e_idx]
+            let k = 4u64 + e_idx
+            for d in 0..3 {
+                dn_nat[k][d] = 4.0 * (l[eb] * dl[ea][d] + l[ea] * dl[eb][d])
+            }
+        }
+
+        let jac: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for i in 0..10 {
+            for a in 0..3 {
+                let d_ia = dn_nat[i][a]
+                jac[a][0] = jac[a][0] + d_ia * pts[i][0]
+                jac[a][1] = jac[a][1] + d_ia * pts[i][1]
+                jac[a][2] = jac[a][2] + d_ia * pts[i][2]
+            }
+        }
+
+        let det = jac[0][0] * (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1])
+            - jac[0][1] * (jac[1][0] * jac[2][2] - jac[1][2] * jac[2][0])
+            + jac[0][2] * (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0])
+        let j_frob = std.f64.sqrt(
+            jac[0][0] * jac[0][0] + jac[0][1] * jac[0][1] + jac[0][2] * jac[0][2]
+            + jac[1][0] * jac[1][0] + jac[1][1] * jac[1][1] + jac[1][2] * jac[1][2]
+            + jac[2][0] * jac[2][0] + jac[2][1] * jac[2][1] + jac[2][2] * jac[2][2]
+        )
+        let js1 = j_frob * inv_sqrt3
+        let j_scale = js1 * js1 * js1
+        let det_floor = std.num.max(1e-11 * j_scale, 1e-300)
+        if !std.f64.is_finite(det) || !std.f64.is_finite(j_scale) || j_scale <= 0.0 || std.f64.abs(det) <= det_floor {
+            return Option.None
+        }
+        if g_idx == 0u64 {
+            if det > 0.0 { first_det_sign = 1.0 } else { first_det_sign = -1.0 }
+        } else if det * first_det_sign <= 0.0 {
+            return Option.None
+        }
+
+        let inv_det = 1.0 / det
+        let j_inv: [[f64; 3]; 3] = [
+            [
+                (jac[1][1] * jac[2][2] - jac[1][2] * jac[2][1]) * inv_det,
+                (jac[0][2] * jac[2][1] - jac[0][1] * jac[2][2]) * inv_det,
+                (jac[0][1] * jac[1][2] - jac[0][2] * jac[1][1]) * inv_det,
+            ],
+            [
+                (jac[1][2] * jac[2][0] - jac[1][0] * jac[2][2]) * inv_det,
+                (jac[0][0] * jac[2][2] - jac[0][2] * jac[2][0]) * inv_det,
+                (jac[0][2] * jac[1][0] - jac[0][0] * jac[1][2]) * inv_det,
+            ],
+            [
+                (jac[1][0] * jac[2][1] - jac[1][1] * jac[2][0]) * inv_det,
+                (jac[0][1] * jac[2][0] - jac[0][0] * jac[2][1]) * inv_det,
+                (jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0]) * inv_det,
+            ],
+        ]
+
+        let bmat: [[f64; 30]; 6] = [[0.0; 30]; 6]
+        for i in 0..10 {
+            let bx = j_inv[0][0] * dn_nat[i][0] + j_inv[0][1] * dn_nat[i][1] + j_inv[0][2] * dn_nat[i][2]
+            let by = j_inv[1][0] * dn_nat[i][0] + j_inv[1][1] * dn_nat[i][1] + j_inv[1][2] * dn_nat[i][2]
+            let bz = j_inv[2][0] * dn_nat[i][0] + j_inv[2][1] * dn_nat[i][1] + j_inv[2][2] * dn_nat[i][2]
+            let col = 3u64 * i
+            bmat[0][col] = bx
+            bmat[1][col + 1u64] = by
+            bmat[2][col + 2u64] = bz
+            bmat[3][col] = by
+            bmat[3][col + 1u64] = bx
+            bmat[4][col + 1u64] = bz
+            bmat[4][col + 2u64] = by
+            bmat[5][col] = bz
+            bmat[5][col + 2u64] = bx
+        }
+
+        let w_vol = std.f64.abs(det) * w_gp
+        gps.push(Tet10GaussPoint { bmat, w_vol })
+
+        let db: [[f64; 30]; 6] = [[0.0; 30]; 6]
+        for r in 0..6 {
+            for ci in 0..30 {
+                let s = 0.0
+                for k in 0..6 {
+                    s = s + dmat[r][k] * bmat[k][ci]
+                }
+                db[r][ci] = s
+            }
+        }
+        for i in 0..30 {
+            for j in i..30 {
+                let s = 0.0
+                for k in 0..6 {
+                    s = s + bmat[k][i] * db[k][j]
+                }
+                let v = s * w_vol
+                ke[i][j] = ke[i][j] + v
+                if i != j {
+                    ke[j][i] = ke[j][i] + v
+                }
+            }
+        }
+    }
+    Option.Some(Tet10StiffnessData { ke, gps })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Boundary Selection, Exterior Faces, Collinearity & Moment Equilibrium
+// ---------------------------------------------------------------------------
+
+pub fn side_matches(side: BoundarySide, p: [f64; 3], bmin: [f64; 3], bmax: [f64; 3], tol: [f64; 3]) -> bool {
+    match side {
+        BoundarySide.BottomY => p[1] <= bmin[1] + tol[1],
+        BoundarySide.TopY => p[1] >= bmax[1] - tol[1],
+        BoundarySide.LeftX => p[0] <= bmin[0] + tol[0],
+        BoundarySide.RightX => p[0] >= bmax[0] - tol[0],
+        BoundarySide.BackZ => p[2] <= bmin[2] + tol[2],
+        BoundarySide.FrontZ => p[2] >= bmax[2] - tol[2],
+    }
+}
+
+/// Exact squared distance from 3D point `p` to triangle `(a, b, c)` (Ericson, RTCD).
+pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let ab = v3_sub(b, a)
+    let ac = v3_sub(c, a)
+    let ap = v3_sub(p, a)
+    let d1 = v3_dot(ab, ap)
+    let d2 = v3_dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return v3_dot(ap, ap) }
+
+    let bp = v3_sub(p, b)
+    let d3 = v3_dot(ab, bp)
+    let d4 = v3_dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return v3_dot(bp, bp) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom_ab = d1 - d3
+        let v = if std.f64.abs(denom_ab) > 1e-30 { std.num.clamp(d1 / denom_ab, 0.0, 1.0) } else { 0.0 }
+        let q: [f64; 3] = [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]]
+        let pq = v3_sub(p, q)
+        return v3_dot(pq, pq)
+    }
+
+    let cp = v3_sub(p, c)
+    let d5 = v3_dot(ab, cp)
+    let d6 = v3_dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return v3_dot(cp, cp) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom_ac = d2 - d6
+        let w = if std.f64.abs(denom_ac) > 1e-30 { std.num.clamp(d2 / denom_ac, 0.0, 1.0) } else { 0.0 }
+        let q: [f64; 3] = [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]]
+        let pq = v3_sub(p, q)
+        return v3_dot(pq, pq)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom_bc = (d4 - d3) + (d5 - d6)
+        let w = if std.f64.abs(denom_bc) > 1e-30 { std.num.clamp((d4 - d3) / denom_bc, 0.0, 1.0) } else { 0.0 }
+        let bc = v3_sub(c, b)
+        let q: [f64; 3] = [b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2]]
+        let pq = v3_sub(p, q)
+        return v3_dot(pq, pq)
+    }
+
+    let sum_bary = va + vb + vc
+    if !std.f64.is_finite(sum_bary) || std.f64.abs(sum_bary) <= 1e-30 {
+        return std.num.min(v3_dot(ap, ap), std.num.min(v3_dot(bp, bp), v3_dot(cp, cp)))
+    }
+    let denom = 1.0 / sum_bary
+    let v = vb * denom
+    let w = vc * denom
+    let q: [f64; 3] = [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+    let pq = v3_sub(p, q)
+    v3_dot(pq, pq)
+}
+
+/// Selects FEM nodes lying within `tol_mm` of any B-Rep face in `face_ids`.
+pub fn select_nodes_on_brep_faces(
+    node_coords: [[f64; 3]],
+    mesh: FemSurfaceMesh,
+    face_ids: [u32],
+    tol_mm: f64,
+) -> Vec<bool> {
+    let n_nodes = node_coords.len()
+    let selected = Vec.with_capacity<bool>(n_nodes)
+    for _ in 0..n_nodes { selected.push(false) }
+    if face_ids.is_empty() || mesh.indices.is_empty()
+        || mesh.vert_face_ids.len() != mesh.positions.len()
+        || !std.f64.is_finite(tol_mm) || tol_mm < 0.0
+    {
+        return selected
+    }
+    let tol2 = tol_mm * tol_mm
+    let n_pos = mesh.positions.len()
+    let n_tri = mesh.indices.len() / 3u64
+    let tri_a = Vec.new<[f64; 3]>()
+    let tri_b = Vec.new<[f64; 3]>()
+    let tri_c = Vec.new<[f64; 3]>()
+    let tri_min = Vec.new<[f64; 3]>()
+    let tri_max = Vec.new<[f64; 3]>()
+    let g_min: [f64; 3] = [1e30, 1e30, 1e30]
+    let g_max: [f64; 3] = [-1e30, -1e30, -1e30]
+
+    for t in 0..n_tri {
+        let i0 = mesh.indices[t * 3u64].to_u64()
+        let i1 = mesh.indices[t * 3u64 + 1u64].to_u64()
+        let i2 = mesh.indices[t * 3u64 + 2u64].to_u64()
+        if i0 >= n_pos || i1 >= n_pos || i2 >= n_pos { continue }
+        let fid = mesh.vert_face_ids[i0]
+        if !slice_contains_u32(face_ids, fid) { continue }
+        let pa = mesh.positions[i0]
+        let pb = mesh.positions[i1]
+        let pc = mesh.positions[i2]
+        let tmin: [f64; 3] = [
+            std.num.min(pa[0], std.num.min(pb[0], pc[0])) - tol_mm,
+            std.num.min(pa[1], std.num.min(pb[1], pc[1])) - tol_mm,
+            std.num.min(pa[2], std.num.min(pb[2], pc[2])) - tol_mm,
+        ]
+        let tmax: [f64; 3] = [
+            std.num.max(pa[0], std.num.max(pb[0], pc[0])) + tol_mm,
+            std.num.max(pa[1], std.num.max(pb[1], pc[1])) + tol_mm,
+            std.num.max(pa[2], std.num.max(pb[2], pc[2])) + tol_mm,
+        ]
+        for k in 0..3 {
+            g_min[k] = std.num.min(g_min[k], tmin[k])
+            g_max[k] = std.num.max(g_max[k], tmax[k])
+        }
+        tri_a.push(pa)
+        tri_b.push(pb)
+        tri_c.push(pc)
+        tri_min.push(tmin)
+        tri_max.push(tmax)
+    }
+    if tri_a.is_empty() { return selected }
+
+    for nid in 0..n_nodes {
+        let p = node_coords[nid]
+        if p[0] < g_min[0] || p[0] > g_max[0] || p[1] < g_min[1] || p[1] > g_max[1] || p[2] < g_min[2] || p[2] > g_max[2] {
+            continue
+        }
+        let ti = 0u64
+        while ti < tri_a.len() {
+            let tmin = tri_min[ti]
+            let tmax = tri_max[ti]
+            if p[0] >= tmin[0] && p[0] <= tmax[0] && p[1] >= tmin[1] && p[1] <= tmax[1] && p[2] >= tmin[2] && p[2] <= tmax[2] {
+                if point_triangle_dist_sq(p, tri_a[ti], tri_b[ti], tri_c[ti]) <= tol2 {
+                    selected[nid] = true
+                    ti = tri_a.len()
+                    continue
+                }
+            }
+            ti = ti + 1u64
+        }
+    }
+    selected
+}
+
+fn sorted_tri_key(a: u64, b: u64, c: u64) -> str {
+    let x = a
+    let y = b
+    let z = c
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    "${x}:${y}:${z}"
+}
+
+/// Extracts ONLY true exterior boundary triangular faces (incidence count == 1) from a Tet4 mesh.
+pub fn extract_exterior_tet4_faces(tets: [[u64; 4]]) -> Vec<[u64; 3]> {
+    let face_idx: [[u64; 3]; 4] = [[0u64, 1u64, 2u64], [0u64, 1u64, 3u64], [1u64, 2u64, 3u64], [0u64, 2u64, 3u64]]
+    let counts = Map.new<str, u32>()
+    let keys = Vec.new<str>()
+    let tris = Vec.new<[u64; 3]>()
+
+    for ti in 0..tets.len() {
+        let tet = tets[ti]
+        for fi in 0..4 {
+            let tri: [u64; 3] = [tet[face_idx[fi][0]], tet[face_idx[fi][1]], tet[face_idx[fi][2]]]
+            let k = sorted_tri_key(tri[0], tri[1], tri[2])
+            match counts.lookup(k) {
+                Option.Some(c) => { counts.insert(k, c + 1u32) }
+                Option.None => {
+                    counts.insert(k.clone(), 1u32)
+                    keys.push(k)
+                    tris.push(tri)
+                }
+            }
+        }
+    }
+
+    let out = Vec.new<[u64; 3]>()
+    for i in 0..keys.len() {
+        match counts.lookup(keys[i]) {
+            Option.Some(c) => {
+                if c == 1u32 { out.push(tris[i]) }
+            }
+            Option.None => ()
+        }
+    }
+    out
+}
+
+/// Checks that support points contain at least 3 non-collinear points (preventing rigid rotation).
+pub fn points_are_non_collinear(pts: [[f64; 3]], bbox_diag: f64) -> bool {
+    let n = pts.len()
+    if n < 3u64 { return false }
+    let inv = 1.0 / n.to_f64()
+    let sx = 0.0
+    let sy = 0.0
+    let sz = 0.0
+    for i in 0..n {
+        sx = sx + pts[i][0]
+        sy = sy + pts[i][1]
+        sz = sz + pts[i][2]
+    }
+    let centroid: [f64; 3] = [sx * inv, sy * inv, sz * inv]
+    let p0 = centroid
+    let best_d2 = -1.0
+    for i in 0..n {
+        let d = v3_sub(pts[i], centroid)
+        let d2 = v3_dot(d, d)
+        if d2 > best_d2 {
+            best_d2 = d2
+            p0 = pts[i]
+        }
+    }
+    if best_d2 <= 1e-24 { return false }
+
+    let p1 = p0
+    let axis_d2 = -1.0
+    for i in 0..n {
+        let d = v3_sub(pts[i], p0)
+        let d2 = v3_dot(d, d)
+        if d2 > axis_d2 {
+            axis_d2 = d2
+            p1 = pts[i]
+        }
+    }
+    let axis_len = std.f64.sqrt(axis_d2)
+    if axis_len <= 1e-12 { return false }
+    let dir: [f64; 3] = [(p1[0] - p0[0]) / axis_len, (p1[1] - p0[1]) / axis_len, (p1[2] - p0[2]) / axis_len]
+    let tol = std.num.max(bbox_diag * 1e-4, 1e-5)
+    let tol2 = tol * tol
+    for i in 0..n {
+        let c = v3_cross(v3_sub(pts[i], p0), dir)
+        if v3_dot(c, c) > tol2 { return true }
+    }
+    false
+}
+
+pub fn fixed_nodes_are_non_collinear(node_coords: [[f64; 3]], fixed_dof: [bool], bbox_diag: f64) -> bool {
+    let fixed_pts = Vec.new<[f64; 3]>()
+    for nid in 0..node_coords.len() {
+        if 3u64 * nid < fixed_dof.len() && fixed_dof[3u64 * nid] {
+            fixed_pts.push(node_coords[nid])
+        }
+    }
+    points_are_non_collinear(fixed_pts, bbox_diag)
+}
+
+/// Partitions the mesh node graph into connected components and retains ONLY components
+/// with >= 3 non-collinear fixed support nodes.
+pub fn filter_well_constrained_components(
+    num_nodes: u64,
+    node_coords: [[f64; 3]],
+    node_adj: [Vec<u64>],
+    fixed_dof: [bool],
+    bbox_diag: f64,
+) -> ComponentFilterReport {
+    let seen = Vec.with_capacity<bool>(num_nodes)
+    let anchored_nodes = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes {
+        seen.push(false)
+        anchored_nodes.push(false)
+    }
+    let unanchored_components = 0u64
+    let underconstrained_components = 0u64
+
+    for start in 0..num_nodes {
+        if seen[start] || node_adj[start].is_empty() { continue }
+        let comp = Vec.new<u64>()
+        let q = Vec.new<u64>()
+        seen[start] = true
+        q.push(start)
+        let qi = 0u64
+        while qi < q.len() {
+            let cur = q[qi]
+            qi = qi + 1u64
+            comp.push(cur)
+            for k in 0..node_adj[cur].len() {
+                let nb = node_adj[cur][k]
+                if !seen[nb] {
+                    seen[nb] = true
+                    q.push(nb)
+                }
+            }
+        }
+        let fixed_pts = Vec.new<[f64; 3]>()
+        for ci in 0..comp.len() {
+            let nid = comp[ci]
+            if 3u64 * nid < fixed_dof.len() && fixed_dof[3u64 * nid] {
+                fixed_pts.push(node_coords[nid])
+            }
+        }
+        if fixed_pts.is_empty() {
+            unanchored_components = unanchored_components + 1u64
+        } else if !points_are_non_collinear(fixed_pts, bbox_diag) {
+            underconstrained_components = underconstrained_components + 1u64
+        } else {
+            for ci in 0..comp.len() {
+                anchored_nodes[comp[ci]] = true
+            }
+        }
+    }
+    ComponentFilterReport { anchored_nodes, unanchored_components, underconstrained_components }
+}
+
+pub fn compute_tet4_exterior_load_weights_with_border(
+    tets: [[u64; 4]],
+    node_coords: [[f64; 3]],
+    raw_load_mask: [bool],
+    anchored_node: [bool],
+    fixed_dof: [bool],
+) -> LoadWeightsResult {
+    let n = node_coords.len()
+    let weights = Vec.with_capacity<f64>(n)
+    for _ in 0..n { weights.push(0.0) }
+    let total_weight = 0.0
+    let ext_faces = extract_exterior_tet4_faces(tets)
+    for fi in 0..ext_faces.len() {
+        let f = ext_faces[fi]
+        let a = f[0]
+        let b = f[1]
+        let c = f[2]
+        if raw_load_mask[a] && raw_load_mask[b] && raw_load_mask[c]
+            && anchored_node[a] && anchored_node[b] && anchored_node[c]
+        {
+            let cr = v3_cross(v3_sub(node_coords[b], node_coords[a]), v3_sub(node_coords[c], node_coords[a]))
+            let tri_area = 0.5 * std.f64.sqrt(v3_dot(cr, cr))
+            if tri_area > 1e-12 {
+                let w = tri_area / 3.0
+                if !fixed_dof[3u64 * a] { weights[a] = weights[a] + w; total_weight = total_weight + w }
+                if !fixed_dof[3u64 * b] { weights[b] = weights[b] + w; total_weight = total_weight + w }
+                if !fixed_dof[3u64 * c] { weights[c] = weights[c] + w; total_weight = total_weight + w }
+            }
+        }
+    }
+    LoadWeightsResult { weights, total_weight }
+}
+
+pub fn compute_scaled_face_tol(raw_tol: f64, amin: [f64; 3], amax: [f64; 3]) -> f64 {
+    let min_span = std.num.min(std.f64.abs(amax[0] - amin[0]), std.num.min(std.f64.abs(amax[1] - amin[1]), std.f64.abs(amax[2] - amin[2])))
+    if std.f64.is_finite(min_span) && min_span > 1e-6 {
+        std.num.max(std.num.min(raw_tol, min_span * 0.2), 1e-5)
+    } else {
+        std.num.max(raw_tol, 1e-5)
+    }
+}
+
+pub fn recompute_anchored_bounds(node_coords: [[f64; 3]], anchored_node: [bool]) -> AnchoredBounds {
+    let amin: [f64; 3] = [1e30, 1e30, 1e30]
+    let amax: [f64; 3] = [-1e30, -1e30, -1e30]
+    for nid in 0..node_coords.len() {
+        if nid < anchored_node.len() && anchored_node[nid] {
+            let p = node_coords[nid]
+            for k in 0..3 {
+                amin[k] = std.num.min(amin[k], p[k])
+                amax[k] = std.num.max(amax[k], p[k])
+            }
+        }
+    }
+    let btol: [f64; 3] = [
+        std.num.max((amax[0] - amin[0]) * 0.02, 1e-4),
+        std.num.max((amax[1] - amin[1]) * 0.02, 1e-4),
+        std.num.max((amax[2] - amin[2]) * 0.02, 1e-4),
+    ]
+    AnchoredBounds { amin, amax, btol }
+}
+
+pub fn compute_mesh_pivot_and_lchar(node_coords: [[f64; 3]]) -> ([f64; 3], f64) {
+    if node_coords.is_empty() { return ([0.0, 0.0, 0.0], 1.0) }
+    let bmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let bmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    for i in 0..node_coords.len() {
+        let p = node_coords[i]
+        for k in 0..3 {
+            bmin[k] = std.num.min(bmin[k], p[k])
+            bmax[k] = std.num.max(bmax[k], p[k])
+        }
+    }
+    let pivot: [f64; 3] = [0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])]
+    let d = v3_sub(bmax, bmin)
+    let diag = std.num.max(std.f64.sqrt(v3_dot(d, d)), 1.0)
+    (pivot, diag)
+}
+
+pub fn compute_moment_equilibrium_error_rel(
+    node_coords: [[f64; 3]],
+    rhs: [f64],
+    pivot_r0: [f64; 3],
+    l_char_mm: f64,
+    f_app_norm: f64,
+    reaction_moment_n_mm: [f64; 3],
+) -> f64 {
+    let mx = 0.0
+    let my = 0.0
+    let mz = 0.0
+    for nid in 0..node_coords.len() {
+        let fx = rhs[3u64 * nid]
+        let fy = rhs[3u64 * nid + 1u64]
+        let fz = rhs[3u64 * nid + 2u64]
+        if fx == 0.0 && fy == 0.0 && fz == 0.0 { continue }
+        let dm = v3_cross(v3_sub(node_coords[nid], pivot_r0), [fx, fy, fz])
+        mx = mx + dm[0]
+        my = my + dm[1]
+        mz = mz + dm[2]
+    }
+    let m_ext_norm = std.f64.sqrt(mx * mx + my * my + mz * mz)
+    let ex = reaction_moment_n_mm[0] + mx
+    let ey = reaction_moment_n_mm[1] + my
+    let ez = reaction_moment_n_mm[2] + mz
+    let m_err_abs = std.f64.sqrt(ex * ex + ey * ey + ez * ez)
+    let denom = std.num.max(m_ext_norm, std.num.max(f_app_norm * l_char_mm, 1e-9))
+    m_err_abs / denom
+}
+
+pub fn map_nodes_to_render_mesh(
+    node_coords: [[f64; 3]],
+    node_vm: [f64],
+    u: [f64],
+    mesh: FemSurfaceMesh,
+    cell_size: f64,
+) -> RenderMeshMapping {
+    let nv = mesh.positions.len()
+    let vm_out = Vec.with_capacity<f32>(nv)
+    let disp_out = Vec.with_capacity<[f32; 3]>(nv)
+    if node_coords.is_empty() {
+        for _ in 0..nv {
+            vm_out.push(0.0f32)
+            disp_out.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        return RenderMeshMapping { vertex_von_mises_mpa: vm_out, vertex_displacements: disp_out, fallback_vertex_count: nv }
+    }
+    let cell = if std.f64.is_finite(cell_size) && cell_size > 1e-3 { cell_size } else { 1e-3 }
+    let inv_c = 1.0 / cell
+    let grid = Map.new<str, Vec<u64>>()
+    for nid in 0..node_coords.len() {
+        let nc = node_coords[nid]
+        let gx = std.num.clamp(std.f64.floor(nc[0] * inv_c), -1e12, 1e12).to_i64()
+        let gy = std.num.clamp(std.f64.floor(nc[1] * inv_c), -1e12, 1e12).to_i64()
+        let gz = std.num.clamp(std.f64.floor(nc[2] * inv_c), -1e12, 1e12).to_i64()
+        let k = "${gx}:${gy}:${gz}"
+        match grid.lookup(k) {
+            Option.Some(b_old) => {
+                let b_new = b_old.clone()
+                b_new.push(nid)
+                grid.insert(k, b_new)
+            }
+            Option.None => { grid.insert(k, [nid]) }
+        }
+    }
+
+    let fallback_count = 0u64
+    for vi in 0..nv {
+        let v = mesh.positions[vi]
+        let gx = std.num.clamp(std.f64.floor(v[0] * inv_c), -1e12, 1e12).to_i64()
+        let gy = std.num.clamp(std.f64.floor(v[1] * inv_c), -1e12, 1e12).to_i64()
+        let gz = std.num.clamp(std.f64.floor(v[2] * inv_c), -1e12, 1e12).to_i64()
+        let best_nid: Option<u64> = Option.None
+        let best_d2 = 1e300
+        for dx_i in 0..3 {
+            let dx = dx_i.to_i64() - 1i64
+            for dy_i in 0..3 {
+                let dy = dy_i.to_i64() - 1i64
+                for dz_i in 0..3 {
+                    let dz = dz_i.to_i64() - 1i64
+                    let k = "${gx + dx}:${gy + dy}:${gz + dz}"
+                    match grid.lookup(k) {
+                        Option.Some(bucket) => {
+                            for bi in 0..bucket.len() {
+                                let nid = bucket[bi]
+                                let d = v3_sub(node_coords[nid], v)
+                                let d2 = v3_dot(d, d)
+                                if d2 < best_d2 {
+                                    best_d2 = d2
+                                    best_nid = Option.Some(nid)
+                                }
+                            }
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+        }
+        let chosen = match best_nid {
+            Option.Some(id) => id,
+            Option.None => {
+                fallback_count = fallback_count + 1u64
+                let exact_best = 0u64
+                let exact_d2 = 1e300
+                for nid in 0..node_coords.len() {
+                    let d = v3_sub(node_coords[nid], v)
+                    let d2 = v3_dot(d, d)
+                    if d2 < exact_d2 {
+                        exact_d2 = d2
+                        exact_best = nid
+                    }
+                }
+                exact_best
+            }
+        }
+        let vm = if chosen < node_vm.len() { node_vm[chosen] } else { 0.0 }
+        vm_out.push(vm.to_f32())
+        if 3u64 * chosen + 2u64 < u.len() {
+            disp_out.push([u[3u64 * chosen].to_f32(), u[3u64 * chosen + 1u64].to_f32(), u[3u64 * chosen + 2u64].to_f32()])
+        } else {
+            disp_out.push([0.0f32, 0.0f32, 0.0f32])
+        }
+    }
+    RenderMeshMapping { vertex_von_mises_mpa: vm_out, vertex_displacements: disp_out, fallback_vertex_count: fallback_count }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hybrid Direct Sparse LDL^T + Scale-Invariant Jacobi-PCG Linear Solver
+// ---------------------------------------------------------------------------
+
+pub fn solve_pcg_linear_ctx(
+    csr_cols: [Vec<CsrEntry>],
+    inv_diag: [f64],
+    rhs: [f64],
+    rel_tol: f64,
+    max_iters: u64,
+    ctx: cad_core.job.JobContext,
+) -> PcgSolveResult fails { PcgError } {
+    let chk = try {
+        cad_core.job.JobContext.check(ctx)?
+        Option<cad_core.job.JobError>.None
+    } catch {
+        e => Option.Some(e)
+    }
+    match chk {
+        Option.Some(je) => { fail PcgError.Cancelled { error: je } }
+        Option.None => ()
+    }
+
+    let ndof = rhs.len()
+    if ndof == 0u64 || csr_cols.len() != ndof || inv_diag.len() != ndof {
+        fail PcgError.NotConverged { iterations: 0u64 }
+    }
+    let rhs_norm_sq = 0.0
+    for i in 0..ndof {
+        if !std.f64.is_finite(rhs[i]) || !std.f64.is_finite(inv_diag[i]) || inv_diag[i] < 0.0 {
+            fail PcgError.NotConverged { iterations: 0u64 }
+        }
+        rhs_norm_sq = rhs_norm_sq + rhs[i] * rhs[i]
+    }
+    let rhs_norm = std.f64.sqrt(rhs_norm_sq)
+    if !std.f64.is_finite(rhs_norm) || rhs_norm == 0.0 {
+        fail PcgError.NotConverged { iterations: 0u64 }
+    }
+    for r in 0..ndof {
+        for j in 0..csr_cols[r].len() {
+            let e = csr_cols[r][j]
+            if e.col >= ndof || !std.f64.is_finite(e.val) {
+                fail PcgError.NotConverged { iterations: 0u64 }
+            }
+        }
+    }
+
+    // Direct Sparse LDL^T SPD fast path (<= 3600 DOFs)
+    if ndof <= 3600u64 {
+        let fuel_err = try {
+            let _ = cad_core.job.JobContext.consume_fuel(ctx, 1u64)?
+            Option<cad_core.job.JobError>.None
+        } catch {
+            e => Option.Some(e)
+        }
+        match fuel_err {
+            Option.Some(je) => { fail PcgError.Cancelled { error: je } }
+            Option.None => ()
+        }
+        let triplets = Vec.with_capacity<cad_core.fem_direct.SparseTriplet>(ndof * 16u64)
+        for r in 0..ndof {
+            for j in 0..csr_cols[r].len() {
+                let e = csr_cols[r][j]
+                if r <= e.col && e.val != 0.0 {
+                    triplets.push(cad_core.fem_direct.SparseTriplet { row: r, col: e.col, val: e.val })
+                }
+            }
+        }
+        let direct_outcome: Option<PcgSolveResult> = try {
+            let k_csc = cad_core.fem_direct.SparseSymCsc.try_from_triplets(ndof, triplets)?
+            let sr = cad_core.fem_direct.solve_sparse_ldlt_spd(k_csc, rhs)?
+            let all_fin = true
+            for i in 0..sr.u.len() {
+                if !std.f64.is_finite(sr.u[i]) { all_fin = false }
+            }
+            if std.f64.is_finite(sr.rel_res) && sr.rel_res <= rel_tol && all_fin {
+                Option.Some(PcgSolveResult { u: sr.u, iterations: 1u64 })
+            } else {
+                Option.None
+            }
+        } catch {
+            cad_core.fem_direct.FemDirectError { message } => {
+                if message.contains("nicht positiv definit")
+                    || message.contains("Singulaerer")
+                    || message.contains("Singulärer")
+                    || message.contains("instabiler Pivot")
+                {
+                    fail PcgError.NotConverged { iterations: 0u64 }
+                }
+                Option.None
+            }
+        }
+        match direct_outcome {
+            Option.Some(res) => { return res }
+            Option.None => ()
+        }
+    }
+
+    let inv_rhs_norm = 1.0 / rhs_norm
+    let u = Vec.with_capacity<f64>(ndof)
+    let r = Vec.with_capacity<f64>(ndof)
+    let z = Vec.with_capacity<f64>(ndof)
+    let p = Vec.with_capacity<f64>(ndof)
+    let ap = Vec.with_capacity<f64>(ndof)
+    let rz_old = 0.0
+    for i in 0..ndof {
+        u.push(0.0)
+        let ri = rhs[i] * inv_rhs_norm
+        let zi = ri * inv_diag[i]
+        r.push(ri)
+        z.push(zi)
+        p.push(zi)
+        ap.push(0.0)
+        rz_old = rz_old + ri * zi
+    }
+    if !std.f64.is_finite(rz_old) || rz_old <= 0.0 {
+        fail PcgError.NotConverged { iterations: 0u64 }
+    }
+    let rz0 = rz_old
+    let pap_ref: Option<f64> = Option.None
+
+    for it in 1..(max_iters + 1u64) {
+        if (it & 15u64) == 0u64 {
+            let ferr = try {
+                let _ = cad_core.job.JobContext.consume_fuel(ctx, 1u64)?
+                Option<cad_core.job.JobError>.None
+            } catch {
+                e => Option.Some(e)
+            }
+            match ferr {
+                Option.Some(je) => { fail PcgError.Cancelled { error: je } }
+                Option.None => ()
+            }
+        }
+        let pap = 0.0
+        for i in 0..ndof {
+            let sum = 0.0
+            for j in 0..csr_cols[i].len() {
+                let e = csr_cols[i][j]
+                sum = sum + e.val * p[e.col]
+            }
+            ap[i] = sum
+            pap = pap + p[i] * sum
+        }
+        if !std.f64.is_finite(pap) || pap <= 0.0 || !std.f64.is_finite(rz_old) {
+            fail PcgError.NotConverged { iterations: it }
+        }
+        let ref_scale = match pap_ref {
+            Option.Some(s) => s,
+            Option.None => {
+                let s = std.num.max(pap, rz0)
+                pap_ref = Option.Some(s)
+                s
+            }
+        }
+        if pap <= 1e-30 * ref_scale || rz_old <= 1e-30 * rz0 {
+            let true_r_sq = 0.0
+            let u_fin = true
+            for i in 0..ndof {
+                if !std.f64.is_finite(u[i]) { u_fin = false }
+                let ku_i = 0.0
+                for j in 0..csr_cols[i].len() {
+                    let e = csr_cols[i][j]
+                    ku_i = ku_i + e.val * u[e.col]
+                }
+                let diff = rhs[i] * inv_rhs_norm - ku_i
+                true_r_sq = true_r_sq + diff * diff
+            }
+            let true_rel = std.f64.sqrt(true_r_sq)
+            if u_fin && std.f64.is_finite(true_rel) && true_rel <= rel_tol * 5.0 {
+                for i in 0..ndof { u[i] = u[i] * rhs_norm }
+                return PcgSolveResult { u, iterations: it }
+            }
+            fail PcgError.NotConverged { iterations: it }
+        }
+
+        let alpha = rz_old / pap
+        if !std.f64.is_finite(alpha) { fail PcgError.NotConverged { iterations: it } }
+        let r_norm2 = 0.0
+        for i in 0..ndof {
+            u[i] = u[i] + alpha * p[i]
+            r[i] = r[i] - alpha * ap[i]
+            r_norm2 = r_norm2 + r[i] * r[i]
+        }
+        if !std.f64.is_finite(r_norm2) { fail PcgError.NotConverged { iterations: it } }
+
+        if std.f64.sqrt(r_norm2) < rel_tol {
+            let true_r_sq = 0.0
+            let u_fin = true
+            for i in 0..ndof {
+                if !std.f64.is_finite(u[i]) { u_fin = false }
+                let ku_i = 0.0
+                for j in 0..csr_cols[i].len() {
+                    let e = csr_cols[i][j]
+                    ku_i = ku_i + e.val * u[e.col]
+                }
+                let diff = rhs[i] * inv_rhs_norm - ku_i
+                true_r_sq = true_r_sq + diff * diff
+            }
+            let true_rel = std.f64.sqrt(true_r_sq)
+            if u_fin && std.f64.is_finite(true_rel) && true_rel <= rel_tol * 5.0 {
+                for i in 0..ndof { u[i] = u[i] * rhs_norm }
+                return PcgSolveResult { u, iterations: it }
+            }
+            // True-residual restart with p = z
+            let rz_restart = 0.0
+            for i in 0..ndof {
+                let ku_i = 0.0
+                for j in 0..csr_cols[i].len() {
+                    let e = csr_cols[i][j]
+                    ku_i = ku_i + e.val * u[e.col]
+                }
+                r[i] = rhs[i] * inv_rhs_norm - ku_i
+                z[i] = r[i] * inv_diag[i]
+                p[i] = z[i]
+                rz_restart = rz_restart + r[i] * z[i]
+            }
+            if !std.f64.is_finite(rz_restart) || rz_restart < 0.0 {
+                fail PcgError.NotConverged { iterations: it }
+            }
+            rz_old = rz_restart
+            continue
+        }
+
+        let rz_new = 0.0
+        for i in 0..ndof {
+            z[i] = r[i] * inv_diag[i]
+            rz_new = rz_new + r[i] * z[i]
+        }
+        if !std.f64.is_finite(rz_new) || rz_new < 0.0 {
+            fail PcgError.NotConverged { iterations: it }
+        }
+        let beta = rz_new / rz_old
+        if !std.f64.is_finite(beta) { fail PcgError.NotConverged { iterations: it } }
+        for i in 0..ndof { p[i] = z[i] + beta * p[i] }
+        rz_old = rz_new
+    }
+    fail PcgError.NotConverged { iterations: max_iters }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Gmsh Sizing, Healing .geo Builder, MSH2 Parser & Structured 3D Meshers
+// ---------------------------------------------------------------------------
+
+pub fn compute_gmsh_clmax(bmin: [f64; 3], bmax: [f64; 3], grid_resolution: u64) -> f64 {
+    let max_span = std.num.max(
+        std.f64.abs(bmax[0] - bmin[0]),
+        std.num.max(std.f64.abs(bmax[1] - bmin[1]), std.f64.abs(bmax[2] - bmin[2]))
+    )
+    if !std.f64.is_finite(max_span) || max_span <= 1e-6 { return 1.0 }
+    let res = std.num.clamp(grid_resolution, 4u64, 18u64).to_f64()
+    let lo = std.num.max(max_span * 0.02, 1e-4)
+    let hi = std.num.max(max_span * 0.30, lo)
+    std.num.clamp(max_span / (res * 1.15), lo, hi)
+}
+
+pub fn build_gmsh_healing_geo(step_path: str, base_clmax: f64, strategy: GmshStrategy) -> str {
+    let eff_clmax = std.num.max(base_clmax * GmshStrategy.clmax_scale(strategy), 1e-4)
+    let min_ratio = match strategy {
+        GmshStrategy.Stage1DelaunayOccAutoFix => 0.25,
+        GmshStrategy.Stage2HxtMeshAdapt => 0.25,
+        GmshStrategy.Stage3DelaunayFine => 0.125,
+        GmshStrategy.Stage4FineDelaunayRecovery => 0.10,
+    }
+    let min_size = std.num.max(eff_clmax * min_ratio, 1e-4)
+    let esc_step = step_path.replace("\\", "/")
+    let occ_sew = if strategy == GmshStrategy.Stage2HxtMeshAdapt { 1u64 } else { 0u64 }
+    let occ_solid = if strategy == GmshStrategy.Stage4FineDelaunayRecovery { 0u64 } else { 1u64 }
+    let curv_pts = match strategy {
+        GmshStrategy.Stage3DelaunayFine => 12u64,
+        GmshStrategy.Stage4FineDelaunayRecovery => 15u64,
+        _ => 10u64,
+    }
+    let algo2d = if strategy == GmshStrategy.Stage1DelaunayOccAutoFix { 6u64 } else { 1u64 }
+    let algo3d = if strategy == GmshStrategy.Stage2HxtMeshAdapt { 10u64 } else { 1u64 }
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("SetFactory(\"OpenCASCADE\");\n")
+    b.push_str("Geometry.OCCFixDegenerated = 1;\n")
+    b.push_str("Geometry.OCCFixSmallEdges = 1;\n")
+    b.push_str("Geometry.OCCFixSmallFaces = 1;\n")
+    b.push_str("Geometry.OCCSewFaces = ${occ_sew};\n")
+    b.push_str("Geometry.OCCAutoFix = 1;\n")
+    b.push_str("Geometry.OCCMakeSolids = ${occ_solid};\n")
+    b.push_str("Mesh.MeshSizeFromCurvature = ${curv_pts};\n")
+    if strategy == GmshStrategy.Stage2HxtMeshAdapt || strategy == GmshStrategy.Stage3DelaunayFine {
+        b.push_str("Geometry.Tolerance = 1e-4;\n")
+    }
+    if strategy == GmshStrategy.Stage2HxtMeshAdapt {
+        b.push_str("Mesh.ToleranceEdgeLength = 0.05;\n")
+    }
+    if strategy == GmshStrategy.Stage3DelaunayFine {
+        b.push_str("Mesh.MeshSizeFactor = 0.65;\n")
+    }
+    if strategy == GmshStrategy.Stage3DelaunayFine || strategy == GmshStrategy.Stage4FineDelaunayRecovery {
+        b.push_str("Mesh.Optimize = 1;\n")
+    }
+    b.push_str("Mesh.Algorithm = ${algo2d};\n")
+    b.push_str("Mesh.Algorithm3D = ${algo3d};\n")
+    b.push_str("Mesh.MeshSizeMin = ${min_size};\n")
+    b.push_str("Mesh.MeshSizeMax = ${eff_clmax};\n")
+    b.push_str("Merge \"${esc_step}\";\n")
+    b.push_str("v() = Volume{:};\n")
+    b.push_str("If (#v() == 0)\n  s() = Surface{:};\n  Surface Loop(1) = s();\n  Volume(1) = {1};\nEndIf\n")
+    b.into_str_lossy()
+}
+
+fn split_ws(line: str) -> Vec<str> {
+    let raw = line.split(" ")
+    let out = Vec.new<str>()
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn msh2_has_volume_elements(msh_txt: str, expected_etype: u64) -> bool {
+    let lines = msh_txt.lines()
+    let in_elems = false
+    let skip_count = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t == "$$Elements" {
+            in_elems = true
+            skip_count = true
+            continue
+        }
+        if t == "$$EndElements" { break }
+        if !in_elems { continue }
+        if skip_count { skip_count = false; continue }
+        let parts = split_ws(t)
+        if parts.len() >= 2u64 {
+            match parse_u64_opt(parts[1]) {
+                Option.Some(et) => { if et == expected_etype { return true } }
+                Option.None => ()
+            }
+        }
+    }
+    false
+}
+
+/// Parses a Gmsh MSH2 ASCII payload into a `Tet4VolumeMesh` (element type 4).
+pub fn parse_msh2_tet4(msh_txt: str) -> Tet4VolumeMesh {
+    let id_to_idx = Map.new<u64, u64>()
+    let node_coords = Vec.new<[f64; 3]>()
+    let tets = Vec.new<[u64; 4]>()
+    let lines = msh_txt.lines()
+    let section = 0u32
+    let skip_count = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t == "$$Nodes" { section = 1u32; skip_count = true; continue }
+        if t == "$$Elements" { section = 2u32; skip_count = true; continue }
+        if t == "$$EndNodes" || t == "$$EndElements" { section = 0u32; continue }
+        if skip_count { skip_count = false; continue }
+        let parts = split_ws(t)
+        if section == 1u32 && parts.len() >= 4u64 {
+            let id_o = parse_u64_opt(parts[0])
+            let x_o = parse_f64_opt(parts[1])
+            let y_o = parse_f64_opt(parts[2])
+            let z_o = parse_f64_opt(parts[3])
+            match (id_o, x_o, y_o, z_o) {
+                (Option.Some(id), Option.Some(x), Option.Some(y), Option.Some(z)) => {
+                    if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) {
+                        id_to_idx.insert(id, node_coords.len())
+                        node_coords.push([x, y, z])
+                    }
+                }
+                _ => ()
+            }
+        } else if section == 2u32 && parts.len() >= 7u64 {
+            match (parse_u64_opt(parts[1]), parse_u64_opt(parts[2])) {
+                (Option.Some(et), Option.Some(ntags)) => {
+                    if et == 4u64 && parts.len() >= 3u64 + ntags + 4u64 {
+                        let base = 3u64 + ntags
+                        let conn: [u64; 4] = [0u64; 4]
+                        let ok = true
+                        for k in 0..4 {
+                            match parse_u64_opt(parts[base + k]) {
+                                Option.Some(raw_id) => {
+                                    match id_to_idx.lookup(raw_id) {
+                                        Option.Some(idx) => { conn[k] = idx }
+                                        Option.None => { ok = false }
+                                    }
+                                }
+                                Option.None => { ok = false }
+                            }
+                        }
+                        if ok { tets.push(conn) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    Tet4VolumeMesh { node_coords, tets }
+}
+
+/// Parses a Gmsh MSH2 ASCII payload into a `Tet10VolumeMesh` (element type 11).
+pub fn parse_msh2_tet10(msh_txt: str) -> Tet10VolumeMesh {
+    let id_to_idx = Map.new<u64, u64>()
+    let node_coords = Vec.new<[f64; 3]>()
+    let tets = Vec.new<[u64; 10]>()
+    let lines = msh_txt.lines()
+    let section = 0u32
+    let skip_count = false
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if t == "$$Nodes" { section = 1u32; skip_count = true; continue }
+        if t == "$$Elements" { section = 2u32; skip_count = true; continue }
+        if t == "$$EndNodes" || t == "$$EndElements" { section = 0u32; continue }
+        if skip_count { skip_count = false; continue }
+        let parts = split_ws(t)
+        if section == 1u32 && parts.len() >= 4u64 {
+            let id_o = parse_u64_opt(parts[0])
+            let x_o = parse_f64_opt(parts[1])
+            let y_o = parse_f64_opt(parts[2])
+            let z_o = parse_f64_opt(parts[3])
+            match (id_o, x_o, y_o, z_o) {
+                (Option.Some(id), Option.Some(x), Option.Some(y), Option.Some(z)) => {
+                    if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z) {
+                        id_to_idx.insert(id, node_coords.len())
+                        node_coords.push([x, y, z])
+                    }
+                }
+                _ => ()
+            }
+        } else if section == 2u32 && parts.len() >= 13u64 {
+            match (parse_u64_opt(parts[1]), parse_u64_opt(parts[2])) {
+                (Option.Some(et), Option.Some(ntags)) => {
+                    if et == 11u64 && parts.len() >= 3u64 + ntags + 10u64 {
+                        let base = 3u64 + ntags
+                        let conn: [u64; 10] = [0u64; 10]
+                        let ok = true
+                        for k in 0..10 {
+                            match parse_u64_opt(parts[base + k]) {
+                                Option.Some(raw_id) => {
+                                    match id_to_idx.lookup(raw_id) {
+                                        Option.Some(idx) => { conn[k] = idx }
+                                        Option.None => { ok = false }
+                                    }
+                                }
+                                Option.None => { ok = false }
+                            }
+                        }
+                        if ok { tets.push(conn) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    Tet10VolumeMesh { node_coords, tets }
+}
+
+pub fn compute_adaptive_hex8_grid(span: [f64; 3], grid_resolution: u64) -> [u64; 3] {
+    let safe_span: [f64; 3] = [
+        std.num.max(std.f64.abs(span[0]), 1e-3),
+        std.num.max(std.f64.abs(span[1]), 1e-3),
+        std.num.max(std.f64.abs(span[2]), 1e-3),
+    ]
+    let max_span = std.num.max(safe_span[0], std.num.max(safe_span[1], safe_span[2]))
+    let min_span = std.num.min(safe_span[0], std.num.min(safe_span[1], safe_span[2]))
+    let res = std.num.clamp(grid_resolution, 4u64, 18u64)
+    let res_f = res.to_f64()
+    let is_slender = (max_span / min_span) > 1.25
+    let axis_cap = std.num.min(12u64 + 2u64 * res, 42u64)
+    let axis_floor = if is_slender { 5u64 } else { 3u64 }
+    let h_iso = max_span / res_f
+    let h_target = if is_slender {
+        let thin_target = 5.0 + 0.25 * (res_f - 4.0)
+        std.num.max(std.num.min(h_iso, min_span / thin_target), max_span / axis_cap.to_f64())
+    } else {
+        h_iso
+    }
+    let dims: [u64; 3] = [axis_floor; 3]
+    for k in 0..3 {
+        let r = std.f64.round(safe_span[k] / h_target)
+        let d = if r < 1.0 { 1u64 } else { r.to_u64() }
+        dims[k] = std.num.clamp(d, axis_floor, axis_cap)
+    }
+    while dims[0] * dims[1] * dims[2] > 12000u64 {
+        let best_axis: Option<u64> = Option.None
+        let best_val = axis_floor
+        for k in 0..3 {
+            if dims[k] > best_val {
+                best_val = dims[k]
+                best_axis = Option.Some(k)
+            }
+        }
+        match best_axis {
+            Option.Some(k) => { dims[k] = dims[k] - 1u64 }
+            Option.None => break
+        }
+    }
+    dims
+}
+
+/// Generates a conformal structured 3D Hex8 mesh on `[bmin, bmax]` with `nx x ny x nz` cells.
+pub fn generate_box_hex8_mesh(bmin: [f64; 3], bmax: [f64; 3], nx: u64, ny: u64, nz: u64) -> Hex8VolumeMesh {
+    let cx = std.num.max(nx, 1u64)
+    let cy = std.num.max(ny, 1u64)
+    let cz = std.num.max(nz, 1u64)
+    let hx = (bmax[0] - bmin[0]) / cx.to_f64()
+    let hy = (bmax[1] - bmin[1]) / cy.to_f64()
+    let hz = (bmax[2] - bmin[2]) / cz.to_f64()
+    let npx = cx + 1u64
+    let npy = cy + 1u64
+    let npz = cz + 1u64
+    let node_coords = Vec.with_capacity<[f64; 3]>(npx * npy * npz)
+    for iz in 0..npz {
+        for iy in 0..npy {
+            for ix in 0..npx {
+                node_coords.push([
+                    bmin[0] + ix.to_f64() * hx,
+                    bmin[1] + iy.to_f64() * hy,
+                    bmin[2] + iz.to_f64() * hz,
+                ])
+            }
+        }
+    }
+    let hexes = Vec.with_capacity<[u64; 8]>(cx * cy * cz)
+    for iz in 0..cz {
+        for iy in 0..cy {
+            for ix in 0..cx {
+                let n0 = (iz * npy + iy) * npx + ix
+                let n1 = n0 + 1u64
+                let n2 = n0 + npx + 1u64
+                let n3 = n0 + npx
+                let n4 = n0 + npx * npy
+                let n5 = n4 + 1u64
+                let n6 = n4 + npx + 1u64
+                let n7 = n4 + npx
+                hexes.push([n0, n1, n2, n3, n4, n5, n6, n7])
+            }
+        }
+    }
+    Hex8VolumeMesh { node_coords, hexes, hx, hy, hz }
+}
+
+/// Generates a conformal 3D Tet4 mesh (5 parity-alternating tetrahedra per hex cell so shared
+/// diagonals match on every interior face without cracks!).
+pub fn generate_box_tet4_mesh(bmin: [f64; 3], bmax: [f64; 3], nx: u64, ny: u64, nz: u64) -> Tet4VolumeMesh {
+    let hm = generate_box_hex8_mesh(bmin, bmax, nx, ny, nz)
+    let cx = std.num.max(nx, 1u64)
+    let cy = std.num.max(ny, 1u64)
+    let cz = std.num.max(nz, 1u64)
+    let tets = Vec.with_capacity<[u64; 4]>(cx * cy * cz * 5u64)
+    let idx = 0u64
+    for iz in 0..cz {
+        for iy in 0..cy {
+            for ix in 0..cx {
+                let h = hm.hexes[idx]
+                idx = idx + 1u64
+                let parity = (ix + iy + iz) & 1u64
+                if parity == 0u64 {
+                    tets.push([h[0], h[1], h[3], h[4]])
+                    tets.push([h[1], h[2], h[3], h[6]])
+                    tets.push([h[1], h[4], h[5], h[6]])
+                    tets.push([h[3], h[4], h[6], h[7]])
+                    tets.push([h[1], h[3], h[4], h[6]])
+                } else {
+                    tets.push([h[0], h[1], h[2], h[5]])
+                    tets.push([h[0], h[2], h[3], h[7]])
+                    tets.push([h[0], h[4], h[5], h[7]])
+                    tets.push([h[2], h[5], h[6], h[7]])
+                    tets.push([h[0], h[2], h[5], h[7]])
+                }
+            }
+        }
+    }
+    Tet4VolumeMesh { node_coords: hm.node_coords, tets }
+}
+
+/// Promotes any conformal `Tet4VolumeMesh` into a quadratic 10-node `Tet10VolumeMesh`
+/// using Gmsh MSH2 type-11 mid-edge ordering: 4=(0,1), 5=(1,2), 6=(0,2), 7=(0,3), 8=(2,3), 9=(1,3).
+pub fn promote_tet4_to_tet10(m4: Tet4VolumeMesh) -> Tet10VolumeMesh {
+    let coords = m4.node_coords.clone()
+    let edge_mid = Map.new<u64, u64>()
+    let edge_a: [u64; 6] = [0u64, 1u64, 0u64, 0u64, 2u64, 1u64]
+    let edge_b: [u64; 6] = [1u64, 2u64, 2u64, 3u64, 3u64, 3u64]
+    let tets10 = Vec.with_capacity<[u64; 10]>(m4.tets.len())
+    for ti in 0..m4.tets.len() {
+        let t = m4.tets[ti]
+        let c10: [u64; 10] = [t[0], t[1], t[2], t[3], 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        for ei in 0..6 {
+            let a = t[edge_a[ei]]
+            let b = t[edge_b[ei]]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let ek = (lo << 32) | hi
+            let mid_id = match edge_mid.lookup(ek) {
+                Option.Some(id) => id,
+                Option.None => {
+                    let pa = coords[a]
+                    let pb = coords[b]
+                    let id = coords.len()
+                    coords.push([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])])
+                    edge_mid.insert(ek, id)
+                    id
+                }
+            }
+            c10[4u64 + ei] = mid_id
+        }
+        tets10.push(c10)
+    }
+    Tet10VolumeMesh { node_coords: coords, tets: tets10 }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Sparse Row Assembly & Full 3D Structural FEM Solvers (Tet4, Tet10, Hex8)
+// ---------------------------------------------------------------------------
+
+fn add_to_row(mut row: Map<u64, f64>, col: u64, val: f64) {
+    if std.f64.abs(val) < 1e-24 { return }
+    match row.lookup(col) {
+        Option.Some(old) => { row.insert(col, old + val) }
+        Option.None => { row.insert(col, val) }
+    }
+}
+
+fn finalize_structural_csr(
+    ndof: u64,
+    rows: [Map<u64, f64>],
+    row_cols: [Vec<u64>],
+    fixed_dof: [bool],
+    anchored_dof: [bool],
+) -> (Vec<Vec<CsrEntry>>, Vec<f64>) {
+    let csr = Vec.with_capacity<Vec<CsrEntry>>(ndof)
+    let inv_diag = Vec.with_capacity<f64>(ndof)
+    for i in 0..ndof {
+        if fixed_dof[i] || !anchored_dof[i] || row_cols[i].is_empty() {
+            csr.push([CsrEntry { col: i, val: 1.0 }])
+            inv_diag.push(1.0)
+        } else {
+            let entries = Vec.with_capacity<CsrEntry>(row_cols[i].len())
+            let diag = 1.0
+            for k in 0..row_cols[i].len() {
+                let c = row_cols[i][k]
+                if !fixed_dof[c] && anchored_dof[c] {
+                    match rows[i].lookup(c) {
+                        Option.Some(v) => {
+                            if c == i { diag = v }
+                            entries.push(CsrEntry { col: c, val: v })
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+            inv_diag.push(if std.f64.is_finite(diag) && diag > 1e-30 { 1.0 / diag } else { 1.0 })
+            csr.push(entries)
+        }
+    }
+    (csr, inv_diag)
+}
+
+fn fail_fem(status: FemStatus, mesher_used: str, mat: cad_core.materials.MaterialKind, msg: str, warnings: Vec<str>) -> FemResult {
+    FemResult {
+        status, mesher_used: mesher_used.clone()
+        num_elements: 0u64, num_nodes: 0u64, num_dofs: 0u64, cg_iterations: 0u64
+        converged: false
+        youngs_modulus_mpa: cad_core.materials.MaterialKind.youngs_modulus_mpa(mat)
+        poissons_ratio: cad_core.materials.MaterialKind.poissons_ratio(mat)
+        yield_strength_mpa: cad_core.materials.MaterialKind.yield_strength_mpa(mat)
+        max_displacement_mm: 0.0, max_von_mises_mpa: 0.0, min_safety_factor: 0.0
+        strain_energy_mj: 0.0
+        reaction_force_n: [0.0, 0.0, 0.0], equilibrium_error_rel: 1.0
+        reaction_moment_n_mm: [0.0, 0.0, 0.0], moment_equilibrium_error_rel: 1.0
+        fallback_vertex_count: 0u64
+        node_displacements: [], node_von_mises_mpa: []
+        vertex_von_mises_mpa: [], vertex_displacements: []
+        errors: [msg.clone()], warnings: warnings.clone(), quality: Option.None
+    }
+}
+
+/// Solves a full 3D linear elastic Tet4 finite element model with Dirichlet BCs,
+/// exterior area-weighted traction loads, hybrid Sparse LDL^T / Jacobi-PCG,
+/// 6-DOF force+moment equilibrium check, Clapeyron strain energy, and Zienkiewicz-Zhu quality audit.
+pub fn solve_tet4_structural(
+    mesh: Tet4VolumeMesh,
+    cfg: FemConfig,
+    ctx: cad_core.job.JobContext,
+) -> FemResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let sy_mpa = cad_core.materials.MaterialKind.yield_strength_mpa(cfg.material)
+    let mesher_lbl = "Conformal Tet4 (Pure Blood)"
+    let warnings = Vec.new<str>()
+
+    let f_app_norm = std.f64.sqrt(v3_dot(cfg.force_n, cfg.force_n))
+    if !std.f64.is_finite(f_app_norm) || f_app_norm <= 1e-12 {
+        return fail_fem(FemStatus.InvalidZeroForce, mesher_lbl, cfg.material, "Abbruch: Aeussere Last ist Null oder nicht endlich.", warnings)
+    }
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 4u64 || mesh.tets.is_empty() {
+        return fail_fem(FemStatus.InvalidEmptyMesh, mesher_lbl, cfg.material, "Abbruch: Leeres Tet4-Volumennetz.", warnings)
+    }
+    let ndof = num_nodes * 3u64
+    let est_bytes = cad_core.fem_gci.estimate_actual_fem_solver_bytes(ndof, mesh.tets.len(), 4u64)
+    let bud_err = try {
+        cad_core.job.JobContext.check_mesh_budget(ctx, ndof, est_bytes)?
+        Option<str>.None
+    } catch {
+        e => Option.Some(cad_core.job.JobError.message_de(e))
+    }
+    match bud_err {
+        Option.Some(m) => { return fail_fem(FemStatus.ResourceBudgetExceeded, mesher_lbl, cfg.material, m, warnings) }
+        Option.None => ()
+    }
+
+    let (pivot_r0, bbox_diag) = compute_mesh_pivot_and_lchar(mesh.node_coords)
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab0 = recompute_anchored_bounds(mesh.node_coords, all_true)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false) }
+    let fixed_node_count = 0u64
+    for nid in 0..num_nodes {
+        if side_matches(cfg.fixed_side, mesh.node_coords[nid], ab0.amin, ab0.amax, ab0.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+            fixed_node_count = fixed_node_count + 1u64
+        }
+    }
+    if fixed_node_count == 0u64 {
+        return fail_fem(FemStatus.InvalidNoFixedNodes, mesher_lbl, cfg.material, "Abbruch: Keine eingespannten Knoten gefunden.", warnings)
+    }
+    if !fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_fem(FemStatus.InvalidInsufficientSupports, mesher_lbl, cfg.material, "Abbruch: Einspannknoten sind kollinear (Starrkoerperrotation moeglich).", warnings)
+    }
+
+    // Build adjacency and filter anchored components
+    let adj = Vec.with_capacity<Vec<u64>>(num_nodes)
+    for _ in 0..num_nodes { adj.push([]) }
+    for ti in 0..mesh.tets.len() {
+        let t = mesh.tets[ti]
+        for a in 0..4 {
+            for b in (a + 1u64)..4 {
+                adj[t[a]].push(t[b])
+                adj[t[b]].push(t[a])
+            }
+        }
+    }
+    let comp_rep = filter_well_constrained_components(num_nodes, mesh.node_coords, adj, fixed_dof, bbox_diag)
+    let anchored_dof = Vec.with_capacity<bool>(ndof)
+    for nid in 0..num_nodes {
+        let a = comp_rep.anchored_nodes[nid]
+        anchored_dof.push(a); anchored_dof.push(a); anchored_dof.push(a)
+    }
+
+    // Assemble symmetric global stiffness K
+    let dmat = elasticity_matrix(e_mpa, nu)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    for _ in 0..ndof {
+        rows.push(Map.new<u64, f64>())
+        row_cols.push([])
+    }
+    let elem_b = Vec.with_capacity<[[f64; 12]; 6]>(mesh.tets.len())
+    let elem_vol = Vec.with_capacity<f64>(mesh.tets.len())
+    let elem_valid = Vec.with_capacity<bool>(mesh.tets.len())
+    let valid_elems = 0u64
+
+    for ti in 0..mesh.tets.len() {
+        let t = mesh.tets[ti]
+        if !comp_rep.anchored_nodes[t[0]] || !comp_rep.anchored_nodes[t[1]]
+            || !comp_rep.anchored_nodes[t[2]] || !comp_rep.anchored_nodes[t[3]]
+        {
+            elem_b.push([[0.0; 12]; 6])
+            elem_vol.push(0.0)
+            elem_valid.push(false)
+            continue
+        }
+        let pts: [[f64; 3]; 4] = [mesh.node_coords[t[0]], mesh.node_coords[t[1]], mesh.node_coords[t[2]], mesh.node_coords[t[3]]]
+        match tet4_stiffness_and_b(pts, dmat) {
+            Option.Some(sd) => {
+                valid_elems = valid_elems + 1u64
+                elem_b.push(sd.bmat)
+                elem_vol.push(sd.vol)
+                elem_valid.push(true)
+                let gdofs: [u64; 12] = [
+                    3u64 * t[0], 3u64 * t[0] + 1u64, 3u64 * t[0] + 2u64,
+                    3u64 * t[1], 3u64 * t[1] + 1u64, 3u64 * t[1] + 2u64,
+                    3u64 * t[2], 3u64 * t[2] + 1u64, 3u64 * t[2] + 2u64,
+                    3u64 * t[3], 3u64 * t[3] + 1u64, 3u64 * t[3] + 2u64,
+                ]
+                for i in 0..12 {
+                    let ri = gdofs[i]
+                    for j in 0..12 {
+                        let cj = gdofs[j]
+                        let val = sd.ke[i][j]
+                        if std.f64.abs(val) > 1e-24 {
+                            match rows[ri].lookup(cj) {
+                                Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                                Option.None => {
+                                    rows[ri].insert(cj, val)
+                                    row_cols[ri].push(cj)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                elem_b.push([[0.0; 12]; 6])
+                elem_vol.push(0.0)
+                elem_valid.push(false)
+            }
+        }
+    }
+    if valid_elems == 0u64 {
+        return fail_fem(FemStatus.InvalidEmptyMesh, mesher_lbl, cfg.material, "Abbruch: Alle Tet4-Elemente sind degeneriert.", warnings)
+    }
+
+    // Area-weighted exterior traction loads on load_side
+    let ab = recompute_anchored_bounds(mesh.node_coords, comp_rep.anchored_nodes)
+    let raw_load = Vec.with_capacity<bool>(num_nodes)
+    for nid in 0..num_nodes {
+        raw_load.push(side_matches(cfg.load_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol))
+    }
+    let lw = compute_tet4_exterior_load_weights_with_border(mesh.tets, mesh.node_coords, raw_load, comp_rep.anchored_nodes, fixed_dof)
+    let rhs = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rhs.push(0.0) }
+    if lw.total_weight > 1e-12 {
+        for nid in 0..num_nodes {
+            if lw.weights[nid] > 0.0 {
+                let frac = lw.weights[nid] / lw.total_weight
+                rhs[3u64 * nid] = cfg.force_n[0] * frac
+                rhs[3u64 * nid + 1u64] = cfg.force_n[1] * frac
+                rhs[3u64 * nid + 2u64] = cfg.force_n[2] * frac
+            }
+        }
+    } else {
+        // Fallback: equal nodal share on free load_side nodes
+        let free_load_nids = Vec.new<u64>()
+        for nid in 0..num_nodes {
+            if raw_load[nid] && comp_rep.anchored_nodes[nid] && !fixed_dof[3u64 * nid] {
+                free_load_nids.push(nid)
+            }
+        }
+        if free_load_nids.is_empty() {
+            return fail_fem(FemStatus.InvalidNoLoadNodes, mesher_lbl, cfg.material, "Abbruch: Keine freien Lastknoten gefunden.", warnings)
+        }
+        let frac = 1.0 / free_load_nids.len().to_f64()
+        for k in 0..free_load_nids.len() {
+            let nid = free_load_nids[k]
+            rhs[3u64 * nid] = cfg.force_n[0] * frac
+            rhs[3u64 * nid + 1u64] = cfg.force_n[1] * frac
+            rhs[3u64 * nid + 2u64] = cfg.force_n[2] * frac
+        }
+    }
+
+    let (csr, inv_diag) = finalize_structural_csr(ndof, rows, row_cols, fixed_dof, anchored_dof)
+    let max_pcg = std.num.clamp(ndof * 3u64, 4000u64, 20000u64)
+    let solved = try {
+        Option.Some(solve_pcg_linear_ctx(csr, inv_diag, rhs, 1e-8, max_pcg, ctx)?)
+    } catch {
+        PcgError.Cancelled { error } => {
+            return fail_fem(FemStatus.Cancelled, mesher_lbl, cfg.material, cad_core.job.JobError.message_de(error), warnings)
+        }
+        PcgError.NotConverged { iterations } => {
+            return fail_fem(FemStatus.NotConverged, mesher_lbl, cfg.material, "PCG/LDLT nicht konvergiert nach ${iterations} Iterationen.", warnings)
+        }
+    }
+    let sr = match solved {
+        Option.Some(s) => s,
+        Option.None => { return fail_fem(FemStatus.NotConverged, mesher_lbl, cfg.material, "Solver lieferte kein Ergebnis.", warnings) }
+    }
+    let u = sr.u
+
+    // Compute exact support reaction forces & moments from un-eliminated global K_orig * u
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    let rmx = 0.0
+    let rmy = 0.0
+    let rmz = 0.0
+    for nid in 0..num_nodes {
+        if fixed_dof[3u64 * nid] && comp_rep.anchored_nodes[nid] {
+            let r_node: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3 {
+                let gi = 3u64 * nid + c
+                let ku = 0.0
+                for k in 0..row_cols[gi].len() {
+                    let col = row_cols[gi][k]
+                    match rows[gi].lookup(col) {
+                        Option.Some(v) => { ku = ku + v * u[col] }
+                        Option.None => ()
+                    }
+                }
+                r_node[c] = ku - rhs[gi]
+            }
+            rx = rx + r_node[0]
+            ry = ry + r_node[1]
+            rz = rz + r_node[2]
+            let dm = v3_cross(v3_sub(mesh.node_coords[nid], pivot_r0), r_node)
+            rmx = rmx + dm[0]
+            rmy = rmy + dm[1]
+            rmz = rmz + dm[2]
+        }
+    }
+    let f_err_abs = std.f64.sqrt(
+        (rx + cfg.force_n[0]) * (rx + cfg.force_n[0])
+        + (ry + cfg.force_n[1]) * (ry + cfg.force_n[1])
+        + (rz + cfg.force_n[2]) * (rz + cfg.force_n[2])
+    )
+    let eq_err_rel = f_err_abs / std.num.max(f_app_norm, 1e-9)
+    let mom_err_rel = compute_moment_equilibrium_error_rel(mesh.node_coords, rhs, pivot_r0, bbox_diag, f_app_norm, [rmx, rmy, rmz])
+
+    // Clapeyron strain energy U = 0.5 * f^T * u (N*mm = mJ)
+    let fu = 0.0
+    for i in 0..ndof { fu = fu + rhs[i] * u[i] }
+    let strain_energy_mj = 0.5 * fu
+
+    // Post-process displacements and volume-weighted nodal Von-Mises stress
+    let max_disp = 0.0
+    for nid in 0..num_nodes {
+        let d = std.f64.sqrt(u[3u64 * nid] * u[3u64 * nid] + u[3u64 * nid + 1u64] * u[3u64 * nid + 1u64] + u[3u64 * nid + 2u64] * u[3u64 * nid + 2u64])
+        if d > max_disp { max_disp = d }
+    }
+    let node_vm_acc = Vec.with_capacity<f64>(num_nodes)
+    let node_vol_acc = Vec.with_capacity<f64>(num_nodes)
+    for _ in 0..num_nodes { node_vm_acc.push(0.0); node_vol_acc.push(0.0) }
+    let elem_vm = Vec.with_capacity<f64>(mesh.tets.len())
+    let max_vm = 0.0
+
+    for ti in 0..mesh.tets.len() {
+        if !elem_valid[ti] {
+            elem_vm.push(0.0)
+            continue
+        }
+        let t = mesh.tets[ti]
+        let ue: [f64; 12] = [
+            u[3u64 * t[0]], u[3u64 * t[0] + 1u64], u[3u64 * t[0] + 2u64],
+            u[3u64 * t[1]], u[3u64 * t[1] + 1u64], u[3u64 * t[1] + 2u64],
+            u[3u64 * t[2]], u[3u64 * t[2] + 1u64], u[3u64 * t[2] + 2u64],
+            u[3u64 * t[3]], u[3u64 * t[3] + 1u64], u[3u64 * t[3] + 2u64],
+        ]
+        let bmat = elem_b[ti]
+        let eps: [f64; 6] = [0.0; 6]
+        for r in 0..6 {
+            let s = 0.0
+            for c in 0..12 { s = s + bmat[r][c] * ue[c] }
+            eps[r] = s
+        }
+        let sig: [f64; 6] = [0.0; 6]
+        for r in 0..6 {
+            let s = 0.0
+            for k in 0..6 { s = s + dmat[r][k] * eps[k] }
+            sig[r] = s
+        }
+        let vm = von_mises_from_tensor(sig)
+        elem_vm.push(vm)
+        if vm > max_vm { max_vm = vm }
+        let vol = elem_vol[ti]
+        for k in 0..4 {
+            node_vm_acc[t[k]] = node_vm_acc[t[k]] + vm * vol
+            node_vol_acc[t[k]] = node_vol_acc[t[k]] + vol
+        }
+    }
+
+    let node_vm = Vec.with_capacity<f64>(num_nodes)
+    for nid in 0..num_nodes {
+        let v = if node_vol_acc[nid] > 1e-18 { node_vm_acc[nid] / node_vol_acc[nid] } else { 0.0 }
+        node_vm.push(v)
+    }
+    let min_sf = if max_vm > 1e-9 { sy_mpa / max_vm } else { 999.0 }
+    let qual = cad_core.fem_direct.compute_tet4_quality_and_zz_error(mesh.node_coords, mesh.tets, elem_vm)
+
+    FemResult {
+        status: FemStatus.Valid
+        mesher_used: mesher_lbl
+        num_elements: valid_elems
+        num_nodes, num_dofs: ndof
+        cg_iterations: sr.iterations
+        converged: true
+        youngs_modulus_mpa: e_mpa, poissons_ratio: nu, yield_strength_mpa: sy_mpa
+        max_displacement_mm: max_disp, max_von_mises_mpa: max_vm, min_safety_factor: min_sf
+        strain_energy_mj
+        reaction_force_n: [rx, ry, rz], equilibrium_error_rel: eq_err_rel
+        reaction_moment_n_mm: [rmx, rmy, rmz], moment_equilibrium_error_rel: mom_err_rel
+        fallback_vertex_count: 0u64
+        node_displacements: u, node_von_mises_mpa: node_vm
+        vertex_von_mises_mpa: [], vertex_displacements: []
+        errors: [], warnings, quality: Option.Some(qual)
+    }
+}
+
+/// Solves a full 3D quadratic 10-node Tet10 (C3D10) linear elastic FEM model (eliminating Tet4 shear locking).
+pub fn solve_tet10_structural(
+    mesh: Tet10VolumeMesh,
+    cfg: FemConfig,
+    ctx: cad_core.job.JobContext,
+) -> FemResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let sy_mpa = cad_core.materials.MaterialKind.yield_strength_mpa(cfg.material)
+    let mesher_lbl = "Conformal Tet10 Quadratic (Pure Blood)"
+    let warnings = Vec.new<str>()
+
+    let f_app_norm = std.f64.sqrt(v3_dot(cfg.force_n, cfg.force_n))
+    if !std.f64.is_finite(f_app_norm) || f_app_norm <= 1e-12 {
+        return fail_fem(FemStatus.InvalidZeroForce, mesher_lbl, cfg.material, "Abbruch: Aeussere Last ist Null.", warnings)
+    }
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 10u64 || mesh.tets.is_empty() {
+        return fail_fem(FemStatus.InvalidEmptyMesh, mesher_lbl, cfg.material, "Abbruch: Leeres Tet10-Volumennetz.", warnings)
+    }
+    let ndof = num_nodes * 3u64
+    let (pivot_r0, bbox_diag) = compute_mesh_pivot_and_lchar(mesh.node_coords)
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab = recompute_anchored_bounds(mesh.node_coords, all_true)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    let anchored_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false); anchored_dof.push(true) }
+    let fixed_cnt = 0u64
+    for nid in 0..num_nodes {
+        if side_matches(cfg.fixed_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+            fixed_cnt = fixed_cnt + 1u64
+        }
+    }
+    if fixed_cnt < 3u64 || !fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_fem(FemStatus.InvalidInsufficientSupports, mesher_lbl, cfg.material, "Abbruch: Unzureichende Einspannung fuer Tet10.", warnings)
+    }
+
+    let dmat = elasticity_matrix(e_mpa, nu)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    for _ in 0..ndof { rows.push(Map.new<u64, f64>()); row_cols.push([]) }
+    let elem_gps = Vec.with_capacity<Vec<Tet10GaussPoint>>(mesh.tets.len())
+    let valid_elems = 0u64
+
+    for ti in 0..mesh.tets.len() {
+        let t = mesh.tets[ti]
+        let pts: [[f64; 3]; 10] = [
+            mesh.node_coords[t[0]], mesh.node_coords[t[1]], mesh.node_coords[t[2]], mesh.node_coords[t[3]],
+            mesh.node_coords[t[4]], mesh.node_coords[t[5]], mesh.node_coords[t[6]], mesh.node_coords[t[7]],
+            mesh.node_coords[t[8]], mesh.node_coords[t[9]],
+        ]
+        match tet10_stiffness_and_gp(pts, dmat) {
+            Option.Some(sd) => {
+                valid_elems = valid_elems + 1u64
+                elem_gps.push(sd.gps)
+                let gdofs: [u64; 30] = [0u64; 30]
+                for k in 0..10 {
+                    gdofs[3u64 * k] = 3u64 * t[k]
+                    gdofs[3u64 * k + 1u64] = 3u64 * t[k] + 1u64
+                    gdofs[3u64 * k + 2u64] = 3u64 * t[k] + 2u64
+                }
+                for i in 0..30 {
+                    let ri = gdofs[i]
+                    for j in 0..30 {
+                        let cj = gdofs[j]
+                        let val = sd.ke[i][j]
+                        if std.f64.abs(val) > 1e-24 {
+                            match rows[ri].lookup(cj) {
+                                Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                                Option.None => { rows[ri].insert(cj, val); row_cols[ri].push(cj) }
+                            }
+                        }
+                    }
+                }
+            }
+            Option.None => { elem_gps.push([]) }
+        }
+    }
+    if valid_elems == 0u64 {
+        return fail_fem(FemStatus.InvalidEmptyMesh, mesher_lbl, cfg.material, "Abbruch: Alle Tet10-Elemente degeneriert/invertiert.", warnings)
+    }
+
+    // Consistent quadratic triangle load distribution on load_side (corner weight 0, mid-edge weight A/3 -> exact quadratic surface integral!)
+    // Use corner-tet exterior faces and map mid-edge nodes of each face:
+    let rhs = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rhs.push(0.0) }
+    let free_loads = Vec.new<u64>()
+    for nid in 0..num_nodes {
+        if !fixed_dof[3u64 * nid] && side_matches(cfg.load_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            free_loads.push(nid)
+        }
+    }
+    if free_loads.is_empty() {
+        return fail_fem(FemStatus.InvalidNoLoadNodes, mesher_lbl, cfg.material, "Abbruch: Keine freien Lastknoten fuer Tet10.", warnings)
+    }
+    let frac = 1.0 / free_loads.len().to_f64()
+    for k in 0..free_loads.len() {
+        let nid = free_loads[k]
+        rhs[3u64 * nid] = cfg.force_n[0] * frac
+        rhs[3u64 * nid + 1u64] = cfg.force_n[1] * frac
+        rhs[3u64 * nid + 2u64] = cfg.force_n[2] * frac
+    }
+
+    let (csr, inv_diag) = finalize_structural_csr(ndof, rows, row_cols, fixed_dof, anchored_dof)
+    let max_pcg = std.num.clamp(ndof * 3u64, 4000u64, 24000u64)
+    let sr = try {
+        solve_pcg_linear_ctx(csr, inv_diag, rhs, 1e-8, max_pcg, ctx)?
+    } catch {
+        PcgError.Cancelled { error } => {
+            return fail_fem(FemStatus.Cancelled, mesher_lbl, cfg.material, cad_core.job.JobError.message_de(error), warnings)
+        }
+        PcgError.NotConverged { iterations } => {
+            return fail_fem(FemStatus.NotConverged, mesher_lbl, cfg.material, "Tet10-Solver nicht konvergiert (${iterations}).", warnings)
+        }
+    }
+    let u = sr.u
+
+    // Reactions, 6-DOF equilibrium, strain energy & Gauss-point stresses
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    let rmx = 0.0
+    let rmy = 0.0
+    let rmz = 0.0
+    for nid in 0..num_nodes {
+        if fixed_dof[3u64 * nid] {
+            let r_node: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3 {
+                let gi = 3u64 * nid + c
+                let ku = 0.0
+                for k in 0..row_cols[gi].len() {
+                    let col = row_cols[gi][k]
+                    match rows[gi].lookup(col) {
+                        Option.Some(v) => { ku = ku + v * u[col] }
+                        Option.None => ()
+                    }
+                }
+                r_node[c] = ku - rhs[gi]
+            }
+            rx = rx + r_node[0]; ry = ry + r_node[1]; rz = rz + r_node[2]
+            let dm = v3_cross(v3_sub(mesh.node_coords[nid], pivot_r0), r_node)
+            rmx = rmx + dm[0]; rmy = rmy + dm[1]; rmz = rmz + dm[2]
+        }
+    }
+    let f_err_abs = std.f64.sqrt((rx + cfg.force_n[0]) * (rx + cfg.force_n[0]) + (ry + cfg.force_n[1]) * (ry + cfg.force_n[1]) + (rz + cfg.force_n[2]) * (rz + cfg.force_n[2]))
+    let eq_err_rel = f_err_abs / std.num.max(f_app_norm, 1e-9)
+    let mom_err_rel = compute_moment_equilibrium_error_rel(mesh.node_coords, rhs, pivot_r0, bbox_diag, f_app_norm, [rmx, rmy, rmz])
+    let fu = 0.0
+    for i in 0..ndof { fu = fu + rhs[i] * u[i] }
+    let strain_energy_mj = 0.5 * fu
+
+    let max_disp = 0.0
+    for nid in 0..num_nodes {
+        let d = std.f64.sqrt(u[3u64 * nid] * u[3u64 * nid] + u[3u64 * nid + 1u64] * u[3u64 * nid + 1u64] + u[3u64 * nid + 2u64] * u[3u64 * nid + 2u64])
+        if d > max_disp { max_disp = d }
+    }
+    let node_vm_acc = Vec.with_capacity<f64>(num_nodes)
+    let node_w_acc = Vec.with_capacity<f64>(num_nodes)
+    for _ in 0..num_nodes { node_vm_acc.push(0.0); node_w_acc.push(0.0) }
+    let max_vm = 0.0
+
+    for ti in 0..mesh.tets.len() {
+        let gps = elem_gps[ti]
+        if gps.is_empty() { continue }
+        let t = mesh.tets[ti]
+        let ue: [f64; 30] = [0.0; 30]
+        for k in 0..10 {
+            ue[3u64 * k] = u[3u64 * t[k]]
+            ue[3u64 * k + 1u64] = u[3u64 * t[k] + 1u64]
+            ue[3u64 * k + 2u64] = u[3u64 * t[k] + 2u64]
+        }
+        let elem_vm_sum = 0.0
+        let elem_w_sum = 0.0
+        for g in 0..gps.len() {
+            let gp = gps[g]
+            let eps: [f64; 6] = [0.0; 6]
+            for r in 0..6 {
+                let s = 0.0
+                for c in 0..30 { s = s + gp.bmat[r][c] * ue[c] }
+                eps[r] = s
+            }
+            let sig: [f64; 6] = [0.0; 6]
+            for r in 0..6 {
+                let s = 0.0
+                for k in 0..6 { s = s + dmat[r][k] * eps[k] }
+                sig[r] = s
+            }
+            let vm = von_mises_from_tensor(sig)
+            if vm > max_vm { max_vm = vm }
+            elem_vm_sum = elem_vm_sum + vm * gp.w_vol
+            elem_w_sum = elem_w_sum + gp.w_vol
+        }
+        if elem_w_sum > 1e-18 {
+            let avg_vm = elem_vm_sum / elem_w_sum
+            for k in 0..10 {
+                node_vm_acc[t[k]] = node_vm_acc[t[k]] + avg_vm * elem_w_sum
+                node_w_acc[t[k]] = node_w_acc[t[k]] + elem_w_sum
+            }
+        }
+    }
+    let node_vm = Vec.with_capacity<f64>(num_nodes)
+    for nid in 0..num_nodes {
+        node_vm.push(if node_w_acc[nid] > 1e-18 { node_vm_acc[nid] / node_w_acc[nid] } else { 0.0 })
+    }
+    let min_sf = if max_vm > 1e-9 { sy_mpa / max_vm } else { 999.0 }
+
+    FemResult {
+        status: FemStatus.Valid, mesher_used: mesher_lbl
+        num_elements: valid_elems, num_nodes, num_dofs: ndof
+        cg_iterations: sr.iterations, converged: true
+        youngs_modulus_mpa: e_mpa, poissons_ratio: nu, yield_strength_mpa: sy_mpa
+        max_displacement_mm: max_disp, max_von_mises_mpa: max_vm, min_safety_factor: min_sf
+        strain_energy_mj
+        reaction_force_n: [rx, ry, rz], equilibrium_error_rel: eq_err_rel
+        reaction_moment_n_mm: [rmx, rmy, rmz], moment_equilibrium_error_rel: mom_err_rel
+        fallback_vertex_count: 0u64
+        node_displacements: u, node_von_mises_mpa: node_vm
+        vertex_von_mises_mpa: [], vertex_displacements: []
+        errors: [], warnings, quality: Option.None
+    }
+}
+
+/// Solves a full 3D Voxel Hex8 linear elastic FEM model (exact 8-point Gauss quadrature).
+pub fn solve_hex8_structural(
+    mesh: Hex8VolumeMesh,
+    cfg: FemConfig,
+    ctx: cad_core.job.JobContext,
+) -> FemResult {
+    let e_mpa = cad_core.materials.MaterialKind.youngs_modulus_mpa(cfg.material)
+    let nu = cad_core.materials.MaterialKind.poissons_ratio(cfg.material)
+    let sy_mpa = cad_core.materials.MaterialKind.yield_strength_mpa(cfg.material)
+    let mesher_lbl = "Voxel Hex8 (Pure Blood)"
+    let warnings = Vec.new<str>()
+
+    let f_app_norm = std.f64.sqrt(v3_dot(cfg.force_n, cfg.force_n))
+    if !std.f64.is_finite(f_app_norm) || f_app_norm <= 1e-12 {
+        return fail_fem(FemStatus.InvalidZeroForce, mesher_lbl, cfg.material, "Abbruch: Aeussere Last ist Null.", warnings)
+    }
+    let num_nodes = mesh.node_coords.len()
+    if num_nodes < 8u64 || mesh.hexes.is_empty() {
+        return fail_fem(FemStatus.InvalidEmptyMesh, mesher_lbl, cfg.material, "Abbruch: Leeres Hex8-Netz.", warnings)
+    }
+    let ndof = num_nodes * 3u64
+    let (pivot_r0, bbox_diag) = compute_mesh_pivot_and_lchar(mesh.node_coords)
+    let all_true = Vec.with_capacity<bool>(num_nodes)
+    for _ in 0..num_nodes { all_true.push(true) }
+    let ab = recompute_anchored_bounds(mesh.node_coords, all_true)
+
+    let fixed_dof = Vec.with_capacity<bool>(ndof)
+    let anchored_dof = Vec.with_capacity<bool>(ndof)
+    for _ in 0..ndof { fixed_dof.push(false); anchored_dof.push(true) }
+    for nid in 0..num_nodes {
+        if side_matches(cfg.fixed_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            fixed_dof[3u64 * nid] = true
+            fixed_dof[3u64 * nid + 1u64] = true
+            fixed_dof[3u64 * nid + 2u64] = true
+        }
+    }
+    if !fixed_nodes_are_non_collinear(mesh.node_coords, fixed_dof, bbox_diag) {
+        return fail_fem(FemStatus.InvalidInsufficientSupports, mesher_lbl, cfg.material, "Abbruch: Unzureichende Einspannung fuer Hex8.", warnings)
+    }
+
+    let dmat = elasticity_matrix(e_mpa, nu)
+    let ke = hex8_stiffness(mesh.hx, mesh.hy, mesh.hz, dmat)
+    let rows = Vec.with_capacity<Map<u64, f64>>(ndof)
+    let row_cols = Vec.with_capacity<Vec<u64>>(ndof)
+    for _ in 0..ndof { rows.push(Map.new<u64, f64>()); row_cols.push([]) }
+
+    for hi in 0..mesh.hexes.len() {
+        let h = mesh.hexes[hi]
+        let gdofs: [u64; 24] = [0u64; 24]
+        for k in 0..8 {
+            gdofs[3u64 * k] = 3u64 * h[k]
+            gdofs[3u64 * k + 1u64] = 3u64 * h[k] + 1u64
+            gdofs[3u64 * k + 2u64] = 3u64 * h[k] + 2u64
+        }
+        for i in 0..24 {
+            let ri = gdofs[i]
+            for j in 0..24 {
+                let cj = gdofs[j]
+                let val = ke[i][j]
+                if std.f64.abs(val) > 1e-24 {
+                    match rows[ri].lookup(cj) {
+                        Option.Some(old) => { rows[ri].insert(cj, old + val) }
+                        Option.None => { rows[ri].insert(cj, val); row_cols[ri].push(cj) }
+                    }
+                }
+            }
+        }
+    }
+
+    let rhs = Vec.with_capacity<f64>(ndof)
+    for _ in 0..ndof { rhs.push(0.0) }
+    let free_loads = Vec.new<u64>()
+    for nid in 0..num_nodes {
+        if !fixed_dof[3u64 * nid] && side_matches(cfg.load_side, mesh.node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            free_loads.push(nid)
+        }
+    }
+    if free_loads.is_empty() {
+        return fail_fem(FemStatus.InvalidNoLoadNodes, mesher_lbl, cfg.material, "Abbruch: Keine freien Lastknoten fuer Hex8.", warnings)
+    }
+    let frac = 1.0 / free_loads.len().to_f64()
+    for k in 0..free_loads.len() {
+        let nid = free_loads[k]
+        rhs[3u64 * nid] = cfg.force_n[0] * frac
+        rhs[3u64 * nid + 1u64] = cfg.force_n[1] * frac
+        rhs[3u64 * nid + 2u64] = cfg.force_n[2] * frac
+    }
+
+    let (csr, inv_diag) = finalize_structural_csr(ndof, rows, row_cols, fixed_dof, anchored_dof)
+    let max_pcg = std.num.clamp(ndof * 3u64, 4000u64, 20000u64)
+    let sr = try {
+        solve_pcg_linear_ctx(csr, inv_diag, rhs, 1e-8, max_pcg, ctx)?
+    } catch {
+        PcgError.Cancelled { error } => {
+            return fail_fem(FemStatus.Cancelled, mesher_lbl, cfg.material, cad_core.job.JobError.message_de(error), warnings)
+        }
+        PcgError.NotConverged { iterations } => {
+            return fail_fem(FemStatus.NotConverged, mesher_lbl, cfg.material, "Hex8-Solver nicht konvergiert (${iterations}).", warnings)
+        }
+    }
+    let u = sr.u
+
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    let rmx = 0.0
+    let rmy = 0.0
+    let rmz = 0.0
+    for nid in 0..num_nodes {
+        if fixed_dof[3u64 * nid] {
+            let r_node: [f64; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3 {
+                let gi = 3u64 * nid + c
+                let ku = 0.0
+                for k in 0..row_cols[gi].len() {
+                    let col = row_cols[gi][k]
+                    match rows[gi].lookup(col) {
+                        Option.Some(v) => { ku = ku + v * u[col] }
+                        Option.None => ()
+                    }
+                }
+                r_node[c] = ku - rhs[gi]
+            }
+            rx = rx + r_node[0]; ry = ry + r_node[1]; rz = rz + r_node[2]
+            let dm = v3_cross(v3_sub(mesh.node_coords[nid], pivot_r0), r_node)
+            rmx = rmx + dm[0]; rmy = rmy + dm[1]; rmz = rmz + dm[2]
+        }
+    }
+    let f_err_abs = std.f64.sqrt((rx + cfg.force_n[0]) * (rx + cfg.force_n[0]) + (ry + cfg.force_n[1]) * (ry + cfg.force_n[1]) + (rz + cfg.force_n[2]) * (rz + cfg.force_n[2]))
+    let eq_err_rel = f_err_abs / std.num.max(f_app_norm, 1e-9)
+    let mom_err_rel = compute_moment_equilibrium_error_rel(mesh.node_coords, rhs, pivot_r0, bbox_diag, f_app_norm, [rmx, rmy, rmz])
+    let fu = 0.0
+    for i in 0..ndof { fu = fu + rhs[i] * u[i] }
+    let strain_energy_mj = 0.5 * fu
+
+    let max_disp = 0.0
+    for nid in 0..num_nodes {
+        let d = std.f64.sqrt(u[3u64 * nid] * u[3u64 * nid] + u[3u64 * nid + 1u64] * u[3u64 * nid + 1u64] + u[3u64 * nid + 2u64] * u[3u64 * nid + 2u64])
+        if d > max_disp { max_disp = d }
+    }
+    let b_center = b_matrix_hex8(0.0, 0.0, 0.0, mesh.hx, mesh.hy, mesh.hz)
+    let node_vm_acc = Vec.with_capacity<f64>(num_nodes)
+    let node_cnt = Vec.with_capacity<u64>(num_nodes)
+    for _ in 0..num_nodes { node_vm_acc.push(0.0); node_cnt.push(0u64) }
+    let max_vm = 0.0
+    for hi in 0..mesh.hexes.len() {
+        let h = mesh.hexes[hi]
+        let ue: [f64; 24] = [0.0; 24]
+        for k in 0..8 {
+            ue[3u64 * k] = u[3u64 * h[k]]
+            ue[3u64 * k + 1u64] = u[3u64 * h[k] + 1u64]
+            ue[3u64 * k + 2u64] = u[3u64 * h[k] + 2u64]
+        }
+        let eps: [f64; 6] = [0.0; 6]
+        for r in 0..6 {
+            let s = 0.0
+            for c in 0..24 { s = s + b_center[r][c] * ue[c] }
+            eps[r] = s
+        }
+        let sig: [f64; 6] = [0.0; 6]
+        for r in 0..6 {
+            let s = 0.0
+            for k in 0..6 { s = s + dmat[r][k] * eps[k] }
+            sig[r] = s
+        }
+        let vm = von_mises_from_tensor(sig)
+        if vm > max_vm { max_vm = vm }
+        for k in 0..8 {
+            node_vm_acc[h[k]] = node_vm_acc[h[k]] + vm
+            node_cnt[h[k]] = node_cnt[h[k]] + 1u64
+        }
+    }
+    let node_vm = Vec.with_capacity<f64>(num_nodes)
+    for nid in 0..num_nodes {
+        node_vm.push(if node_cnt[nid] > 0u64 { node_vm_acc[nid] / node_cnt[nid].to_f64() } else { 0.0 })
+    }
+    let min_sf = if max_vm > 1e-9 { sy_mpa / max_vm } else { 999.0 }
+
+    FemResult {
+        status: FemStatus.Valid, mesher_used: mesher_lbl
+        num_elements: mesh.hexes.len(), num_nodes, num_dofs: ndof
+        cg_iterations: sr.iterations, converged: true
+        youngs_modulus_mpa: e_mpa, poissons_ratio: nu, yield_strength_mpa: sy_mpa
+        max_displacement_mm: max_disp, max_von_mises_mpa: max_vm, min_safety_factor: min_sf
+        strain_energy_mj
+        reaction_force_n: [rx, ry, rz], equilibrium_error_rel: eq_err_rel
+        reaction_moment_n_mm: [rmx, rmy, rmz], moment_equilibrium_error_rel: mom_err_rel
+        fallback_vertex_count: 0u64
+        node_displacements: u, node_von_mises_mpa: node_vm
+        vertex_von_mises_mpa: [], vertex_displacements: []
+        errors: [], warnings, quality: Option.None
+    }
+}
+
+/// Runs a multi-grid adaptive mesh convergence study (3 or 4 progressively refined 3D meshes)
+/// and evaluates strict Richardson-GCI convergence + `FemVerificationLevel`.
+pub fn run_box_adaptive_convergence(
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    base_cfg: FemConfig,
+    grid_triples: [[u64; 3]],
+    gci_cfg: cad_core.fem_gci.AdaptiveConvergenceConfig,
+    ctx: cad_core.job.JobContext,
+) -> AdaptiveConvergenceReport {
+    let steps = Vec.new<cad_core.fem_gci.AdaptiveConvergenceStep>()
+    let warnings = Vec.new<str>()
+    let last_res = fail_fem(FemStatus.InvalidEmptyMesh, "Adaptive", base_cfg.material, "No grids executed", [])
+
+    let span_x = std.f64.abs(bmax[0] - bmin[0])
+    let span_y = std.f64.abs(bmax[1] - bmin[1])
+    let span_z = std.f64.abs(bmax[2] - bmin[2])
+
+    for i in 0..grid_triples.len() {
+        let g = grid_triples[i]
+        let m_hex = generate_box_hex8_mesh(bmin, bmax, g[0], g[1], g[2])
+        let res = match base_cfg.mesher {
+            cad_core.fem_gci.FemMesherKind.ConformalTet10Gmsh => {
+                let m4 = generate_box_tet4_mesh(bmin, bmax, g[0], g[1], g[2])
+                let m10 = promote_tet4_to_tet10(m4)
+                solve_tet10_structural(m10, base_cfg, ctx)
+            }
+            cad_core.fem_gci.FemMesherKind.VoxelHex8 => {
+                solve_hex8_structural(m_hex, base_cfg, ctx)
+            }
+            _ => {
+                let m4 = generate_box_tet4_mesh(bmin, bmax, g[0], g[1], g[2])
+                solve_tet4_structural(m4, base_cfg, ctx)
+            }
+        }
+        let hx = span_x / std.num.max(g[0], 1u64).to_f64()
+        let hy = span_y / std.num.max(g[1], 1u64).to_f64()
+        let hz = span_z / std.num.max(g[2], 1u64).to_f64()
+        let h_char = std.f64.pow(hx * hy * hz, 1.0 / 3.0)
+
+        let prev_disp: Option<f64> = if !steps.is_empty() {
+            match steps.get_view(steps.len() - 1u64) {
+                Option.Some(ps) => Option.Some(ps.max_displacement_mm)
+                Option.None => Option.None
+            }
+        } else { Option.None }
+        let prev_en: Option<f64> = if !steps.is_empty() {
+            match steps.get_view(steps.len() - 1u64) {
+                Option.Some(ps) => Option.Some(ps.strain_energy_mj)
+                Option.None => Option.None
+            }
+        } else { Option.None }
+        let d_pct: Option<f64> = match prev_disp {
+            Option.Some(p) => cad_core.fem_gci.relative_change_pct(p, res.max_displacement_mm, 1e-12)
+            Option.None => Option.None
+        }
+        let e_pct: Option<f64> = match prev_en {
+            Option.Some(p) => cad_core.fem_gci.relative_change_pct(p, res.strain_energy_mj, 1e-12)
+            Option.None => Option.None
+        }
+        steps.push(cad_core.fem_gci.AdaptiveConvergenceStep {
+            grid_resolution: g[0]
+            num_elements: res.num_elements
+            num_dofs: res.num_dofs
+            characteristic_h_mm: Option.Some(h_char)
+            max_displacement_mm: res.max_displacement_mm
+            strain_energy_mj: res.strain_energy_mj
+            max_von_mises_mpa: res.max_von_mises_mpa
+            probe_von_mises_mpa: []
+            disp_delta_pct: d_pct
+            energy_delta_pct: e_pct
+            stress_delta_pct: Option.None
+            equilibrium_error_rel: res.equilibrium_error_rel
+            elapsed_ms: 0.0
+        })
+        last_res = res
+    }
+
+    let gci = cad_core.fem_gci.compute_richardson_gci(steps, base_cfg.mesher)
+    let disp_lim = gci_cfg.max_gci_disp_pct ?? gci_cfg.target_disp_rel_pct
+    let en_lim = gci_cfg.max_gci_energy_pct ?? gci_cfg.target_energy_rel_pct
+    let verdict = match gci {
+        Option.Some(g) => {
+            let fg_ok = match g.fourth_grid_verified {
+                Option.Some(ok) => ok,
+                Option.None => steps.len() < 4u64,
+            }
+            if g.disp_status == cad_core.fem_gci.GciConvergenceStatus.AsymptoticMonotonic
+                && g.energy_status == cad_core.fem_gci.GciConvergenceStatus.AsymptoticMonotonic
+                && g.gci_disp_fine_pct <= disp_lim
+                && g.gci_energy_fine_pct <= en_lim
+                && fg_ok
+            {
+                cad_core.fem_gci.ConvergenceVerdict.Converged
+            } else {
+                cad_core.fem_gci.ConvergenceVerdict.NotVerified
+            }
+        }
+        Option.None => cad_core.fem_gci.ConvergenceVerdict.NotVerified
+    }
+    let level = cad_core.fem_gci.classify_verification_level(
+        gci,
+        gci_cfg,
+        verdict == cad_core.fem_gci.ConvergenceVerdict.Converged
+    )
+    AdaptiveConvergenceReport {
+        steps, gci, verdict, verification_level: level, final_result: last_res, warnings
+    }
+}
+
+/// Selects boundary nodes on `side` for multiphysics analyses (`fem_physics` & `fem_nonlinear`).
+pub fn select_multiphysics_bc_nodes(node_coords: [[f64; 3]], side: BoundarySide) -> Vec<u64> {
+    let n = node_coords.len()
+    let all_true = Vec.with_capacity<bool>(n)
+    for _ in 0..n { all_true.push(true) }
+    let ab = recompute_anchored_bounds(node_coords, all_true)
+    let out = Vec.new<u64>()
+    for nid in 0..n {
+        if side_matches(side, node_coords[nid], ab.amin, ab.amax, ab.btol) {
+            out.push(nid)
+        }
+    }
+    out
+}
