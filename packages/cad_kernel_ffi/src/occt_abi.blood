@@ -138,8 +138,79 @@ pub struct OcctMutexProfile {
     pub max_wait_ns: u64
 }
 
+@repr(C)
+pub struct OcctFaceInfo {
+    pub face_id: u32
+    pub surface_kind: u8
+    pub is_planar: u8
+    pub is_cylindrical: u8
+    pub is_internal: u8
+    pub radius_mm: f64
+    pub area_mm2: f64
+    pub cx: f64
+    pub cy: f64
+    pub cz: f64
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+@repr(C)
+pub struct OcctEdgeInfo {
+    pub edge_id: u32
+    pub curve_kind: u8
+    pub adj_face_a: u32
+    pub adj_face_b: u32
+    pub length_mm: f64
+    pub radius_mm: f64
+    pub p0_x: f64
+    pub p0_y: f64
+    pub p0_z: f64
+    pub p1_x: f64
+    pub p1_y: f64
+    pub p1_z: f64
+    pub mid_x: f64
+    pub mid_y: f64
+    pub mid_z: f64
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctTessellationMeta {
+    pub mesh_handle: u64
+    pub num_vertices: u64
+    pub num_indices: u64
+    pub num_triangles: u64
+    pub num_faces: u32
+    pub num_edges: u32
+    pub watertight: u8
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctFaceHistoryEntry {
+    pub old_face_id: u32
+    pub new_face_id: u32
+    pub status: u8
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctPmiGdtEntry {
+    pub face_id: u32
+    pub symbol_code: u8
+    pub datum_letter: u8
+    pub tolerance_mm: f64
+}
+
 // ---------------------------------------------------------------------------
-// 2. OpenCASCADE C-ABI Extern Service
+// 2. OpenCASCADE C-ABI Extern Service (42 Native C-ABI Entry Points)
 //    Opaque shape handles are represented as non-null u64 handles (0 = error).
 // ---------------------------------------------------------------------------
 
@@ -152,15 +223,50 @@ pub extern service OcctBridge {
     fn fuse(a: u64, b: u64) -> u64 = "occt_fuse"
     fn cut(base: u64, tool: u64) -> u64 = "occt_cut"
     fn intersect(a: u64, b: u64) -> u64 = "occt_intersect"
+    fn boolean_with_recovery(
+        op_code: u8,
+        a: u64,
+        b: u64,
+        max_allowed_fuzzy_mm: f64,
+        mut out_recovery: [OcctBooleanRecovery],
+        mut out_hist: [OcctFaceHistoryEntry],
+        mut out_hist_count: [u32],
+    ) -> u64 = "occt_boolean_with_recovery"
     fn fillet(shape: u64, edge_ids: [u32], radius_mm: f64) -> u64 = "occt_fillet"
+    fn fillet_variable(shape: u64, edge_id: u32, r_start_mm: f64, r_end_mm: f64) -> u64 = "occt_fillet_variable"
     fn chamfer(shape: u64, edge_ids: [u32], distance_mm: f64) -> u64 = "occt_chamfer"
+    fn chamfer_asymmetric(shape: u64, edge_ids: [u32], dist1_mm: f64, dist2_mm: f64) -> u64 = "occt_chamfer_asymmetric"
     fn shell(shape: u64, remove_face_ids: [u32], thickness_mm: f64) -> u64 = "occt_shell"
+    fn loft_circles(frame: OcctPlaneFrame, bottom_dia: f64, mid_dia: f64, top_dia: f64, height: f64, ruled: u8) -> u64 = "occt_loft_circles"
+    fn sweep_pipe(spine_xyz: [f64], outer_radius: f64, inner_radius: f64) -> u64 = "occt_sweep_pipe"
+    fn draft_faces(shape: u64, neutral_frame: OcctPlaneFrame, angle_deg: f64, face_ids: [u32]) -> u64 = "occt_draft_faces"
+    fn mirror(shape: u64, plane_frame: OcctPlaneFrame, fuse_with_original: u8) -> u64 = "occt_mirror"
+    fn transform_translate_rotate(shape: u64, tx: f64, ty: f64, tz: f64, rx_deg: f64, ry_deg: f64, rz_deg: f64) -> u64 = "occt_transform_translate_rotate"
+    fn sew_faces(shape: u64, tolerance_mm: f64) -> u64 = "occt_sew_faces"
     fn deep_heal(shape: u64, mut out_report: [OcctDeepHeal]) -> u64 = "occt_deep_heal"
     fn mass_properties(shape: u64, mut out_props: [OcctMassProps]) -> i32 = "occt_mass_properties"
     fn inertia_tensor(shape: u64, mut out_inertia: [OcctInertiaProps]) -> i32 = "occt_inertia_tensor"
     fn project_point_brep(shape: u64, pt: OcctVec3, mut out_proj: [OcctBrepProjection]) -> i32 = "occt_project_point_brep"
+    fn classify_points_in_solid(shape: u64, pts_xyz: [f64], tolerance_mm: f64, mut out_states: [u8]) -> i32 = "occt_classify_points_in_solid"
+    fn get_min_edge_length(shape: u64) -> f64 = "occt_get_min_edge_length"
+    fn validate_shape(shape: u64) -> u8 = "occt_validate_shape"
+    fn inspect_faces(shape: u64, mut out_faces: [OcctFaceInfo]) -> i32 = "occt_inspect_faces"
+    fn inspect_edges(shape: u64, mut out_edges: [OcctEdgeInfo]) -> i32 = "occt_inspect_edges"
+    fn tessellate_prepare(shape: u64, linear_deflection_mm: f64, angular_deflection_rad: f64, mut out_meta: [OcctTessellationMeta]) -> i32 = "occt_tessellate_prepare"
+    fn tessellate_copy_mesh(
+        mesh_handle: u64,
+        mut out_positions_xyz: [f64],
+        mut out_normals_xyz: [f64],
+        mut out_indices: [u32],
+        mut out_tri_face_ids: [u32],
+    ) -> i32 = "occt_tessellate_copy_mesh"
+    fn tessellate_free(mesh_handle: u64) = "occt_tessellate_free"
     fn export_step_ap242(shape: u64, path: std.ffi.CStr) -> i32 = "occt_export_step_ap242"
+    fn export_step_ap242_pmi(shape: u64, part_name: std.ffi.CStr, entries: [OcctPmiGdtEntry], path: std.ffi.CStr) -> i32 = "occt_export_step_ap242_pmi"
     fn import_step(path: std.ffi.CStr) -> u64 = "occt_import_step"
+    fn export_iges(shape: u64, path: std.ffi.CStr) -> i32 = "occt_export_iges"
+    fn import_iges(path: std.ffi.CStr) -> u64 = "occt_import_iges"
+    fn export_stl(shape: u64, path: std.ffi.CStr, linear_deflection_mm: f64) -> i32 = "occt_export_stl"
     fn free_shape(shape: u64) = "occt_free_shape"
     fn get_mutex_profile(mut out_prof: [OcctMutexProfile]) = "occt_get_mutex_profile"
     fn reset_mutex_profile() = "occt_reset_mutex_profile"
