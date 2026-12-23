@@ -1,0 +1,1411 @@
+namespace cad_sketch.sketch_ops
+
+// ============================================================================
+// Complete 2D Sketch Entity Constructors, Validation, Editing Operations
+// (Trim, Split, Extend, Fillet, Chamfer, Offset, Mirror, Linear & Circular
+// Patterns), Relation Inference, Centripetal Catmull-Rom Spline Evaluation
+// & 2D DXF Round-Trip (1:1 Port of crates/hainbuch-sketch/src/lib.rs)
+// ============================================================================
+
+const PI: f64 = 3.14159265358979323846
+const TAU: f64 = 6.28318530717958647692
+const DEG_TO_RAD: f64 = 0.01745329251994329577
+
+pub struct SketchOpError {
+    pub message: str,
+}
+
+@derive(std.Copy)
+pub enum ProjectedInput2D {
+    Line { x0: f64, y0: f64, x1: f64, y1: f64 },
+    Circle { cx: f64, cy: f64, radius: f64 },
+    Arc3Pt { x0: f64, y0: f64, xm: f64, ym: f64, x1: f64, y1: f64 },
+}
+
+@derive(std.Copy)
+pub struct CircumcircleResult {
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub ccw: bool,
+}
+
+@derive(std.Copy)
+pub struct SegHit {
+    pub t: f64,
+    pub u: f64,
+}
+
+fn next_eid(mut sk: cad_sketch.sketch2d.Sketch2D) -> u32 {
+    let max_e = 0u32
+    for i in 0..sk.entities.len() {
+        let id = cad_sketch.sketch2d.SketchEntity.id(sk.entities[i])
+        if id > max_e { max_e = id }
+    }
+    let cand = if sk.next_entity_id > 1u32 { sk.next_entity_id } else { 1u32 }
+    if cand <= max_e { cand = max_e + 1u32 }
+    sk.next_entity_id = cand + 1u32
+    cand
+}
+
+pub fn is_valid_coord(v: f64) -> bool {
+    std.f64.is_finite(v) && std.f64.abs(v) <= cad_sketch.sketch2d.MAX_SKETCH_DIM_MM
+}
+
+pub fn is_valid_xy(p: [f64; 2]) -> bool {
+    is_valid_coord(p[0]) && is_valid_coord(p[1])
+}
+
+pub fn is_valid_pos_dim(v: f64) -> bool {
+    std.f64.is_finite(v) && v > 1e-4 && v <= cad_sketch.sketch2d.MAX_SKETCH_DIM_MM
+}
+
+fn rem_euclid_tau(x: f64) -> f64 {
+    let r = x - std.f64.floor(x / TAU) * TAU
+    if r < 0.0 { r + TAU } else { r }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Centripetal Catmull-Rom 2D Spline Evaluation & Analytic Geometry Helpers
+// ---------------------------------------------------------------------------
+
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+fn lerp2(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+fn catmull_rom_2d(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], u: f64) -> [f64; 2] {
+    let d12 = dist2(p1, p2)
+    if d12 < 1e-9 { return lerp2(p1, p2, u) }
+    let dt01 = std.num.max(std.f64.sqrt(dist2(p0, p1)), 1e-6)
+    let dt12 = std.f64.sqrt(d12)
+    let dt23 = std.num.max(std.f64.sqrt(dist2(p2, p3)), 1e-6)
+    let t0 = 0.0
+    let t1 = dt01
+    let t2 = t1 + dt12
+    let t3 = t2 + dt23
+    let t = t1 + u * (t2 - t1)
+    let a1 = lerp2(p0, p1, (t - t0) / (t1 - t0))
+    let a2 = lerp2(p1, p2, (t - t1) / (t2 - t1))
+    let a3 = lerp2(p2, p3, (t - t2) / (t3 - t2))
+    let b1 = lerp2(a1, a2, (t - t0) / (t2 - t0))
+    let b2 = lerp2(a2, a3, (t - t1) / (t3 - t1))
+    lerp2(b1, b2, (t - t1) / (t2 - t1))
+}
+
+/// Evaluates a deterministic C1-continuous centripetal Catmull-Rom interpolating cubic spline.
+pub fn evaluate_spline_2d(pts: [[f64; 2]], closed: bool, samples_per_span: u64) -> Vec<[f64; 2]> {
+    let n = pts.len()
+    if n == 0u64 { return [] }
+    for i in 0..n {
+        if !std.f64.is_finite(pts[i][0]) || !std.f64.is_finite(pts[i][1]) { return [] }
+    }
+    if n == 1u64 { return [pts[0]] }
+    let steps = std.num.clamp(samples_per_span, 1u64, 256u64)
+    let steps_f = steps.to_f64()
+
+    if n == 2u64 {
+        let out = Vec.with_capacity<[f64; 2]>(if closed { 2u64 * steps } else { steps + 1u64 })
+        for s in 0..steps { out.push(lerp2(pts[0], pts[1], s.to_f64() / steps_f)) }
+        if closed {
+            for s in 0..steps { out.push(lerp2(pts[1], pts[0], s.to_f64() / steps_f)) }
+        } else {
+            out.push(pts[1])
+        }
+        return out
+    }
+
+    if closed {
+        let out = Vec.with_capacity<[f64; 2]>(n * steps)
+        for i in 0..n {
+            let p0 = pts[(i + n - 1u64) % n]
+            let p1 = pts[i]
+            let p2 = pts[(i + 1u64) % n]
+            let p3 = pts[(i + 2u64) % n]
+            for s in 0..steps {
+                out.push(catmull_rom_2d(p0, p1, p2, p3, s.to_f64() / steps_f))
+            }
+        }
+        out
+    } else {
+        let out = Vec.with_capacity<[f64; 2]>((n - 1u64) * steps + 1u64)
+        for i in 0..(n - 1u64) {
+            let p1 = pts[i]
+            let p2 = pts[i + 1u64]
+            let p0: [f64; 2] = if i == 0u64 { [2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1]] } else { pts[i - 1u64] }
+            let p3: [f64; 2] = if i + 2u64 >= n { [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1]] } else { pts[i + 2u64] }
+            for s in 0..steps {
+                out.push(catmull_rom_2d(p0, p1, p2, p3, s.to_f64() / steps_f))
+            }
+        }
+        out.push(pts[n - 1u64])
+        out
+    }
+}
+
+pub fn polygon_signed_area(pts: [[f64; 2]]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let s = 0.0
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1u64) % n]
+        s = s + (p[0] * q[1] - q[0] * p[1])
+    }
+    0.5 * s
+}
+
+pub fn circumcircle_3pt(p1: [f64; 2], pm: [f64; 2], p2: [f64; 2]) -> Option<CircumcircleResult> {
+    let ax = p1[0]; let ay = p1[1]
+    let bx = pm[0]; let by = pm[1]
+    let cx = p2[0]; let cy = p2[1]
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if !std.f64.is_finite(d) || std.f64.abs(d) < 1e-9 { return Option.None }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let r = dist2([ux, uy], p1)
+    if !std.f64.is_finite(r) || r < 1e-6 || r > 1e7 { return Option.None }
+    let a1 = std.f64.atan2(ay - uy, ax - ux)
+    let am = std.f64.atan2(by - uy, bx - ux)
+    let a_end = std.f64.atan2(cy - uy, cx - ux)
+    let ccw = rem_euclid_tau(am - a1) <= rem_euclid_tau(a_end - a1) + 1e-6
+    Option.Some(CircumcircleResult { center: [ux, uy], radius: r, ccw })
+}
+
+pub fn arc_sweep_angle(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> f64 {
+    let a0 = std.f64.atan2(start[1] - center[1], start[0] - center[0])
+    let a1 = std.f64.atan2(end[1] - center[1], end[0] - center[0])
+    let sw = if ccw { rem_euclid_tau(a1 - a0) } else { rem_euclid_tau(a0 - a1) }
+    if sw < 1e-9 { TAU } else { sw }
+}
+
+pub fn arc_midpoint(center: [f64; 2], start: [f64; 2], end: [f64; 2], ccw: bool) -> [f64; 2] {
+    let r = dist2(center, start)
+    let a0 = std.f64.atan2(start[1] - center[1], start[0] - center[0])
+    let sw = arc_sweep_angle(center, start, end, ccw)
+    let am = if ccw { a0 + 0.5 * sw } else { a0 - 0.5 * sw }
+    [center[0] + r * std.f64.cos(am), center[1] + r * std.f64.sin(am)]
+}
+
+/// Parametric intersection `(t, u)` of segments `[a, b]` and `[c, d]` (`t, u in [0, 1]`).
+pub fn seg_seg_intersection(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Option<SegHit> {
+    let r = [b[0] - a[0], b[1] - a[1]]
+    let s = [d[0] - c[0], d[1] - c[1]]
+    let rxs = r[0] * s[1] - r[1] * s[0]
+    if std.f64.abs(rxs) < 1e-12 { return Option.None }
+    let qmp = [c[0] - a[0], c[1] - a[1]]
+    let t = (qmp[0] * s[1] - qmp[1] * s[0]) / rxs
+    let u = (qmp[0] * r[1] - qmp[1] * r[0]) / rxs
+    if t >= -1e-9 && t <= 1.0 + 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+        Option.Some(SegHit { t: std.num.clamp(t, 0.0, 1.0), u: std.num.clamp(u, 0.0, 1.0) })
+    } else {
+        Option.None
+    }
+}
+
+/// Parametric intersections `t in (0, 1)` of segment `[a, b]` with circle `(c, r)`.
+pub fn seg_circle_intersections(a: [f64; 2], b: [f64; 2], c: [f64; 2], r: f64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let fx = a[0] - c[0]
+    let fy = a[1] - c[1]
+    let qa = dx * dx + dy * dy
+    if qa < 1e-18 { return out }
+    let qb = 2.0 * (fx * dx + fy * dy)
+    let qc = fx * fx + fy * fy - r * r
+    let disc = qb * qb - 4.0 * qa * qc
+    if disc < -1e-12 { return out }
+    let sd = std.f64.sqrt(std.num.max(disc, 0.0))
+    let t1 = (-qb - sd) / (2.0 * qa)
+    let t2 = (-qb + sd) / (2.0 * qa)
+    if t1 > 1e-6 && t1 < 1.0 - 1e-6 { out.push(t1) }
+    if t2 > 1e-6 && t2 < 1.0 - 1e-6 && std.f64.abs(t2 - t1) > 1e-6 { out.push(t2) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full Entity Constructors & Input Validation
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq)
+pub enum ArcSweepDir {
+    Ccw,
+    Cw,
+}
+
+@derive(std.Copy, std.Eq)
+pub enum SplineClosure {
+    Open,
+    Closed,
+}
+
+pub fn add_arc(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    center: u32,
+    start: u32,
+    end: u32,
+    dir: ArcSweepDir,
+    construction: bool,
+) -> u32 {
+    let id = next_eid(mut sk)
+    let ccw = dir == ArcSweepDir.Ccw
+    sk.entities.push(cad_sketch.sketch2d.SketchEntity.Arc { id, center, start, end, ccw, construction })
+    id
+}
+
+pub fn add_arc_3pt(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    p1: [f64; 2],
+    pm: [f64; 2],
+    p2: [f64; 2],
+    construction: bool,
+) -> Option<u32> {
+    match circumcircle_3pt(p1, pm, p2) {
+        Option.Some(cc) => {
+            let pc = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, cc.center[0], cc.center[1], false)
+            let ps = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, p1[0], p1[1], false)
+            let pe = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, p2[0], p2[1], false)
+            let dir = if cc.ccw { ArcSweepDir.Ccw } else { ArcSweepDir.Cw }
+            Option.Some(add_arc(mut sk, pc, ps, pe, dir, construction))
+        }
+        Option.None => Option.None
+    }
+}
+
+pub fn add_slot(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    x1: f64, y1: f64, x2: f64, y2: f64, width: f64,
+    construction: bool,
+) -> u32 {
+    let id = next_eid(mut sk)
+    sk.entities.push(cad_sketch.sketch2d.SketchEntity.Slot { id, x1, y1, x2, y2, width, construction })
+    id
+}
+
+pub fn add_ellipse(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    cx: f64, cy: f64, rx: f64, ry: f64, rotation_rad: f64,
+    construction: bool,
+) -> u32 {
+    let cid = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, cx, cy, false)
+    let id = next_eid(mut sk)
+    sk.entities.push(cad_sketch.sketch2d.SketchEntity.Ellipse { id, center: cid, rx, ry, rotation_rad, construction })
+    id
+}
+
+pub fn add_spline(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    pts: [[f64; 2]],
+    closure: SplineClosure,
+    construction: bool,
+) -> u32 {
+    let cp_ids = Vec.with_capacity<u32>(pts.len())
+    for i in 0..pts.len() {
+        cp_ids.push(cad_sketch.sketch2d.Sketch2D.add_point(mut sk, pts[i][0], pts[i][1], false))
+    }
+    let id = next_eid(mut sk)
+    let closed = closure == SplineClosure.Closed
+    sk.entities.push(cad_sketch.sketch2d.SketchEntity.Spline { id, control_points: cp_ids, closed, construction })
+    id
+}
+
+pub fn add_centerline(mut sk: cad_sketch.sketch2d.Sketch2D, x1: f64, y1: f64, x2: f64, y2: f64) -> u32 {
+    let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x1, y1, false)
+    let p2 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x2, y2, false)
+    cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p1, p2, true)
+}
+
+/// Adds a regular `sides`-gon centered at `(cx, cy)` with circumradius `radius` and start angle `angle_deg`.
+pub fn add_polygon(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    cx: f64, cy: f64, radius: f64, sides: u32, angle_deg: f64, construction: bool,
+) -> Vec<u32> {
+    let n = if sides < 3u32 { 3u64 } else { sides.to_u64() }
+    let pt_ids = Vec.with_capacity<u32>(n)
+    let a0 = angle_deg * DEG_TO_RAD
+    for i in 0..n {
+        let a = a0 + i.to_f64() * TAU / n.to_f64()
+        pt_ids.push(cad_sketch.sketch2d.Sketch2D.add_point(mut sk, cx + radius * std.f64.cos(a), cy + radius * std.f64.sin(a), false))
+    }
+    let line_ids = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        let j = (i + 1u64) % n
+        line_ids.push(cad_sketch.sketch2d.Sketch2D.add_line(mut sk, pt_ids[i], pt_ids[j], construction))
+    }
+    line_ids
+}
+
+pub fn add_projected_entities(mut sk: cad_sketch.sketch2d.Sketch2D, inputs: [ProjectedInput2D], construction: bool) -> Vec<u32> {
+    let created = Vec.new<u32>()
+    for i in 0..inputs.len() {
+        match inputs[i] {
+            ProjectedInput2D.Line { x0, y0, x1, y1 } => {
+                let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x0, y0, true)
+                let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x1, y1, true)
+                created.push(cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, construction))
+            }
+            ProjectedInput2D.Circle { cx, cy, radius } => {
+                if is_valid_pos_dim(radius) {
+                    created.push(cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, cx, cy, radius, construction))
+                }
+            }
+            ProjectedInput2D.Arc3Pt { x0, y0, xm, ym, x1, y1 } => {
+                match add_arc_3pt(mut sk, [x0, y0], [xm, ym], [x1, y1], construction) {
+                    Option.Some(id) => { created.push(id) }
+                    Option.None => ()
+                }
+            }
+        }
+    }
+    created
+}
+
+pub fn validate_inputs(sk: cad_sketch.sketch2d.Sketch2D) -> Vec<str> {
+    let errs = Vec.new<str>()
+    for i in 0..sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Point { id, x, y, .. } => {
+                if !is_valid_xy([x, y]) { errs.push("Point #${id} has non-finite or out-of-range coordinates") }
+            }
+            cad_sketch.sketch2d.SketchEntity.Circle { id, radius, .. } => {
+                if !is_valid_pos_dim(radius) { errs.push("Circle #${id} has invalid radius ${radius}") }
+            }
+            cad_sketch.sketch2d.SketchEntity.Rectangle { id, cx, cy, width, height, .. } => {
+                if !is_valid_xy([cx, cy]) || !is_valid_pos_dim(width) || !is_valid_pos_dim(height) {
+                    errs.push("Rectangle #${id} has invalid dimensions")
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Slot { id, x1, y1, x2, y2, width, .. } => {
+                if !is_valid_xy([x1, y1]) || !is_valid_xy([x2, y2]) || !is_valid_pos_dim(width) {
+                    errs.push("Slot #${id} has invalid dimensions")
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Ellipse { id, rx, ry, rotation_rad, .. } => {
+                if !is_valid_pos_dim(rx) || !is_valid_pos_dim(ry) || !std.f64.is_finite(rotation_rad) {
+                    errs.push("Ellipse #${id} has invalid radii or rotation")
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Spline { id, control_points, closed, .. } => {
+                let min_p = if closed { 3u64 } else { 2u64 }
+                if control_points.len() < min_p {
+                    errs.push("Spline #${id} requires at least ${min_p} control points")
+                }
+            }
+            _ => ()
+        }
+    }
+    errs
+}
+
+// ---------------------------------------------------------------------------
+// 3. Direct Entity / Constraint Mutation Helpers
+// ---------------------------------------------------------------------------
+
+pub fn set_point_coords(mut sk: cad_sketch.sketch2d.Sketch2D, point_id: u32, nx: f64, ny: f64) -> bool {
+    if !is_valid_xy([nx, ny]) { return false }
+    let changed = false
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Point { id, fixed, construction, .. } => {
+                if id == point_id && !fixed {
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Point { id, x: nx, y: ny, fixed, construction })
+                    changed = true
+                } else {
+                    updated.push(e)
+                }
+            }
+            _ => { updated.push(e) }
+        }
+    }
+    sk.entities = updated
+    changed
+}
+
+pub fn set_point_fixed(mut sk: cad_sketch.sketch2d.Sketch2D, point_id: u32, is_fixed: bool) -> bool {
+    let changed = false
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Point { id, x, y, construction, .. } => {
+                if id == point_id {
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Point { id, x, y, fixed: is_fixed, construction })
+                    changed = true
+                } else {
+                    updated.push(e)
+                }
+            }
+            _ => { updated.push(e) }
+        }
+    }
+    sk.entities = updated
+    changed
+}
+
+pub fn set_construction(mut sk: cad_sketch.sketch2d.Sketch2D, entity_id: u32, value: bool) -> bool {
+    let changed = false
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        if cad_sketch.sketch2d.SketchEntity.id(e) == entity_id {
+            changed = true
+            let ne = match e {
+                cad_sketch.sketch2d.SketchEntity.Point { id, x, y, fixed, .. } => cad_sketch.sketch2d.SketchEntity.Point { id, x, y, fixed, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Line { id, start, end, .. } => cad_sketch.sketch2d.SketchEntity.Line { id, start, end, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Circle { id, center, radius, .. } => cad_sketch.sketch2d.SketchEntity.Circle { id, center, radius, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Arc { id, center, start, end, ccw, .. } => cad_sketch.sketch2d.SketchEntity.Arc { id, center, start, end, ccw, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Rectangle { id, cx, cy, width, height, .. } => cad_sketch.sketch2d.SketchEntity.Rectangle { id, cx, cy, width, height, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Slot { id, x1, y1, x2, y2, width, .. } => cad_sketch.sketch2d.SketchEntity.Slot { id, x1, y1, x2, y2, width, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Ellipse { id, center, rx, ry, rotation_rad, .. } => cad_sketch.sketch2d.SketchEntity.Ellipse { id, center, rx, ry, rotation_rad, construction: value },
+                cad_sketch.sketch2d.SketchEntity.Spline { id, control_points, closed, .. } => cad_sketch.sketch2d.SketchEntity.Spline { id, control_points, closed, construction: value },
+            }
+            updated.push(ne)
+        } else {
+            updated.push(e)
+        }
+    }
+    sk.entities = updated
+    changed
+}
+
+pub fn set_constraint_value(mut sk: cad_sketch.sketch2d.Sketch2D, cid: u32, new_val: f64) -> bool {
+    if !std.f64.is_finite(new_val) { return false }
+    let changed = false
+    for i in 0..sk.constraints.len() {
+        let c = sk.constraints[i]
+        if cad_sketch.sketch2d.SketchConstraint.id(c) == cid {
+            match c {
+                cad_sketch.sketch2d.SketchConstraint.Distance { id, a, b, .. } => {
+                    if new_val > 0.0 { sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Distance { id, a, b, value: new_val }; changed = true }
+                }
+                cad_sketch.sketch2d.SketchConstraint.HorizontalDistance { id, a, b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.HorizontalDistance { id, a, b, value: new_val }; changed = true
+                }
+                cad_sketch.sketch2d.SketchConstraint.VerticalDistance { id, a, b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.VerticalDistance { id, a, b, value: new_val }; changed = true
+                }
+                cad_sketch.sketch2d.SketchConstraint.Radius { id, circle, .. } => {
+                    if new_val > 0.0 { sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Radius { id, circle, value: new_val }; changed = true }
+                }
+                cad_sketch.sketch2d.SketchConstraint.Angle { id, line_a, line_b, .. } => {
+                    sk.constraints[i] = cad_sketch.sketch2d.SketchConstraint.Angle { id, line_a, line_b, angle_deg: new_val }; changed = true
+                }
+                _ => ()
+            }
+        }
+    }
+    changed
+}
+
+pub fn set_circle_radius(mut sk: cad_sketch.sketch2d.Sketch2D, eid: u32, radius: f64) -> bool {
+    if !is_valid_pos_dim(radius) { return false }
+    let changed = false
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Circle { id, center, construction, .. } => {
+                if id == eid {
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Circle { id, center, radius, construction })
+                    changed = true
+                } else { updated.push(e) }
+            }
+            _ => { updated.push(e) }
+        }
+    }
+    sk.entities = updated
+    changed
+}
+
+pub fn move_entity_delta(mut sk: cad_sketch.sketch2d.Sketch2D, entity_id: u32, dx: f64, dy: f64) -> bool {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return false }
+    let pts_to_move = Vec.new<u32>()
+    let found = false
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        if cad_sketch.sketch2d.SketchEntity.id(e) == entity_id {
+            found = true
+            match e {
+                cad_sketch.sketch2d.SketchEntity.Point { id, .. } => { pts_to_move.push(id); updated.push(e) }
+                cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => { pts_to_move.push(start); pts_to_move.push(end); updated.push(e) }
+                cad_sketch.sketch2d.SketchEntity.Circle { center, .. } => { pts_to_move.push(center); updated.push(e) }
+                cad_sketch.sketch2d.SketchEntity.Ellipse { center, .. } => { pts_to_move.push(center); updated.push(e) }
+                cad_sketch.sketch2d.SketchEntity.Arc { center, start, end, .. } => {
+                    pts_to_move.push(center); pts_to_move.push(start); pts_to_move.push(end); updated.push(e)
+                }
+                cad_sketch.sketch2d.SketchEntity.Spline { control_points, .. } => {
+                    for k in 0..control_points.len() { pts_to_move.push(control_points[k]) }
+                    updated.push(e)
+                }
+                cad_sketch.sketch2d.SketchEntity.Rectangle { id, cx, cy, width, height, construction } => {
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Rectangle { id, cx: cx + dx, cy: cy + dy, width, height, construction })
+                }
+                cad_sketch.sketch2d.SketchEntity.Slot { id, x1, y1, x2, y2, width, construction } => {
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Slot { id, x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, width, construction })
+                }
+            }
+        } else {
+            updated.push(e)
+        }
+    }
+    sk.entities = updated
+    for k in 0..pts_to_move.len() {
+        let pid = pts_to_move[k]
+        match cad_sketch.sketch2d.Sketch2D.point_coords(sk, pid) {
+            Option.Some(p) => { let _ = set_point_coords(mut sk, pid, p[0] + dx, p[1] + dy) }
+            Option.None => ()
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cascade Trim, Line Split, Line-Intersection Trim & Extend
+// ---------------------------------------------------------------------------
+
+fn constraint_refs(c: cad_sketch.sketch2d.SketchConstraint, eid: u32) -> bool {
+    match c {
+        cad_sketch.sketch2d.SketchConstraint.Fixed { point, .. } => point == eid,
+        cad_sketch.sketch2d.SketchConstraint.Coincident { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Horizontal { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Vertical { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Distance { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.HorizontalDistance { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.VerticalDistance { a, b, .. } => a == eid || b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Radius { circle, .. } => circle == eid,
+        cad_sketch.sketch2d.SketchConstraint.Parallel { line_a, line_b, .. } => line_a == eid || line_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Perpendicular { line_a, line_b, .. } => line_a == eid || line_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.EqualLength { line_a, line_b, .. } => line_a == eid || line_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.EqualRadius { circle_a, circle_b, .. } => circle_a == eid || circle_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.Concentric { circle_a, circle_b, .. } => circle_a == eid || circle_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.TangentLineCircle { line, circle, .. } => line == eid || circle == eid,
+        cad_sketch.sketch2d.SketchConstraint.Symmetric { a, b, axis_line, .. } => a == eid || b == eid || axis_line == eid,
+        cad_sketch.sketch2d.SketchConstraint.Angle { line_a, line_b, .. } => line_a == eid || line_b == eid,
+        cad_sketch.sketch2d.SketchConstraint.EllipseRadii { ellipse, .. } => ellipse == eid,
+    }
+}
+
+/// Removes an entity, cascade-removes dependent curve entities, removes broken constraints,
+/// and cleans up orphaned points.
+pub fn trim_entity(mut sk: cad_sketch.sketch2d.Sketch2D, entity_id: u32) -> bool {
+    let exists = false
+    for i in 0..sk.entities.len() {
+        if cad_sketch.sketch2d.SketchEntity.id(sk.entities[i]) == entity_id { exists = true }
+    }
+    if !exists { return false }
+
+    let removed = Set.new<u32>()
+    let _ = removed.insert(entity_id)
+
+    let grew = true
+    while grew {
+        grew = false
+        for i in 0..sk.entities.len() {
+            let eid = cad_sketch.sketch2d.SketchEntity.id(sk.entities[i])
+            if removed.contains(eid) { continue }
+            let dep = match sk.entities[i] {
+                cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => removed.contains(start) || removed.contains(end),
+                cad_sketch.sketch2d.SketchEntity.Circle { center, .. } => removed.contains(center),
+                cad_sketch.sketch2d.SketchEntity.Ellipse { center, .. } => removed.contains(center),
+                cad_sketch.sketch2d.SketchEntity.Arc { center, start, end, .. } => removed.contains(center) || removed.contains(start) || removed.contains(end),
+                _ => false,
+            }
+            if dep {
+                let _ = removed.insert(eid)
+                grew = true
+            }
+        }
+    }
+
+    let kept_e = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        if !removed.contains(cad_sketch.sketch2d.SketchEntity.id(e)) {
+            kept_e.push(e)
+        }
+    }
+    let kept_c = Vec.with_capacity<cad_sketch.sketch2d.SketchConstraint>(sk.constraints.len())
+    let rem_arr = removed.items_view()
+    for i in 0..sk.constraints.len() {
+        let c = sk.constraints[i]
+        let dead = false
+        for r in 0..rem_arr.len() {
+            if constraint_refs(c, rem_arr[r]) { dead = true }
+        }
+        if !dead { kept_c.push(c) }
+    }
+    sk.entities = kept_e
+    sk.constraints = kept_c
+    true
+}
+
+/// Splits line `line_id` at `(x, y)` into two connected segments sharing a new vertex.
+pub fn split_line_at(mut sk: cad_sketch.sketch2d.Sketch2D, line_id: u32, x: f64, y: f64) -> Option<[u32; 2]> {
+    let ep = cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_id)
+    let (s_id, e_id) = match ep {
+        Option.Some(arr) => (arr[0], arr[1]),
+        Option.None => { return Option.None }
+    }
+    let constr = false
+    for i in 0..sk.entities.len() {
+        if cad_sketch.sketch2d.SketchEntity.id(sk.entities[i]) == line_id {
+            constr = cad_sketch.sketch2d.SketchEntity.is_construction(sk.entities[i])
+        }
+    }
+    let pm = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x, y, false)
+    let _ = trim_entity(mut sk, line_id)
+    let l1 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, s_id, pm, constr)
+    let l2 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, pm, e_id, constr)
+    Option.Some([l1, l2])
+}
+
+/// Trims the clicked sub-segment of `line_id` bounded by its nearest intersections with other sketch entities.
+pub fn trim_segment_at(mut sk: cad_sketch.sketch2d.Sketch2D, line_id: u32, click_x: f64, click_y: f64) -> bool {
+    let ep = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_id) {
+        Option.Some(arr) => arr,
+        Option.None => { return false }
+    }
+    let pa = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, ep[0]) { Option.Some(p) => p, Option.None => { return false } }
+    let pb = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, ep[1]) { Option.Some(p) => p, Option.None => { return false } }
+    let abx = pb[0] - pa[0]
+    let aby = pb[1] - pa[1]
+    let len2 = abx * abx + aby * aby
+    if len2 < 1e-12 { return false }
+    let t_click = std.num.clamp(((click_x - pa[0]) * abx + (click_y - pa[1]) * aby) / len2, 0.0, 1.0)
+
+    let cuts = Vec.new<f64>()
+    cuts.push(0.0)
+    cuts.push(1.0)
+    for i in 0..sk.entities.len() {
+        let eid = cad_sketch.sketch2d.SketchEntity.id(sk.entities[i])
+        if eid == line_id { continue }
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(c), Option.Some(d)) => {
+                        match seg_seg_intersection(pa, pb, c, d) {
+                            Option.Some(hit) => {
+                                if hit.t > 1e-5 && hit.t < 1.0 - 1e-5 { cuts.push(hit.t) }
+                            }
+                            Option.None => ()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                    Option.Some(c) => {
+                        let ts = seg_circle_intersections(pa, pb, c, radius)
+                        for k in 0..ts.len() { cuts.push(ts[k]) }
+                    }
+                    Option.None => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    if cuts.len() <= 2u64 {
+        return trim_entity(mut sk, line_id)
+    }
+    // Insertion sort cut parameters
+    for i in 1..cuts.len() {
+        let key = cuts[i]
+        let j = i
+        while j > 0u64 && cuts[j - 1u64] > key {
+            cuts[j] = cuts[j - 1u64]
+            j = j - 1u64
+        }
+        cuts[j] = key
+    }
+    // Locate interval [t_lo, t_hi] bracketing t_click
+    let t_lo = 0.0
+    let t_hi = 1.0
+    for i in 0..(cuts.len() - 1u64) {
+        if t_click >= cuts[i] - 1e-6 && t_click <= cuts[i + 1u64] + 1e-6 {
+            t_lo = cuts[i]
+            t_hi = cuts[i + 1u64]
+            break
+        }
+    }
+    let constr = false
+    for i in 0..sk.entities.len() {
+        if cad_sketch.sketch2d.SketchEntity.id(sk.entities[i]) == line_id {
+            constr = cad_sketch.sketch2d.SketchEntity.is_construction(sk.entities[i])
+        }
+    }
+    let _ = trim_entity(mut sk, line_id)
+    if t_lo > 1e-5 {
+        let p_lo = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, pa[0] + abx * t_lo, pa[1] + aby * t_lo, false)
+        let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, ep[0], p_lo, constr)
+    }
+    if t_hi < 1.0 - 1e-5 {
+        let p_hi = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, pa[0] + abx * t_hi, pa[1] + aby * t_hi, false)
+        let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p_hi, ep[1], constr)
+    }
+    true
+}
+
+/// Extends the endpoint of `line_id` nearest to `(near_x, near_y)` to the nearest intersecting sketch line.
+pub fn extend_line_to_nearest(mut sk: cad_sketch.sketch2d.Sketch2D, line_id: u32, near_x: f64, near_y: f64) -> bool {
+    let ep = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_id) {
+        Option.Some(arr) => arr,
+        Option.None => { return false }
+    }
+    let pa = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, ep[0]) { Option.Some(p) => p, Option.None => { return false } }
+    let pb = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, ep[1]) { Option.Some(p) => p, Option.None => { return false } }
+    let extend_end = dist2(pb, [near_x, near_y]) <= dist2(pa, [near_x, near_y])
+    let orig = if extend_end { pb } else { pa }
+    let other = if extend_end { pa } else { pb }
+    let dir = [orig[0] - other[0], orig[1] - other[1]]
+    let dlen = std.f64.sqrt(dir[0] * dir[0] + dir[1] * dir[1])
+    if dlen < 1e-9 { return false }
+    let ux = dir[0] / dlen
+    let uy = dir[1] / dlen
+
+    let best_s = 1e300
+    let best_pt: Option<[f64; 2]> = Option.None
+    for i in 0..sk.entities.len() {
+        let eid = cad_sketch.sketch2d.SketchEntity.id(sk.entities[i])
+        if eid == line_id { continue }
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(c), Option.Some(d)) => {
+                        let sx = d[0] - c[0]
+                        let sy = d[1] - c[1]
+                        let denom = ux * sy - uy * sx
+                        if std.f64.abs(denom) > 1e-12 {
+                            let qx = c[0] - orig[0]
+                            let qy = c[1] - orig[1]
+                            let s_ray = (qx * sy - qy * sx) / denom
+                            let u_seg = (qx * uy - qy * ux) / denom
+                            if s_ray > 1e-5 && s_ray < best_s && u_seg >= -1e-6 && u_seg <= 1.0 + 1e-6 {
+                                best_s = s_ray
+                                best_pt = Option.Some([orig[0] + ux * s_ray, orig[1] + uy * s_ray])
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    match best_pt {
+        Option.Some(pt) => {
+            let target_pid = if extend_end { ep[1] } else { ep[0] }
+            set_point_coords(mut sk, target_pid, pt[0], pt[1])
+        }
+        Option.None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Corner Fillet & Corner Chamfer (Exact 1:1 Port)
+// ---------------------------------------------------------------------------
+
+/// Creates a tangent 2D sketch fillet arc between two lines sharing a corner vertex.
+pub fn try_fillet_corner(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    line_a: u32,
+    line_b: u32,
+    radius: f64,
+) -> u32 fails { SketchOpError } {
+    if line_a == line_b { fail SketchOpError { message: "Fillet requires two distinct lines" } }
+    if !is_valid_pos_dim(radius) { fail SketchOpError { message: "Fillet radius must be positive and finite" } }
+    let epa = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_a) {
+        Option.Some(a) => a,
+        Option.None => { fail SketchOpError { message: "First line entity not found" } }
+    }
+    let epb = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_b) {
+        Option.Some(b) => b,
+        Option.None => { fail SketchOpError { message: "Second line entity not found" } }
+    }
+    let (shared, other_a, other_b) = if epa[0] == epb[0] {
+        (epa[0], epa[1], epb[1])
+    } else if epa[0] == epb[1] {
+        (epa[0], epa[1], epb[0])
+    } else if epa[1] == epb[0] {
+        (epa[1], epa[0], epb[1])
+    } else if epa[1] == epb[1] {
+        (epa[1], epa[0], epb[0])
+    } else {
+        fail SketchOpError { message: "Lines do not share a corner vertex" }
+    }
+
+    let v = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, shared) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Corner point missing" } } }
+    let pa = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, other_a) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Endpoint A missing" } } }
+    let pb = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, other_b) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Endpoint B missing" } } }
+
+    let da = [pa[0] - v[0], pa[1] - v[1]]
+    let db = [pb[0] - v[0], pb[1] - v[1]]
+    let la = std.f64.sqrt(da[0] * da[0] + da[1] * da[1])
+    let lb = std.f64.sqrt(db[0] * db[0] + db[1] * db[1])
+    if la < 1e-6 || lb < 1e-6 { fail SketchOpError { message: "Degenerate zero-length segment" } }
+    let ua = [da[0] / la, da[1] / la]
+    let ub = [db[0] / lb, db[1] / lb]
+    let cross = ua[0] * ub[1] - ua[1] * ub[0]
+    if std.f64.abs(cross) < 1e-9 { fail SketchOpError { message: "Cannot fillet parallel or collinear segments" } }
+
+    let dot = std.num.clamp(ua[0] * ub[0] + ua[1] * ub[1], -1.0, 1.0)
+    let half_ang = std.f64.acos(dot) * 0.5
+    let tan_h = std.f64.tan(half_ang)
+    let sin_h = std.f64.sin(half_ang)
+    if std.f64.abs(tan_h) < 1e-9 || std.f64.abs(sin_h) < 1e-9 {
+        fail SketchOpError { message: "Degenerate corner angle" }
+    }
+    let trim_dist = radius / tan_h
+    if trim_dist >= la * 0.95 || trim_dist >= lb * 0.95 {
+        fail SketchOpError { message: "Fillet radius exceeds available segment length" }
+    }
+
+    let ta: [f64; 2] = [v[0] + ua[0] * trim_dist, v[1] + ua[1] * trim_dist]
+    let tb: [f64; 2] = [v[0] + ub[0] * trim_dist, v[1] + ub[1] * trim_dist]
+    let bis = [ua[0] + ub[0], ua[1] + ub[1]]
+    let blen = std.f64.sqrt(bis[0] * bis[0] + bis[1] * bis[1])
+    if blen < 1e-9 { fail SketchOpError { message: "Degenerate corner bisector" } }
+    let cdist = radius / sin_h
+    let cxy: [f64; 2] = [v[0] + (bis[0] / blen) * cdist, v[1] + (bis[1] / blen) * cdist]
+
+    let p_ta = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, ta[0], ta[1], false)
+    let p_tb = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, tb[0], tb[1], false)
+    let p_c = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, cxy[0], cxy[1], false)
+
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Line { id, start, end, construction } => {
+                if id == line_a {
+                    let ns = if start == shared { p_ta } else { start }
+                    let ne = if end == shared { p_ta } else { end }
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Line { id, start: ns, end: ne, construction })
+                } else if id == line_b {
+                    let ns = if start == shared { p_tb } else { start }
+                    let ne = if end == shared { p_tb } else { end }
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Line { id, start: ns, end: ne, construction })
+                } else {
+                    updated.push(e)
+                }
+            }
+            _ => { updated.push(e) }
+        }
+    }
+    sk.entities = updated
+    let v1 = [ta[0] - cxy[0], ta[1] - cxy[1]]
+    let v2 = [tb[0] - cxy[0], tb[1] - cxy[1]]
+    let ccw = (v1[0] * v2[1] - v1[1] * v2[0]) > 0.0
+    add_arc(mut sk, p_c, p_ta, p_tb, if ccw { ArcSweepDir.Ccw } else { ArcSweepDir.Cw }, false)
+}
+
+/// Creates a 2D sketch chamfer bevel between two lines sharing a corner vertex.
+pub fn try_chamfer_corner(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    line_a: u32,
+    line_b: u32,
+    dist_a: f64,
+    dist_b: f64,
+) -> u32 fails { SketchOpError } {
+    if line_a == line_b { fail SketchOpError { message: "Chamfer requires two distinct lines" } }
+    if !is_valid_pos_dim(dist_a) || !is_valid_pos_dim(dist_b) {
+        fail SketchOpError { message: "Chamfer distances must be positive and finite" }
+    }
+    let epa = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_a) {
+        Option.Some(a) => a,
+        Option.None => { fail SketchOpError { message: "First line entity not found" } }
+    }
+    let epb = match cad_sketch.sketch2d.Sketch2D.line_endpoints(sk, line_b) {
+        Option.Some(b) => b,
+        Option.None => { fail SketchOpError { message: "Second line entity not found" } }
+    }
+    let (shared, other_a, other_b) = if epa[0] == epb[0] {
+        (epa[0], epa[1], epb[1])
+    } else if epa[0] == epb[1] {
+        (epa[0], epa[1], epb[0])
+    } else if epa[1] == epb[0] {
+        (epa[1], epa[0], epb[1])
+    } else if epa[1] == epb[1] {
+        (epa[1], epa[0], epb[0])
+    } else {
+        fail SketchOpError { message: "Lines do not share a corner vertex" }
+    }
+    let v = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, shared) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Corner missing" } } }
+    let pa = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, other_a) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Endpoint A missing" } } }
+    let pb = match cad_sketch.sketch2d.Sketch2D.point_coords(sk, other_b) { Option.Some(p) => p, Option.None => { fail SketchOpError { message: "Endpoint B missing" } } }
+
+    let la = dist2(v, pa)
+    let lb = dist2(v, pb)
+    if dist_a >= la * 0.95 || dist_b >= lb * 0.95 {
+        fail SketchOpError { message: "Chamfer distance exceeds available segment length" }
+    }
+    let ua = [(pa[0] - v[0]) / la, (pa[1] - v[1]) / la]
+    let ub = [(pb[0] - v[0]) / lb, (pb[1] - v[1]) / lb]
+    if std.f64.abs(ua[0] * ub[1] - ua[1] * ub[0]) < 1e-9 {
+        fail SketchOpError { message: "Cannot chamfer parallel or collinear segments" }
+    }
+    let p_ta = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, v[0] + ua[0] * dist_a, v[1] + ua[1] * dist_a, false)
+    let p_tb = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, v[0] + ub[0] * dist_b, v[1] + ub[1] * dist_b, false)
+
+    let updated = Vec.with_capacity<cad_sketch.sketch2d.SketchEntity>(sk.entities.len())
+    for i in 0..sk.entities.len() {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Line { id, start, end, construction } => {
+                if id == line_a {
+                    let ns = if start == shared { p_ta } else { start }
+                    let ne = if end == shared { p_ta } else { end }
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Line { id, start: ns, end: ne, construction })
+                } else if id == line_b {
+                    let ns = if start == shared { p_tb } else { start }
+                    let ne = if end == shared { p_tb } else { end }
+                    updated.push(cad_sketch.sketch2d.SketchEntity.Line { id, start: ns, end: ne, construction })
+                } else { updated.push(e) }
+            }
+            _ => { updated.push(e) }
+        }
+    }
+    sk.entities = updated
+    cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p_ta, p_tb, false)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Offset, Mirror, Linear Pattern & Circular Pattern
+// ---------------------------------------------------------------------------
+
+/// Offsets all non-construction geometric entities outward/inward by `delta_mm`.
+pub fn offset_all(mut sk: cad_sketch.sketch2d.Sketch2D, delta_mm: f64) -> u64 {
+    if !std.f64.is_finite(delta_mm) || std.f64.abs(delta_mm) < 1e-6 { return 0u64 }
+    let orig_len = sk.entities.len()
+    let created = 0u64
+    for i in 0..orig_len {
+        let e = sk.entities[i].clone()
+        if cad_sketch.sketch2d.SketchEntity.is_construction(e) { continue }
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                let nr = radius + delta_mm
+                if nr > 1e-4 {
+                    match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                        Option.Some(c) => {
+                            let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, c[0], c[1], nr, false)
+                            created = created + 1u64
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Rectangle { cx, cy, width, height, .. } => {
+                let nw = width + 2.0 * delta_mm
+                let nh = height + 2.0 * delta_mm
+                if nw > 1e-4 && nh > 1e-4 {
+                    let _ = cad_sketch.sketch2d.Sketch2D.add_rectangle(mut sk, cx, cy, nw, nh, false)
+                    created = created + 1u64
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(a), Option.Some(b)) => {
+                        let l = dist2(a, b)
+                        if l > 1e-6 {
+                            let nx = -(b[1] - a[1]) / l
+                            let ny = (b[0] - a[0]) / l
+                            let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, a[0] + nx * delta_mm, a[1] + ny * delta_mm, false)
+                            let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, b[0] + nx * delta_mm, b[1] + ny * delta_mm, false)
+                            let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, false)
+                            created = created + 1u64
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Ellipse { center, rx, ry, rotation_rad, .. } => {
+                if rx + delta_mm > 1e-4 && ry + delta_mm > 1e-4 {
+                    match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                        Option.Some(c) => {
+                            let _ = add_ellipse(mut sk, c[0], c[1], rx + delta_mm, ry + delta_mm, rotation_rad, false)
+                            created = created + 1u64
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    created
+}
+
+/// Mirrors all non-construction entities across the Y-axis (`x -> -x`) or X-axis (`y -> -y`).
+pub fn mirror_all(mut sk: cad_sketch.sketch2d.Sketch2D, mirror_across_y_axis: bool) -> u64 {
+    let sx = if mirror_across_y_axis { -1.0 } else { 1.0 }
+    let sy = if mirror_across_y_axis { 1.0 } else { -1.0 }
+    let orig_len = sk.entities.len()
+    let pt_map = Map.new<u32, u32>()
+    let created = 0u64
+
+    for i in 0..orig_len {
+        let e = sk.entities[i].clone()
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Point { id, x, y, construction, .. } => {
+                if !construction {
+                    let nid = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x * sx, y * sy, false)
+                    pt_map.insert(id, nid)
+                }
+            }
+            _ => ()
+        }
+    }
+    for i in 0..orig_len {
+        let e = sk.entities[i].clone()
+        if cad_sketch.sketch2d.SketchEntity.is_construction(e) { continue }
+        match e {
+            cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                match (pt_map.lookup(start), pt_map.lookup(end)) {
+                    (Option.Some(ms), Option.Some(me)) => {
+                        let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, ms, me, false)
+                        created = created + 1u64
+                    }
+                    _ => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                    Option.Some(c) => {
+                        let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, c[0] * sx, c[1] * sy, radius, false)
+                        created = created + 1u64
+                    }
+                    Option.None => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Arc { center, start, end, ccw, .. } => {
+                match (pt_map.lookup(center), pt_map.lookup(start), pt_map.lookup(end)) {
+                    (Option.Some(mc), Option.Some(ms), Option.Some(me)) => {
+                        let _ = add_arc(mut sk, mc, ms, me, if !ccw { ArcSweepDir.Ccw } else { ArcSweepDir.Cw }, false)
+                        created = created + 1u64
+                    }
+                    _ => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Rectangle { cx, cy, width, height, .. } => {
+                let _ = cad_sketch.sketch2d.Sketch2D.add_rectangle(mut sk, cx * sx, cy * sy, width, height, false)
+                created = created + 1u64
+            }
+            _ => ()
+        }
+    }
+    created
+}
+
+/// Duplicates all non-construction entities in a `count_x x count_y` linear grid with `(step_x, step_y)`.
+pub fn linear_pattern_all(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    count_x: u32, count_y: u32, step_x: f64, step_y: f64,
+) -> u64 {
+    let nx = std.num.clamp(count_x.to_u64(), 1u64, 50u64)
+    let ny = std.num.clamp(count_y.to_u64(), 1u64, 50u64)
+    let orig_len = sk.entities.len()
+    let created = 0u64
+    for iy in 0..ny {
+        for ix in 0..nx {
+            if ix == 0u64 && iy == 0u64 { continue }
+            let dx = ix.to_f64() * step_x
+            let dy = iy.to_f64() * step_y
+            let pt_map = Map.new<u32, u32>()
+            for i in 0..orig_len {
+                match sk.entities[i] {
+                    cad_sketch.sketch2d.SketchEntity.Point { id, x, y, construction, .. } => {
+                        if !construction {
+                            let nid = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x + dx, y + dy, false)
+                            pt_map.insert(id, nid)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            for i in 0..orig_len {
+                let e = sk.entities[i].clone()
+                if cad_sketch.sketch2d.SketchEntity.is_construction(e) { continue }
+                match e {
+                    cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                        match (pt_map.lookup(start), pt_map.lookup(end)) {
+                            (Option.Some(ns), Option.Some(ne)) => {
+                                let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, ns, ne, false)
+                                created = created + 1u64
+                            }
+                            _ => ()
+                        }
+                    }
+                    cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                        match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                            Option.Some(c) => {
+                                let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, c[0] + dx, c[1] + dy, radius, false)
+                                created = created + 1u64
+                            }
+                            Option.None => ()
+                        }
+                    }
+                    cad_sketch.sketch2d.SketchEntity.Rectangle { cx, cy, width, height, .. } => {
+                        let _ = cad_sketch.sketch2d.Sketch2D.add_rectangle(mut sk, cx + dx, cy + dy, width, height, false)
+                        created = created + 1u64
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    created
+}
+
+/// Duplicates all non-construction entities `count` times around `(cx, cy)` spanning `total_angle_deg`.
+pub fn circular_pattern_all(
+    mut sk: cad_sketch.sketch2d.Sketch2D,
+    cx: f64, cy: f64, count: u32, total_angle_deg: f64,
+) -> u64 {
+    let n = std.num.clamp(count.to_u64(), 1u64, 120u64)
+    if n <= 1u64 { return 0u64 }
+    let orig_len = sk.entities.len()
+    let step_rad = (total_angle_deg * DEG_TO_RAD) / n.to_f64()
+    let created = 0u64
+    for k in 1..n {
+        let ang = k.to_f64() * step_rad
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        let pt_map = Map.new<u32, u32>()
+        for i in 0..orig_len {
+            match sk.entities[i] {
+                cad_sketch.sketch2d.SketchEntity.Point { id, x, y, construction, .. } => {
+                    if !construction {
+                        let rx = x - cx
+                        let ry = y - cy
+                        let nid = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, cx + rx * ca - ry * sa, cy + rx * sa + ry * ca, false)
+                        pt_map.insert(id, nid)
+                    }
+                }
+                _ => ()
+            }
+        }
+        for i in 0..orig_len {
+            let e = sk.entities[i].clone()
+            if cad_sketch.sketch2d.SketchEntity.is_construction(e) { continue }
+            match e {
+                cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                    match (pt_map.lookup(start), pt_map.lookup(end)) {
+                        (Option.Some(ns), Option.Some(ne)) => {
+                            let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, ns, ne, false)
+                            created = created + 1u64
+                        }
+                        _ => ()
+                    }
+                }
+                cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                    match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                        Option.Some(p) => {
+                            let rx = p[0] - cx
+                            let ry = p[1] - cy
+                            let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, cx + rx * ca - ry * sa, cy + rx * sa + ry * ca, radius, false)
+                            created = created + 1u64
+                        }
+                        Option.None => ()
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    created
+}
+
+// ---------------------------------------------------------------------------
+// 7. Automatic Geometric Relation Inference (`infer_relations`)
+// ---------------------------------------------------------------------------
+
+pub fn infer_relations(mut sk: cad_sketch.sketch2d.Sketch2D, tol_mm: f64, tol_deg: f64) -> u64 {
+    let added = 0u64
+    let sin_tol = std.f64.sin(tol_deg * DEG_TO_RAD)
+
+    // 1. Horizontal / Vertical line inference
+    let line_ids = Vec.new<u32>()
+    for i in 0..sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Line { id, start, end, .. } => {
+                line_ids.push(id)
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(a), Option.Some(b)) => {
+                        let l = dist2(a, b)
+                        if l > 1e-4 {
+                            if std.f64.abs(b[1] - a[1]) <= l * sin_tol {
+                                let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Horizontal { id: 0u32, a: start, b: end })
+                                added = added + 1u64
+                            } else if std.f64.abs(b[0] - a[0]) <= l * sin_tol {
+                                let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Vertical { id: 0u32, a: start, b: end })
+                                added = added + 1u64
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // 2. Coincident near-duplicate points
+    let pt_ids = Vec.new<u32>()
+    for i in 0..sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Point { id, .. } => { pt_ids.push(id) }
+            _ => ()
+        }
+    }
+    for i in 0..pt_ids.len() {
+        let j = i + 1u64
+        while j < pt_ids.len() {
+            match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, pt_ids[i]), cad_sketch.sketch2d.Sketch2D.point_coords(sk, pt_ids[j])) {
+                (Option.Some(a), Option.Some(b)) => {
+                    if dist2(a, b) <= tol_mm {
+                        let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Coincident { id: 0u32, a: pt_ids[i], b: pt_ids[j] })
+                        added = added + 1u64
+                    }
+                }
+                _ => ()
+            }
+            j = j + 1u64
+        }
+    }
+
+    // 3. Concentric circles
+    let circ_ids = Vec.new<u32>()
+    let circ_centers = Vec.new<u32>()
+    for i in 0..sk.entities.len() {
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Circle { id, center, .. } => {
+                circ_ids.push(id); circ_centers.push(center)
+            }
+            _ => ()
+        }
+    }
+    for i in 0..circ_ids.len() {
+        let j = i + 1u64
+        while j < circ_ids.len() {
+            match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, circ_centers[i]), cad_sketch.sketch2d.Sketch2D.point_coords(sk, circ_centers[j])) {
+                (Option.Some(a), Option.Some(b)) => {
+                    if dist2(a, b) <= tol_mm {
+                        let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk, cad_sketch.sketch2d.SketchConstraint.Concentric { id: 0u32, circle_a: circ_ids[i], circle_b: circ_ids[j] })
+                        added = added + 1u64
+                    }
+                }
+                _ => ()
+            }
+            j = j + 1u64
+        }
+    }
+    added
+}
+
+// ---------------------------------------------------------------------------
+// 8. 2D Sketch AutoCAD DXF Export & Import Round-Trip
+// ---------------------------------------------------------------------------
+
+pub fn export_sketch_dxf(sk: cad_sketch.sketch2d.Sketch2D) -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("0\nSECTION\n2\nHEADER\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n")
+    b.push_str("0\nSECTION\n2\nENTITIES\n")
+    for i in 0..sk.entities.len() {
+        let layer = if cad_sketch.sketch2d.SketchEntity.is_construction(sk.entities[i]) { "CONSTRUCTION" } else { "SKETCH" }
+        match sk.entities[i] {
+            cad_sketch.sketch2d.SketchEntity.Line { start, end, .. } => {
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(a), Option.Some(p2)) => {
+                        b.push_str("0\nLINE\n8\n${layer}\n10\n${a[0]}\n20\n${a[1]}\n11\n${p2[0]}\n21\n${p2[1]}\n")
+                    }
+                    _ => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Circle { center, radius, .. } => {
+                match cad_sketch.sketch2d.Sketch2D.point_coords(sk, center) {
+                    Option.Some(c) => {
+                        b.push_str("0\nCIRCLE\n8\n${layer}\n10\n${c[0]}\n20\n${c[1]}\n40\n${radius}\n")
+                    }
+                    Option.None => ()
+                }
+            }
+            cad_sketch.sketch2d.SketchEntity.Arc { center, start, end, ccw, .. } => {
+                match (cad_sketch.sketch2d.Sketch2D.point_coords(sk, center), cad_sketch.sketch2d.Sketch2D.point_coords(sk, start), cad_sketch.sketch2d.Sketch2D.point_coords(sk, end)) {
+                    (Option.Some(c), Option.Some(ps), Option.Some(pe)) => {
+                        let r = dist2(c, ps)
+                        let a0 = rem_euclid_tau(std.f64.atan2(ps[1] - c[1], ps[0] - c[0])) / DEG_TO_RAD
+                        let a1 = rem_euclid_tau(std.f64.atan2(pe[1] - c[1], pe[0] - c[0])) / DEG_TO_RAD
+                        let s_deg = if ccw { a0 } else { a1 }
+                        let e_deg = if ccw { a1 } else { a0 }
+                        b.push_str("0\nARC\n8\n${layer}\n10\n${c[0]}\n20\n${c[1]}\n40\n${r}\n50\n${s_deg}\n51\n${e_deg}\n")
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    b.push_str("0\nENDSEC\n0\nEOF\n")
+    b.into_str_lossy()
+}
+
+fn parse_dxf_f64(s: str) -> f64 {
+    try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => 0.0 }
+}
+
+pub fn import_sketch_dxf(dxf_text: str) -> cad_sketch.sketch2d.Sketch2D {
+    let sk = cad_sketch.sketch2d.Sketch2D.new()
+    let lines = dxf_text.lines()
+    let n = lines.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        let code = lines[i].trim()
+        let val = lines[i + 1u64].trim()
+        if code == "0" && (val == "LINE" || val == "CIRCLE" || val == "ARC") {
+            let kind = val
+            let x0 = 0.0; let y0 = 0.0; let x1 = 0.0; let y1 = 0.0
+            let rad = 0.0; let a0 = 0.0; let a1 = 0.0
+            let constr = false
+            i = i + 2u64
+            while i + 1u64 < n && lines[i].trim() != "0" {
+                let c = lines[i].trim()
+                let v = lines[i + 1u64].trim()
+                if c == "8" && v == "CONSTRUCTION" { constr = true }
+                else if c == "10" { x0 = parse_dxf_f64(v) }
+                else if c == "20" { y0 = parse_dxf_f64(v) }
+                else if c == "11" { x1 = parse_dxf_f64(v) }
+                else if c == "21" { y1 = parse_dxf_f64(v) }
+                else if c == "40" { rad = parse_dxf_f64(v) }
+                else if c == "50" { a0 = parse_dxf_f64(v) }
+                else if c == "51" { a1 = parse_dxf_f64(v) }
+                i = i + 2u64
+            }
+            if kind == "LINE" {
+                let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x0, y0, false)
+                let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x1, y1, false)
+                let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, constr)
+            } else if kind == "CIRCLE" && rad > 1e-4 {
+                let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, x0, y0, rad, constr)
+            } else if kind == "ARC" && rad > 1e-4 {
+                let pc = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x0, y0, false)
+                let ps = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x0 + rad * std.f64.cos(a0 * DEG_TO_RAD), y0 + rad * std.f64.sin(a0 * DEG_TO_RAD), false)
+                let pe = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, x0 + rad * std.f64.cos(a1 * DEG_TO_RAD), y0 + rad * std.f64.sin(a1 * DEG_TO_RAD), false)
+                let _ = add_arc(mut sk, pc, ps, pe, ArcSweepDir.Ccw, constr)
+            }
+        } else {
+            i = i + 2u64
+        }
+    }
+    sk
+}

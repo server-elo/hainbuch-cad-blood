@@ -238,7 +238,7 @@ pub fn profile_to_polygon_2d(profile: cad_sketch.sketch2d.ClosedProfile2D) -> Ve
             cad_sketch.sketch2d.sample_ellipse_points(cx, cy, rx, ry, rotation_rad, 48u64)
         }
         cad_sketch.sketch2d.ClosedProfile2D.BSplineLoop { control_points, .. } => {
-            control_points.clone()
+            cad_sketch.sketch_ops.evaluate_spline_2d(control_points, true, 12u64)
         }
         cad_sketch.sketch2d.ClosedProfile2D.WireLoop { segments, .. } => {
             let pts = Vec.with_capacity<[f64; 2]>(segments.len() * 8u64)

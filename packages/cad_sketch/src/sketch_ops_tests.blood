@@ -1,0 +1,93 @@
+namespace cad_sketch.sketch_ops_tests
+
+test "sketch_fillet_chamfer_trim_extend_and_patterns" {
+    let sk = cad_sketch.sketch2d.Sketch2D.new()
+    let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 0.0, 0.0, true)
+    let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 40.0, 0.0, false)
+    let p2 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 40.0, 30.0, false)
+    let l1 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, false)
+    let l2 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p1, p2, false)
+
+    // 2D corner fillet R=5 between orthogonal legs -> creates tangent arc!
+    let arc_id = cad_sketch.sketch_ops.try_fillet_corner(mut sk, l1, l2, 5.0)?
+    assert(arc_id > 0u32)
+
+    // Chamfer a separate 90-deg corner
+    let q0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 100.0, 0.0, false)
+    let q1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 140.0, 0.0, false)
+    let q2 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 140.0, 40.0, false)
+    let cl1 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, q0, q1, false)
+    let cl2 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, q1, q2, false)
+    let ch_id = cad_sketch.sketch_ops.try_chamfer_corner(mut sk, cl1, cl2, 6.0, 6.0)?
+    assert(ch_id > 0u32)
+
+    // Offset, Mirror, Linear Pattern & Circular Pattern
+    let c_id = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk, 0.0, 50.0, 10.0, false)
+    assert(c_id > 0u32)
+    let off_n = cad_sketch.sketch_ops.offset_all(mut sk, 2.0)
+    assert(off_n >= 4u64)
+    let mir_n = cad_sketch.sketch_ops.mirror_all(mut sk, true)
+    assert(mir_n >= 4u64)
+
+    // Regular hexagon + linear & circular patterns
+    let sk_pat = cad_sketch.sketch2d.Sketch2D.new()
+    let hex_lines = cad_sketch.sketch_ops.add_polygon(mut sk_pat, 10.0, 0.0, 5.0, 6u32, 0.0, false)
+    assert(hex_lines.len() == 6u64)
+    let lin_n = cad_sketch.sketch_ops.linear_pattern_all(mut sk_pat, 3u32, 2u32, 20.0, 20.0)
+    assert(lin_n == 30u64)
+    let sk_circ = cad_sketch.sketch2d.Sketch2D.new()
+    let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk_circ, 30.0, 0.0, 4.0, false)
+    let circ_n = cad_sketch.sketch_ops.circular_pattern_all(mut sk_circ, 0.0, 0.0, 6u32, 360.0)
+    assert(circ_n == 5u64)
+
+    // Relation inference on near-horizontal & near-vertical lines + concentric circles
+    let sk_inf = cad_sketch.sketch2d.Sketch2D.new()
+    let a = cad_sketch.sketch2d.Sketch2D.add_point(mut sk_inf, 0.0, 0.0, false)
+    let b = cad_sketch.sketch2d.Sketch2D.add_point(mut sk_inf, 50.0, 0.05, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk_inf, a, b, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk_inf, 10.0, 10.0, 5.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk_inf, 10.01, 10.0, 12.0, false)
+    let inf_n = cad_sketch.sketch_ops.infer_relations(mut sk_inf, 0.1, 2.0)
+    assert(inf_n >= 2u64)
+}
+
+test "sketch_trim_extend_spline_and_dxf_roundtrip" {
+    // Crossing X lines -> trim clicked half
+    let sk = cad_sketch.sketch2d.Sketch2D.new()
+    let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 0.0, 0.0, false)
+    let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 20.0, 0.0, false)
+    let l_horiz = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, p0, p1, false)
+    let q0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 10.0, -5.0, false)
+    let q1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 10.0, 5.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, q0, q1, false)
+    assert(cad_sketch.sketch_ops.trim_segment_at(mut sk, l_horiz, 15.0, 0.0))
+
+    // Extend short horizontal segment to hit vertical wall at x=30
+    let r0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 30.0, -10.0, false)
+    let r1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 30.0, 10.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, r0, r1, false)
+    let s0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 12.0, 2.0, false)
+    let s1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk, 20.0, 2.0, false)
+    let l_ext = cad_sketch.sketch2d.Sketch2D.add_line(mut sk, s0, s1, false)
+    assert(cad_sketch.sketch_ops.extend_line_to_nearest(mut sk, l_ext, 20.0, 2.0))
+    let ext_end = cad_sketch.sketch2d.Sketch2D.point_coords(sk, s1) ?? [0.0, 0.0]
+    assert(std.f64.abs(ext_end[0] - 30.0) < 1e-6)
+
+    // Centripetal Catmull-Rom 2D spline evaluation
+    let ctrl: Vec<[f64; 2]> = [[0.0, 0.0], [10.0, 10.0], [20.0, 0.0], [30.0, 10.0]]
+    let sampled = cad_sketch.sketch_ops.evaluate_spline_2d(ctrl, false, 8u64)
+    assert(sampled.len() == 25u64)
+    assert(std.f64.abs(sampled[0][0]) < 1e-9 && std.f64.abs(sampled[24][0] - 30.0) < 1e-9)
+
+    // DXF export -> import round-trip
+    let sk_dxf = cad_sketch.sketch2d.Sketch2D.new()
+    let d0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk_dxf, 0.0, 0.0, false)
+    let d1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk_dxf, 25.0, 15.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_line(mut sk_dxf, d0, d1, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk_dxf, 5.0, 5.0, 8.0, false)
+    let dxf = cad_sketch.sketch_ops.export_sketch_dxf(sk_dxf)
+    assert(dxf.contains("LINE") && dxf.contains("CIRCLE"))
+    let re = cad_sketch.sketch_ops.import_sketch_dxf(dxf)
+    assert(re.entities.len() >= 4u64)
+    assert(cad_sketch.sketch_ops.validate_inputs(re).is_empty())
+}
