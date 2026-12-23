@@ -1,0 +1,1440 @@
+namespace cad_kernel_ffi.occt_abi
+
+// ============================================================================
+// OpenCASCADE (OCCT) C-ABI Boundary + Pure Kernel Math (1:1 Port of
+// crates/hainbuch-kernel/src/lib.rs & occt_bridge.cpp pure algorithms)
+//
+// C++ B-Rep solid operations live behind `extern service OcctBridge` (linked
+// when building against libocct_bridge.a / OpenCASCADE). Every pure-math
+// kernel subsystem — PlaneFrame, BrepPointProjection 3-state certification,
+// InertiaTensor, Healing prerequisite checks, Kuhn-Munkres global bipartite
+// face assignment with second-best ambiguity verification, and RenderMesh
+// watertightness/quality auditing — runs natively in pure memory-safe Blood.
+// ============================================================================
+
+const DEG_TO_RAD: f64 = 0.01745329251994329577
+const RAD_TO_DEG: f64 = 57.2957795130823208768
+
+// ---------------------------------------------------------------------------
+// 1. @repr(C) FFI ABI Structs (exact C11 layout matching occt_bridge.h)
+// ---------------------------------------------------------------------------
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctVec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@repr(C)
+pub struct OcctPlaneFrame {
+    pub ox: f64
+    pub oy: f64
+    pub oz: f64
+    pub ux: f64
+    pub uy: f64
+    pub uz: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub nx: f64
+    pub ny: f64
+    pub nz: f64
+}
+
+@repr(C)
+pub struct OcctMassProps {
+    pub volume_mm3: f64
+    pub surface_area_mm2: f64
+    pub com_x: f64
+    pub com_y: f64
+    pub com_z: f64
+    pub bbox_min_x: f64
+    pub bbox_min_y: f64
+    pub bbox_min_z: f64
+    pub bbox_max_x: f64
+    pub bbox_max_y: f64
+    pub bbox_max_z: f64
+    pub num_faces: u32
+    pub num_edges: u32
+    pub num_solids: u32
+}
+
+@repr(C)
+pub struct OcctInertiaProps {
+    pub ixx_mm5: f64
+    pub iyy_mm5: f64
+    pub izz_mm5: f64
+    pub ixy_mm5: f64
+    pub ixz_mm5: f64
+    pub iyz_mm5: f64
+    pub i1_mm5: f64
+    pub i2_mm5: f64
+    pub i3_mm5: f64
+    pub p1_x: f64
+    pub p1_y: f64
+    pub p1_z: f64
+    pub p2_x: f64
+    pub p2_y: f64
+    pub p2_z: f64
+    pub p3_x: f64
+    pub p3_y: f64
+    pub p3_z: f64
+    pub valid: u8
+}
+
+@repr(C)
+pub struct OcctBrepProjection {
+    pub closest_x: f64
+    pub closest_y: f64
+    pub closest_z: f64
+    pub normal_x: f64
+    pub normal_y: f64
+    pub normal_z: f64
+    pub signed_distance_mm: f64
+    pub projection_residual_mm: f64
+    pub face_id: u32
+    pub projection_status: u8
+    pub globally_certified: u8
+    pub valid: u8
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctBooleanRecovery {
+    pub used_boolean: u8
+    pub healing_applied: u8
+    pub stage_used: u32
+    pub healing_ambiguous_faces: u32
+    pub healing_unmatched_faces: u32
+    pub fuzzy_used_mm: f64
+    pub max_allowed_fuzzy_mm: f64
+    pub min_edge_length_mm: f64
+    pub model_scale_mm: f64
+    pub max_existing_tol_mm: f64
+    pub min_gap_guard_mm: f64
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctDeepHeal {
+    pub before_faces: u32
+    pub after_faces: u32
+    pub before_edges: u32
+    pub after_edges: u32
+    pub was_valid_before: u8
+    pub is_valid_after: u8
+    pub volume_before: f64
+    pub volume_after: f64
+}
+
+@repr(C)
+@derive(std.Copy)
+pub struct OcctMutexProfile {
+    pub acquisitions: u64
+    pub contended: u64
+    pub total_wait_ns: u64
+    pub max_wait_ns: u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. OpenCASCADE C-ABI Extern Service
+//    Opaque shape handles are represented as non-null u64 handles (0 = error).
+// ---------------------------------------------------------------------------
+
+pub extern service OcctBridge {
+    fn make_box(dx: f64, dy: f64, dz: f64, ox: f64, oy: f64, oz: f64) -> u64 = "occt_make_box"
+    fn make_cylinder(radius: f64, height: f64, ox: f64, oy: f64, oz: f64, ax: f64, ay: f64, az: f64) -> u64 = "occt_make_cylinder"
+    fn extrude_polygon(frame: OcctPlaneFrame, pts_xy: [f64], depth: f64, symmetric: u8) -> u64 = "occt_extrude_polygon"
+    fn extrude_circle(frame: OcctPlaneFrame, cx: f64, cy: f64, radius: f64, depth: f64, symmetric: u8) -> u64 = "occt_extrude_circle"
+    fn revolve_polygon(frame: OcctPlaneFrame, pts_xy: [f64], angle_deg: f64) -> u64 = "occt_revolve_polygon"
+    fn fuse(a: u64, b: u64) -> u64 = "occt_fuse"
+    fn cut(base: u64, tool: u64) -> u64 = "occt_cut"
+    fn intersect(a: u64, b: u64) -> u64 = "occt_intersect"
+    fn fillet(shape: u64, edge_ids: [u32], radius_mm: f64) -> u64 = "occt_fillet"
+    fn chamfer(shape: u64, edge_ids: [u32], distance_mm: f64) -> u64 = "occt_chamfer"
+    fn shell(shape: u64, remove_face_ids: [u32], thickness_mm: f64) -> u64 = "occt_shell"
+    fn deep_heal(shape: u64, mut out_report: [OcctDeepHeal]) -> u64 = "occt_deep_heal"
+    fn mass_properties(shape: u64, mut out_props: [OcctMassProps]) -> i32 = "occt_mass_properties"
+    fn inertia_tensor(shape: u64, mut out_inertia: [OcctInertiaProps]) -> i32 = "occt_inertia_tensor"
+    fn project_point_brep(shape: u64, pt: OcctVec3, mut out_proj: [OcctBrepProjection]) -> i32 = "occt_project_point_brep"
+    fn export_step_ap242(shape: u64, path: std.ffi.CStr) -> i32 = "occt_export_step_ap242"
+    fn import_step(path: std.ffi.CStr) -> u64 = "occt_import_step"
+    fn free_shape(shape: u64) = "occt_free_shape"
+    fn get_mutex_profile(mut out_prof: [OcctMutexProfile]) = "occt_get_mutex_profile"
+    fn reset_mutex_profile() = "occt_reset_mutex_profile"
+}
+
+/// Emits the C11 header matching every `@repr(C)` struct and `OcctBridge` C-ABI symbol.
+pub fn emit_occt_c_header() -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("#ifndef HAINBUCH_OCCT_ABI_H\n")
+    b.push_str("#define HAINBUCH_OCCT_ABI_H\n\n")
+    b.push_str("#include <stddef.h>\n")
+    b.push_str("#include <stdint.h>\n\n")
+    b.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+    b.push_str("typedef struct { double x; double y; double z; } OcctVec3;\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    double ox, oy, oz;\n")
+    b.push_str("    double ux, uy, uz;\n")
+    b.push_str("    double vx, vy, vz;\n")
+    b.push_str("    double nx, ny, nz;\n")
+    b.push_str("} OcctPlaneFrame;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    double volume_mm3, surface_area_mm2;\n")
+    b.push_str("    double com_x, com_y, com_z;\n")
+    b.push_str("    double bbox_min_x, bbox_min_y, bbox_min_z;\n")
+    b.push_str("    double bbox_max_x, bbox_max_y, bbox_max_z;\n")
+    b.push_str("    uint32_t num_faces, num_edges, num_solids;\n")
+    b.push_str("} OcctMassProps;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    double ixx_mm5, iyy_mm5, izz_mm5;\n")
+    b.push_str("    double ixy_mm5, ixz_mm5, iyz_mm5;\n")
+    b.push_str("    double i1_mm5, i2_mm5, i3_mm5;\n")
+    b.push_str("    double p1_x, p1_y, p1_z;\n")
+    b.push_str("    double p2_x, p2_y, p2_z;\n")
+    b.push_str("    double p3_x, p3_y, p3_z;\n")
+    b.push_str("    uint8_t valid;\n")
+    b.push_str("} OcctInertiaProps;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    double closest_x, closest_y, closest_z;\n")
+    b.push_str("    double normal_x, normal_y, normal_z;\n")
+    b.push_str("    double signed_distance_mm, projection_residual_mm;\n")
+    b.push_str("    uint32_t face_id;\n")
+    b.push_str("    uint8_t projection_status, globally_certified, valid;\n")
+    b.push_str("} OcctBrepProjection;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    uint8_t used_boolean, healing_applied;\n")
+    b.push_str("    uint32_t stage_used, healing_ambiguous_faces, healing_unmatched_faces;\n")
+    b.push_str("    double fuzzy_used_mm, max_allowed_fuzzy_mm, min_edge_length_mm;\n")
+    b.push_str("    double model_scale_mm, max_existing_tol_mm, min_gap_guard_mm;\n")
+    b.push_str("} OcctBooleanRecovery;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    uint32_t before_faces, after_faces, before_edges, after_edges;\n")
+    b.push_str("    uint8_t was_valid_before, is_valid_after;\n")
+    b.push_str("    double volume_before, volume_after;\n")
+    b.push_str("} OcctDeepHeal;\n\n")
+    b.push_str("typedef struct {\n")
+    b.push_str("    uint64_t acquisitions, contended, total_wait_ns, max_wait_ns;\n")
+    b.push_str("} OcctMutexProfile;\n\n")
+    b.push_str("uint64_t occt_make_box(double dx, double dy, double dz, double ox, double oy, double oz);\n")
+    b.push_str("uint64_t occt_make_cylinder(double radius, double height, double ox, double oy, double oz, double ax, double ay, double az);\n")
+    b.push_str("uint64_t occt_extrude_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double depth, uint8_t symmetric);\n")
+    b.push_str("uint64_t occt_extrude_circle(OcctPlaneFrame frame, double cx, double cy, double radius, double depth, uint8_t symmetric);\n")
+    b.push_str("uint64_t occt_revolve_polygon(OcctPlaneFrame frame, const double *pts_xy, size_t pts_len, double angle_deg);\n")
+    b.push_str("uint64_t occt_fuse(uint64_t a, uint64_t b);\n")
+    b.push_str("uint64_t occt_cut(uint64_t base, uint64_t tool);\n")
+    b.push_str("uint64_t occt_intersect(uint64_t a, uint64_t b);\n")
+    b.push_str("uint64_t occt_fillet(uint64_t shape, const uint32_t *edge_ids, size_t len, double radius_mm);\n")
+    b.push_str("uint64_t occt_chamfer(uint64_t shape, const uint32_t *edge_ids, size_t len, double distance_mm);\n")
+    b.push_str("uint64_t occt_shell(uint64_t shape, const uint32_t *remove_face_ids, size_t len, double thickness_mm);\n")
+    b.push_str("uint64_t occt_deep_heal(uint64_t shape, OcctDeepHeal *out_report, size_t len);\n")
+    b.push_str("int32_t occt_mass_properties(uint64_t shape, OcctMassProps *out_props, size_t len);\n")
+    b.push_str("int32_t occt_inertia_tensor(uint64_t shape, OcctInertiaProps *out_inertia, size_t len);\n")
+    b.push_str("int32_t occt_project_point_brep(uint64_t shape, OcctVec3 pt, OcctBrepProjection *out_proj, size_t len);\n")
+    b.push_str("int32_t occt_export_step_ap242(uint64_t shape, const char *path);\n")
+    b.push_str("uint64_t occt_import_step(const char *path);\n")
+    b.push_str("void occt_free_shape(uint64_t shape);\n")
+    b.push_str("void occt_get_mutex_profile(OcctMutexProfile *out_prof, size_t len);\n")
+    b.push_str("void occt_reset_mutex_profile(void);\n\n")
+    b.push_str("#ifdef __cplusplus\n}\n#endif\n")
+    b.push_str("#endif /* HAINBUCH_OCCT_ABI_H */\n")
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Domain Enums & Errors (1:1 Port of hainbuch-kernel/src/lib.rs)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq)
+pub enum CurveKind {
+    Line
+    Circle
+    Ellipse
+    BSpline
+    Other
+}
+
+pub fn CurveKind.from_u8(v: u8) -> CurveKind {
+    match v {
+        0 => CurveKind.Line
+        1 => CurveKind.Circle
+        2 => CurveKind.Ellipse
+        3 => CurveKind.BSpline
+        _ => CurveKind.Other
+    }
+}
+
+@derive(std.Copy, std.Eq)
+pub enum SurfaceKind {
+    Plane
+    Cylinder
+    Cone
+    Sphere
+    Torus
+    BSpline
+    Other
+}
+
+pub fn SurfaceKind.from_u8(v: u8) -> SurfaceKind {
+    match v {
+        0 => SurfaceKind.Plane
+        1 => SurfaceKind.Cylinder
+        2 => SurfaceKind.Cone
+        3 => SurfaceKind.Sphere
+        4 => SurfaceKind.Torus
+        5 => SurfaceKind.BSpline
+        _ => SurfaceKind.Other
+    }
+}
+
+@derive(std.Copy, std.Eq)
+pub enum FaceHistoryRole {
+    ModifiedFromA
+    ModifiedFromB
+    GeneratedFromA
+    GeneratedFromB
+    UnchangedA
+    UnchangedB
+    Unknown
+}
+
+pub fn FaceHistoryRole.from_u8(v: u8) -> FaceHistoryRole {
+    match v {
+        1 => FaceHistoryRole.ModifiedFromA
+        2 => FaceHistoryRole.ModifiedFromB
+        3 => FaceHistoryRole.GeneratedFromA
+        4 => FaceHistoryRole.GeneratedFromB
+        5 => FaceHistoryRole.UnchangedA
+        6 => FaceHistoryRole.UnchangedB
+        _ => FaceHistoryRole.Unknown
+    }
+}
+
+@derive(std.Copy, std.Eq)
+pub enum KernelErrorCode {
+    InvalidInput
+    BooleanFailed
+    FilletFailed
+    ShellFailed
+    IoFailed
+    NullShape
+    RuntimeUnavailable
+}
+
+pub struct KernelError {
+    pub code: KernelErrorCode
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// 4. Vector Helpers & Orthonormal 3D PlaneFrame
+// ---------------------------------------------------------------------------
+
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn v3_len_sq(a: [f64; 3]) -> f64 {
+    v3_dot(a, a)
+}
+
+fn v3_len(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(v3_len_sq(a))
+}
+
+fn v3_is_finite(a: [f64; 3]) -> bool {
+    std.f64.is_finite(a[0]) && std.f64.is_finite(a[1]) && std.f64.is_finite(a[2])
+}
+
+fn v3_norm_or_zero(a: [f64; 3]) -> [f64; 3] {
+    let l2 = v3_len_sq(a)
+    if !std.f64.is_finite(l2) || l2 <= 1e-30 {
+        return [0.0, 0.0, 0.0]
+    }
+    let inv = 1.0 / std.f64.sqrt(l2)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+pub struct PlaneFrame {
+    pub origin: [f64; 3]
+    pub u_axis: [f64; 3]
+    pub v_axis: [f64; 3]
+    pub normal: [f64; 3]
+}
+
+pub fn PlaneFrame.front() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [1.0, 0.0, 0.0]
+        v_axis: [0.0, 1.0, 0.0]
+        normal: [0.0, 0.0, 1.0]
+    }
+}
+
+pub fn PlaneFrame.back() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [-1.0, 0.0, 0.0]
+        v_axis: [0.0, 1.0, 0.0]
+        normal: [0.0, 0.0, -1.0]
+    }
+}
+
+pub fn PlaneFrame.top() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [1.0, 0.0, 0.0]
+        v_axis: [0.0, 0.0, -1.0]
+        normal: [0.0, 1.0, 0.0]
+    }
+}
+
+pub fn PlaneFrame.bottom() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [1.0, 0.0, 0.0]
+        v_axis: [0.0, 0.0, 1.0]
+        normal: [0.0, -1.0, 0.0]
+    }
+}
+
+pub fn PlaneFrame.right() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [0.0, 0.0, -1.0]
+        v_axis: [0.0, 1.0, 0.0]
+        normal: [1.0, 0.0, 0.0]
+    }
+}
+
+pub fn PlaneFrame.left() -> PlaneFrame {
+    PlaneFrame {
+        origin: [0.0, 0.0, 0.0]
+        u_axis: [0.0, 0.0, 1.0]
+        v_axis: [0.0, 1.0, 0.0]
+        normal: [-1.0, 0.0, 0.0]
+    }
+}
+
+pub fn PlaneFrame.to_c_abi(f: PlaneFrame) -> OcctPlaneFrame {
+    OcctPlaneFrame {
+        ox: f.origin[0], oy: f.origin[1], oz: f.origin[2]
+        ux: f.u_axis[0], uy: f.u_axis[1], uz: f.u_axis[2]
+        vx: f.v_axis[0], vy: f.v_axis[1], vz: f.v_axis[2]
+        nx: f.normal[0], ny: f.normal[1], nz: f.normal[2]
+    }
+}
+
+pub fn PlaneFrame.offset(f: PlaneFrame, distance: f64) -> PlaneFrame {
+    if !std.f64.is_finite(distance) || !v3_is_finite(f.normal) || v3_len_sq(f.normal) <= 1e-18 {
+        return f.clone()
+    }
+    let n = v3_norm_or_zero(f.normal)
+    PlaneFrame {
+        origin: v3_add(f.origin, v3_scale(n, distance))
+        u_axis: f.u_axis
+        v_axis: f.v_axis
+        normal: f.normal
+    }
+}
+
+pub fn PlaneFrame.rotated_around_u(f: PlaneFrame, angle_deg: f64) -> PlaneFrame {
+    if !std.f64.is_finite(angle_deg) || std.f64.abs(angle_deg) <= 1e-9 {
+        return f.clone()
+    }
+    let rad = angle_deg * DEG_TO_RAD
+    let s = std.f64.sin(rad)
+    let c = std.f64.cos(rad)
+    let u = v3_norm_or_zero(f.u_axis)
+    let new_v = v3_norm_or_zero(v3_add(v3_scale(f.v_axis, c), v3_scale(f.normal, s)))
+    let new_n = v3_norm_or_zero(v3_cross(u, new_v))
+    if v3_len_sq(new_v) < 0.5 || v3_len_sq(new_n) < 0.5 {
+        return f.clone()
+    }
+    PlaneFrame {
+        origin: f.origin
+        u_axis: u
+        v_axis: new_v
+        normal: new_n
+    }
+}
+
+pub fn PlaneFrame.rotated_around_v(f: PlaneFrame, angle_deg: f64) -> PlaneFrame {
+    if !std.f64.is_finite(angle_deg) || std.f64.abs(angle_deg) <= 1e-9 {
+        return f.clone()
+    }
+    let rad = angle_deg * DEG_TO_RAD
+    let s = std.f64.sin(rad)
+    let c = std.f64.cos(rad)
+    let v = v3_norm_or_zero(f.v_axis)
+    let new_u = v3_norm_or_zero(v3_sub(v3_scale(f.u_axis, c), v3_scale(f.normal, s)))
+    let new_n = v3_norm_or_zero(v3_cross(new_u, v))
+    if v3_len_sq(new_u) < 0.5 || v3_len_sq(new_n) < 0.5 {
+        return f.clone()
+    }
+    PlaneFrame {
+        origin: f.origin
+        u_axis: new_u
+        v_axis: v
+        normal: new_n
+    }
+}
+
+pub fn PlaneFrame.rotated_uv(f: PlaneFrame, angle_u_deg: f64, angle_v_deg: f64) -> PlaneFrame {
+    let f1 = PlaneFrame.rotated_around_u(f, angle_u_deg)
+    PlaneFrame.rotated_around_v(f1, angle_v_deg)
+}
+
+pub fn PlaneFrame.midplane(a: PlaneFrame, b: PlaneFrame) -> Option<PlaneFrame> {
+    if !v3_is_finite(a.origin) || !v3_is_finite(b.origin)
+        || !v3_is_finite(a.normal) || !v3_is_finite(b.normal) {
+        return Option.None
+    }
+    let na = v3_norm_or_zero(a.normal)
+    let nb = v3_norm_or_zero(b.normal)
+    if v3_len_sq(na) < 0.5 || v3_len_sq(nb) < 0.5 {
+        return Option.None
+    }
+    let c = v3_dot(na, nb)
+    let origin: [f64; 3] = [0.0, 0.0, 0.0]
+    let n: [f64; 3] = [0.0, 0.0, 0.0]
+    if std.f64.abs(c) >= 1.0 - 1e-6 {
+        origin = v3_scale(v3_add(a.origin, b.origin), 0.5)
+        n = na
+    } else {
+        let line_dir = v3_cross(na, nb)
+        let d2 = v3_len_sq(line_dir)
+        let denom = 1.0 - c * c
+        if !std.f64.is_finite(d2) || d2 < 1e-12 || !std.f64.is_finite(denom) || std.f64.abs(denom) < 1e-12 {
+            return Option.None
+        }
+        let d_a = v3_dot(na, a.origin)
+        let d_b = v3_dot(nb, b.origin)
+        let alpha = (d_a - c * d_b) / denom
+        let beta = (d_b - c * d_a) / denom
+        let p0 = v3_add(v3_scale(na, alpha), v3_scale(nb, beta))
+        let mid_ref = v3_scale(v3_add(a.origin, b.origin), 0.5)
+        origin = v3_add(p0, v3_scale(line_dir, v3_dot(mid_ref, line_dir) / d2))
+        if c >= 0.0 {
+            n = v3_norm_or_zero(v3_add(na, nb))
+        } else {
+            n = v3_norm_or_zero(v3_sub(na, nb))
+        }
+    }
+    if !v3_is_finite(n) || v3_len_sq(n) < 0.5 || !v3_is_finite(origin) {
+        return Option.None
+    }
+    let u_cand: [f64; 3] = [0.0, 0.0, 0.0]
+    let found_u = false
+    if v3_is_finite(a.u_axis) {
+        let proj = v3_sub(a.u_axis, v3_scale(n, v3_dot(a.u_axis, n)))
+        if v3_is_finite(proj) && v3_len_sq(proj) >= 1e-6 {
+            u_cand = proj
+            found_u = true
+        }
+    }
+    if !found_u && v3_is_finite(b.u_axis) {
+        let proj = v3_sub(b.u_axis, v3_scale(n, v3_dot(b.u_axis, n)))
+        if v3_is_finite(proj) && v3_len_sq(proj) >= 1e-6 {
+            u_cand = proj
+            found_u = true
+        }
+    }
+    if !found_u {
+        let fb: [f64; 3] = if std.f64.abs(n[0]) < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+        u_cand = v3_sub(fb, v3_scale(n, v3_dot(fb, n)))
+    }
+    let u = v3_norm_or_zero(u_cand)
+    let v = v3_norm_or_zero(v3_cross(n, u))
+    if !v3_is_finite(u) || !v3_is_finite(v) || v3_len_sq(u) < 0.5 || v3_len_sq(v) < 0.5 {
+        return Option.None
+    }
+    Option.Some(PlaneFrame { origin, u_axis: u, v_axis: v, normal: n })
+}
+
+pub fn PlaneFrame.from_cylinder_tangent(
+    axis_point: [f64; 3],
+    axis_dir: [f64; 3],
+    radius_mm: f64,
+    angle_deg: f64
+) -> Option<PlaneFrame> {
+    if !std.f64.is_finite(radius_mm) || radius_mm < 1e-4 || !std.f64.is_finite(angle_deg) {
+        return Option.None
+    }
+    let ax = v3_norm_or_zero(axis_dir)
+    if !v3_is_finite(axis_point) || v3_len_sq(ax) < 0.5 {
+        return Option.None
+    }
+    let ref_v: [f64; 3] = if std.f64.abs(ax[0]) < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let e1 = v3_norm_or_zero(v3_sub(ref_v, v3_scale(ax, v3_dot(ref_v, ax))))
+    let e2 = v3_norm_or_zero(v3_cross(ax, e1))
+    let rad = angle_deg * DEG_TO_RAD
+    let n = v3_norm_or_zero(v3_add(v3_scale(e1, std.f64.cos(rad)), v3_scale(e2, std.f64.sin(rad))))
+    let origin = v3_add(axis_point, v3_scale(n, radius_mm))
+    let u = v3_norm_or_zero(v3_cross(ax, n))
+    Option.Some(PlaneFrame { origin, u_axis: u, v_axis: ax, normal: n })
+}
+
+pub fn PlaneFrame.from_three_points(p1: [f64; 3], p2: [f64; 3], p3: [f64; 3]) -> Option<PlaneFrame> {
+    if !v3_is_finite(p1) || !v3_is_finite(p2) || !v3_is_finite(p3) {
+        return Option.None
+    }
+    let d1 = v3_sub(p2, p1)
+    let d2 = v3_sub(p3, p1)
+    let l1 = v3_len(d1)
+    let l2 = v3_len(d2)
+    if l1 < 1e-6 || l2 < 1e-6 {
+        return Option.None
+    }
+    let u = v3_scale(d1, 1.0 / l1)
+    let n_raw = v3_cross(d1, d2)
+    let n_len = v3_len(n_raw)
+    if n_len < 1e-5 * l1 * l2 {
+        return Option.None
+    }
+    let n = v3_scale(n_raw, 1.0 / n_len)
+    let v = v3_norm_or_zero(v3_cross(n, u))
+    Option.Some(PlaneFrame { origin: p1, u_axis: u, v_axis: v, normal: n })
+}
+
+pub fn PlaneFrame.to_world(f: PlaneFrame, u: f64, v: f64) -> [f64; 3] {
+    v3_add(f.origin, v3_add(v3_scale(f.u_axis, u), v3_scale(f.v_axis, v)))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Three-State B-Rep Point Projection Certification
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq)
+pub enum BrepProjectionStatus {
+    Invalid
+    Unverified
+    Valid
+}
+
+pub struct BrepPointProjection {
+    pub closest_mm: [f64; 3]
+    pub normal: [f64; 3]
+    pub signed_distance_mm: f64
+    pub projection_residual_mm: f64
+    pub face_id: u32
+    pub status: BrepProjectionStatus
+    pub globally_certified: bool
+    pub valid: bool
+}
+
+/// Strictly validates a raw OCCT projection result into `Valid` / `Unverified` / `Invalid`.
+/// Never coerces an unknown or non-finite projection residual to `0.0`.
+pub fn BrepPointProjection.from_c_abi(raw: OcctBrepProjection) -> BrepPointProjection {
+    let closest: [f64; 3] = [raw.closest_x, raw.closest_y, raw.closest_z]
+    let normal: [f64; 3] = [raw.normal_x, raw.normal_y, raw.normal_z]
+    let geom_finite = v3_is_finite(closest) && v3_is_finite(normal) && std.f64.is_finite(raw.signed_distance_mm)
+    let residual_finite = std.f64.is_finite(raw.projection_residual_mm) && raw.projection_residual_mm >= 0.0
+    if raw.valid == 0 || !geom_finite || !residual_finite || raw.face_id == 0 || raw.projection_status == 0 {
+        return BrepPointProjection {
+            closest_mm: closest
+            normal
+            signed_distance_mm: if geom_finite { raw.signed_distance_mm } else { std.f64.NAN }
+            projection_residual_mm: std.f64.NAN
+            face_id: raw.face_id
+            status: BrepProjectionStatus.Invalid
+            globally_certified: false
+            valid: false
+        }
+    }
+    if raw.projection_status == 2 && raw.globally_certified != 0 {
+        BrepPointProjection {
+            closest_mm: closest
+            normal
+            signed_distance_mm: raw.signed_distance_mm
+            projection_residual_mm: raw.projection_residual_mm
+            face_id: raw.face_id
+            status: BrepProjectionStatus.Valid
+            globally_certified: true
+            valid: true
+        }
+    } else {
+        BrepPointProjection {
+            closest_mm: closest
+            normal
+            signed_distance_mm: raw.signed_distance_mm
+            projection_residual_mm: raw.projection_residual_mm
+            face_id: raw.face_id
+            status: BrepProjectionStatus.Unverified
+            globally_certified: false
+            valid: true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. InertiaTensor & MassProperties (1:1 Port)
+// ---------------------------------------------------------------------------
+
+pub struct InertiaTensor {
+    pub ixx_mm5: f64
+    pub iyy_mm5: f64
+    pub izz_mm5: f64
+    pub ixy_mm5: f64
+    pub ixz_mm5: f64
+    pub iyz_mm5: f64
+    pub i1_mm5: f64
+    pub i2_mm5: f64
+    pub i3_mm5: f64
+    pub p1_dir: [f64; 3]
+    pub p2_dir: [f64; 3]
+    pub p3_dir: [f64; 3]
+    pub valid: bool
+}
+
+pub struct MassInertiaKgMm2 {
+    pub ixx: f64
+    pub iyy: f64
+    pub izz: f64
+    pub ixy: f64
+    pub ixz: f64
+    pub iyz: f64
+    pub i1: f64
+    pub i2: f64
+    pub i3: f64
+    pub p1_dir: [f64; 3]
+    pub p2_dir: [f64; 3]
+    pub p3_dir: [f64; 3]
+    pub valid: bool
+}
+
+pub fn MassInertiaKgMm2.invalid() -> MassInertiaKgMm2 {
+    MassInertiaKgMm2 {
+        ixx: 0.0, iyy: 0.0, izz: 0.0
+        ixy: 0.0, ixz: 0.0, iyz: 0.0
+        i1: 0.0, i2: 0.0, i3: 0.0
+        p1_dir: [0.0, 0.0, 0.0]
+        p2_dir: [0.0, 0.0, 0.0]
+        p3_dir: [0.0, 0.0, 0.0]
+        valid: false
+    }
+}
+
+pub fn InertiaTensor.mass_inertia_kg_mm2(t: InertiaTensor, density_g_cm3: f64) -> MassInertiaKgMm2 {
+    if !t.valid || !std.f64.is_finite(density_g_cm3) || density_g_cm3 <= 0.0 {
+        return MassInertiaKgMm2.invalid()
+    }
+    let rho = density_g_cm3 * 1e-6
+    MassInertiaKgMm2 {
+        ixx: t.ixx_mm5 * rho, iyy: t.iyy_mm5 * rho, izz: t.izz_mm5 * rho
+        ixy: t.ixy_mm5 * rho, ixz: t.ixz_mm5 * rho, iyz: t.iyz_mm5 * rho
+        i1: t.i1_mm5 * rho, i2: t.i2_mm5 * rho, i3: t.i3_mm5 * rho
+        p1_dir: t.p1_dir, p2_dir: t.p2_dir, p3_dir: t.p3_dir
+        valid: true
+    }
+}
+
+pub fn InertiaTensor.radii_of_gyration_mm(t: InertiaTensor, volume_mm3: f64) -> [f64; 3] {
+    if !t.valid || !std.f64.is_finite(volume_mm3) || volume_mm3 <= 1e-12 {
+        return [0.0, 0.0, 0.0]
+    }
+    let r1 = std.f64.sqrt(std.num.max(t.i1_mm5, 0.0) / volume_mm3)
+    let r2 = std.f64.sqrt(std.num.max(t.i2_mm5, 0.0) / volume_mm3)
+    let r3 = std.f64.sqrt(std.num.max(t.i3_mm5, 0.0) / volume_mm3)
+    [r1, r2, r3]
+}
+
+pub fn InertiaTensor.matrix_mm5(t: InertiaTensor) -> [[f64; 3]; 3] {
+    [
+        [t.ixx_mm5, t.ixy_mm5, t.ixz_mm5],
+        [t.ixy_mm5, t.iyy_mm5, t.iyz_mm5],
+        [t.ixz_mm5, t.iyz_mm5, t.izz_mm5],
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 7. Healing Geometry Prerequisites & Global Kuhn-Munkres Bipartite Face
+//    Assignment with Global Second-Best Ambiguity Verification (1:1 Port)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy)
+pub struct HealingGeomPrereqs {
+    pub is_planar: bool
+    pub has_normal_a: bool
+    pub has_normal_b: bool
+    pub has_curv_a: bool
+    pub has_curv_b: bool
+}
+
+/// Normals are mandatory on BOTH faces; curvature is mandatory on BOTH faces
+/// for non-planar surfaces — never silently skipped.
+pub fn check_healing_geom_prerequisites(p: HealingGeomPrereqs) -> bool {
+    if !p.has_normal_a || !p.has_normal_b {
+        return false
+    }
+    if !p.is_planar && (!p.has_curv_a || !p.has_curv_b) {
+        return false
+    }
+    true
+}
+
+pub struct BipartiteAssignmentAudit {
+    pub matched_count: u32
+    pub ambiguous_count: u32
+    pub unmatched_count: u32
+    pub assigned_cur_1based: Vec<u32>
+    pub is_ambiguous: Vec<bool>
+}
+
+struct HungarianResult {
+    pub total_cost: f64
+    pub col_for_row: Vec<i64>
+}
+
+fn solve_hungarian_rect(n_rows: u64, n_cols: u64, cost: [f64]) -> HungarianResult {
+    let u = Vec.with_capacity<f64>(n_rows + 1)
+    for _ in 0..(n_rows + 1) { u.push(0.0) }
+    let v = Vec.with_capacity<f64>(n_cols + 1)
+    let p = Vec.with_capacity<u64>(n_cols + 1)
+    let way = Vec.with_capacity<u64>(n_cols + 1)
+    for _ in 0..(n_cols + 1) {
+        v.push(0.0)
+        p.push(0)
+        way.push(0)
+    }
+
+    for i in 1..(n_rows + 1) {
+        p[0] = i
+        let j0: u64 = 0
+        let minv = Vec.with_capacity<f64>(n_cols + 1)
+        let used = Vec.with_capacity<bool>(n_cols + 1)
+        for _ in 0..(n_cols + 1) {
+            minv.push(1e30)
+            used.push(false)
+        }
+
+        let done = false
+        while !done {
+            used[j0] = true
+            let i0 = p[j0]
+            let delta = 1e30
+            let j1: u64 = 0
+            for j in 1..(n_cols + 1) {
+                if !used[j] {
+                    let cur = cost[(i0 - 1) * n_cols + (j - 1)] - u[i0] - v[j]
+                    if cur < minv[j] {
+                        minv[j] = cur
+                        way[j] = j0
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j]
+                        j1 = j
+                    }
+                }
+            }
+            for j in 0..(n_cols + 1) {
+                if used[j] {
+                    u[p[j]] = u[p[j]] + delta
+                    v[j] = v[j] - delta
+                } else {
+                    minv[j] = minv[j] - delta
+                }
+            }
+            j0 = j1
+            if p[j0] == 0 {
+                done = true
+            }
+        }
+
+        let traced = false
+        while !traced {
+            let j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0 {
+                traced = true
+            }
+        }
+    }
+
+    let col_for_row = Vec.with_capacity<i64>(n_rows)
+    for _ in 0..n_rows { col_for_row.push(-1) }
+    for j in 1..(n_cols + 1) {
+        if p[j] > 0 {
+            col_for_row[p[j] - 1] = (j - 1).to_i64()
+        }
+    }
+    let total = 0.0
+    for r in 0..n_rows {
+        let c = col_for_row[r]
+        if c >= 0 && c.to_u64() < n_cols {
+            total = total + cost[r * n_cols + c.to_u64()]
+        }
+    }
+    HungarianResult { total_cost: total, col_for_row }
+}
+
+@derive(std.Copy)
+struct ValidFaceEdge {
+    pub cur_1based: u32
+    pub score: f64
+}
+
+/// Exact Kuhn-Munkres global bipartite assignment with connected-component
+/// decomposition and global second-best ambiguity verification (1:1 port of
+/// `solve_bipartite_face_assignment_ffi` in `occt_bridge.cpp`).
+pub fn solve_bipartite_face_assignment(
+    n_src: u32,
+    n_cur: u32,
+    flat_costs: [f64]
+) -> BipartiteAssignmentAudit {
+    let ns = n_src.to_u64()
+    let nc = n_cur.to_u64()
+    if ns == 0 || nc == 0 || flat_costs.len() < ns * nc {
+        return BipartiteAssignmentAudit {
+            matched_count: 0, ambiguous_count: 0, unmatched_count: 0
+            assigned_cur_1based: []
+            is_ambiguous: []
+        }
+    }
+
+    let unmatched_cost = 10.0
+    let forbidden_cost = 100.0
+    let ambiguity_margin = 0.15
+    let ambiguity_rel = 0.50
+
+    let valid_edges = Vec.with_capacity<Vec<ValidFaceEdge>>(ns)
+    let cur_to_src = Vec.with_capacity<Vec<u64>>(nc + 1)
+    for _ in 0..(nc + 1) { cur_to_src.push([]) }
+
+    for i in 0..ns {
+        let row_edges = Vec.new<ValidFaceEdge>()
+        for j in 0..nc {
+            let sc = flat_costs[i * nc + j]
+            if std.f64.is_finite(sc) && sc >= 0.0 && sc < 9.5 {
+                let cj = (j + 1).to_u32()
+                row_edges.push(ValidFaceEdge { cur_1based: cj, score: sc })
+                cur_to_src[j + 1].push(i)
+            }
+        }
+        valid_edges.push(row_edges)
+    }
+
+    let assigned = Vec.with_capacity<u32>(ns)
+    let is_ambig = Vec.with_capacity<bool>(ns)
+    let vis_src = Vec.with_capacity<bool>(ns)
+    for _ in 0..ns {
+        assigned.push(0)
+        is_ambig.push(false)
+        vis_src.push(false)
+    }
+    let vis_cur = Vec.with_capacity<bool>(nc + 1)
+    for _ in 0..(nc + 1) { vis_cur.push(false) }
+
+    let matched_count: u32 = 0
+    let ambiguous_count: u32 = 0
+    let unmatched_count: u32 = 0
+
+    for start_i in 0..ns {
+        if vis_src[start_i] { continue }
+        if valid_edges[start_i].is_empty() {
+            vis_src[start_i] = true
+            unmatched_count = unmatched_count + 1
+            continue
+        }
+
+        // BFS connected bipartite component
+        let comp_src = Vec.new<u64>()
+        let comp_cur = Vec.new<u32>()
+        let q_src = Vec.new<u64>()
+        q_src.push(start_i)
+        vis_src[start_i] = true
+        let qs: u64 = 0
+        while qs < q_src.len() {
+            let u = q_src[qs]
+            qs = qs + 1
+            comp_src.push(u)
+            for ei in 0..valid_edges[u].len() {
+                let cj = valid_edges[u][ei].cur_1based
+                let cju = cj.to_u64()
+                if cju >= 1 && cju <= nc && !vis_cur[cju] {
+                    vis_cur[cju] = true
+                    comp_cur.push(cj)
+                    for si in 0..cur_to_src[cju].len() {
+                        let v_src = cur_to_src[cju][si]
+                        if !vis_src[v_src] {
+                            vis_src[v_src] = true
+                            q_src.push(v_src)
+                        }
+                    }
+                }
+            }
+        }
+
+        let r_cnt = comp_src.len()
+        let c_cnt = comp_cur.len()
+        let total_cols = c_cnt + r_cnt
+        let cur_to_local = Map.new<u32, u64>()
+        for lc in 0..c_cnt {
+            cur_to_local.insert(comp_cur[lc], lc)
+        }
+
+        let cost = Vec.with_capacity<f64>(r_cnt * total_cols)
+        for _ in 0..(r_cnt * total_cols) { cost.push(forbidden_cost) }
+
+        for lr in 0..r_cnt {
+            let gi = comp_src[lr]
+            for ei in 0..valid_edges[gi].len() {
+                let e = valid_edges[gi][ei]
+                match cur_to_local.lookup(e.cur_1based) {
+                    Option.Some(lc) => {
+                        if std.f64.is_finite(e.score) && e.score >= 0.0 && e.score < unmatched_cost {
+                            cost[lr * total_cols + lc] = e.score
+                        }
+                    }
+                    Option.None => ()
+                }
+            }
+            cost[lr * total_cols + (c_cnt + lr)] = unmatched_cost
+        }
+
+        let opt = solve_hungarian_rect(r_cnt, total_cols, cost)
+        let local_ambig = Vec.with_capacity<bool>(r_cnt)
+        for _ in 0..r_cnt { local_ambig.push(false) }
+
+        for lr in 0..r_cnt {
+            let lc_i = opt.col_for_row[lr]
+            if lc_i < 0 || lc_i.to_u64() >= c_cnt { continue }
+            let lc = lc_i.to_u64()
+            let idx = lr * total_cols + lc
+            let orig_c = cost[idx]
+            cost[idx] = forbidden_cost
+            let alt = solve_hungarian_rect(r_cnt, total_cols, cost)
+            cost[idx] = orig_c
+
+            let margin = alt.total_cost - opt.total_cost
+            let tol = ambiguity_margin + orig_c * ambiguity_rel
+            if margin <= tol {
+                local_ambig[lr] = true
+                for other in 0..r_cnt {
+                    if other != lr && alt.col_for_row[other] == lc_i {
+                        local_ambig[other] = true
+                    }
+                }
+            }
+        }
+
+        for lr in 0..r_cnt {
+            let gi = comp_src[lr]
+            let lc_i = opt.col_for_row[lr]
+            if local_ambig[lr] {
+                is_ambig[gi] = true
+                ambiguous_count = ambiguous_count + 1
+            } else if lc_i >= 0 && lc_i.to_u64() < c_cnt {
+                assigned[gi] = comp_cur[lc_i.to_u64()]
+                matched_count = matched_count + 1
+            } else {
+                unmatched_count = unmatched_count + 1
+            }
+        }
+    }
+
+    BipartiteAssignmentAudit {
+        matched_count
+        ambiguous_count
+        unmatched_count
+        assigned_cur_1based: assigned
+        is_ambiguous: is_ambig
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. RenderMesh Watertightness, Manifoldness & Shape Quality Audit (1:1 Port)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq)
+pub enum MeshQualityGrade {
+    Excellent
+    Good
+    Warning
+    Defective
+}
+
+pub struct RenderMesh {
+    pub positions: Vec<[f64; 3]>
+    pub indices: Vec<u32>
+}
+
+pub struct MeshQualityReport {
+    pub vertex_count: u64
+    pub triangle_count: u64
+    pub unique_welded_vertices: u64
+    pub boundary_edge_count: u64
+    pub non_manifold_edge_count: u64
+    pub watertight: bool
+    pub degenerate_triangle_count: u64
+    pub min_angle_deg: f64
+    pub max_aspect_ratio: f64
+    pub mean_aspect_ratio: f64
+    pub min_edge_mm: f64
+    pub max_edge_mm: f64
+    pub mesh_volume_mm3: f64
+    pub brep_volume_mm3: Option<f64>
+    pub brep_volume_error_pct: Option<f64>
+    pub grade: MeshQualityGrade
+    pub issues: Vec<str>
+}
+
+fn cell_key(cx: i64, cy: i64, cz: i64) -> str {
+    "${cx}:${cy}:${cz}"
+}
+
+fn edge_key_u64(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32) | hi
+}
+
+/// Audits mesh topology (27-neighbor spatial-hash vertex welding, watertightness,
+/// non-manifold edges), triangle shape quality (interior angles, aspect ratio),
+/// and origin-shifted tetrahedral volume vs optional exact B-Rep volume.
+pub fn RenderMesh.audit_mesh_quality(
+    mesh: RenderMesh,
+    brep_volume_mm3: Option<f64>
+) -> MeshQualityReport {
+    let vertex_count = mesh.positions.len()
+    let triangle_count = mesh.indices.len() / 3
+    let issues = Vec.new<str>()
+
+    let brep_vol_clean: Option<f64> = match brep_volume_mm3 {
+        Option.Some(v) => {
+            if std.f64.is_finite(v) && std.f64.abs(v) > 1e-9 {
+                Option.Some(std.f64.abs(v))
+            } else {
+                Option.None
+            }
+        }
+        Option.None => Option.None
+    }
+
+    if vertex_count < 4 || triangle_count < 4 {
+        issues.push("Mesh has insufficient geometry for a closed solid (${triangle_count} triangles, ${vertex_count} vertices)")
+        let err_pct: Option<f64> = match brep_vol_clean {
+            Option.Some(_) => Option.Some(100.0)
+            Option.None => Option.None
+        }
+        return MeshQualityReport {
+            vertex_count, triangle_count, unique_welded_vertices: 0
+            boundary_edge_count: 0, non_manifold_edge_count: 0, watertight: false
+            degenerate_triangle_count: 0, min_angle_deg: 0.0, max_aspect_ratio: 0.0
+            mean_aspect_ratio: 0.0, min_edge_mm: 0.0, max_edge_mm: 0.0
+            mesh_volume_mm3: 0.0, brep_volume_mm3: brep_vol_clean
+            brep_volume_error_pct: err_pct, grade: MeshQualityGrade.Defective, issues
+        }
+    }
+
+    let bmin: [f64; 3] = [1e30, 1e30, 1e30]
+    let bmax: [f64; 3] = [-1e30, -1e30, -1e30]
+    let any_finite = false
+    let non_finite_verts: u64 = 0
+    for i in 0..vertex_count {
+        let p = mesh.positions[i]
+        if v3_is_finite(p) {
+            any_finite = true
+            bmin = [
+                std.num.min(bmin[0], p[0]),
+                std.num.min(bmin[1], p[1]),
+                std.num.min(bmin[2], p[2]),
+            ]
+            bmax = [
+                std.num.max(bmax[0], p[0]),
+                std.num.max(bmax[1], p[1]),
+                std.num.max(bmax[2], p[2]),
+            ]
+        } else {
+            non_finite_verts = non_finite_verts + 1
+        }
+    }
+    if non_finite_verts > 0 {
+        issues.push("${non_finite_verts} non-finite vertex coordinate(s) found")
+    }
+
+    let diag = if any_finite { v3_len(v3_sub(bmax, bmin)) } else { 0.0 }
+    let weld_tol = std.num.clamp(diag * 5e-7, 1e-4, 1e-3)
+    let weld_tol_sq = weld_tol * weld_tol
+    let inv_cell = 1.0 / weld_tol
+    let sentinel: u32 = 4294967295
+
+    let cell_heads = Map.new<str, u32>()
+    let welded_coords = Vec.with_capacity<[f64; 3]>(vertex_count)
+    let next_in_cell = Vec.with_capacity<u32>(vertex_count)
+    let vert_to_welded = Vec.with_capacity<u32>(vertex_count)
+    let out_of_range_verts: u64 = 0
+
+    for i in 0..vertex_count {
+        let pt = mesh.positions[i]
+        if !v3_is_finite(pt) {
+            vert_to_welded.push(sentinel)
+            continue
+        }
+        if std.f64.abs(pt[0]) > 1e11 || std.f64.abs(pt[1]) > 1e11 || std.f64.abs(pt[2]) > 1e11 {
+            out_of_range_verts = out_of_range_verts + 1
+            vert_to_welded.push(sentinel)
+            continue
+        }
+        let cx = std.f64.floor(pt[0] * inv_cell).to_i64()
+        let cy = std.f64.floor(pt[1] * inv_cell).to_i64()
+        let cz = std.f64.floor(pt[2] * inv_cell).to_i64()
+
+        let best_wid = sentinel
+        let best_d2 = weld_tol_sq
+        for dx_i in 0..3 {
+            let dx = dx_i.to_i64() - 1
+            for dy_i in 0..3 {
+                let dy = dy_i.to_i64() - 1
+                for dz_i in 0..3 {
+                    let dz = dz_i.to_i64() - 1
+                    let key = cell_key(cx + dx, cy + dy, cz + dz)
+                    match cell_heads.lookup(key) {
+                        Option.Some(head) => {
+                            let cur = head
+                            while cur != sentinel {
+                                let d2 = v3_len_sq(v3_sub(welded_coords[cur.to_u64()], pt))
+                                if d2 <= best_d2 {
+                                    best_d2 = d2
+                                    best_wid = cur
+                                }
+                                cur = next_in_cell[cur.to_u64()]
+                            }
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+        }
+
+        if best_wid != sentinel {
+            vert_to_welded.push(best_wid)
+        } else {
+            let wid = welded_coords.len().to_u32()
+            welded_coords.push(pt)
+            let ck = cell_key(cx, cy, cz)
+            let prev = match cell_heads.lookup(ck) {
+                Option.Some(h) => h
+                Option.None => sentinel
+            }
+            cell_heads.insert(ck, wid)
+            next_in_cell.push(prev)
+            vert_to_welded.push(wid)
+        }
+    }
+
+    let unique_welded_vertices = welded_coords.len()
+    let ref_pt: [f64; 3] = if any_finite { bmin } else { [0.0, 0.0, 0.0] }
+
+    let edge_counts = Map.new<u64, u32>()
+    let edge_keys = Vec.new<u64>()
+    let valid_edge_tris: u64 = 0
+    let degenerate_triangle_count: u64 = 0
+    let invalid_index_tris: u64 = 0
+    let min_angle_deg = 1e30
+    let max_aspect_ratio = 0.0
+    let aspect_ratio_sum = 0.0
+    let aspect_ratio_count: u64 = 0
+    let min_edge_mm = 1e30
+    let max_edge_mm = 0.0
+    let signed_vol6 = 0.0
+
+    for t in 0..triangle_count {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
+            degenerate_triangle_count = degenerate_triangle_count + 1
+            invalid_index_tris = invalid_index_tris + 1
+            continue
+        }
+        let w0 = vert_to_welded[i0]
+        let w1 = vert_to_welded[i1]
+        let w2 = vert_to_welded[i2]
+        if w0 == sentinel || w1 == sentinel || w2 == sentinel {
+            degenerate_triangle_count = degenerate_triangle_count + 1
+            continue
+        }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+
+        let r0 = v3_sub(p0, ref_pt)
+        let r1 = v3_sub(p1, ref_pt)
+        let r2 = v3_sub(p2, ref_pt)
+        signed_vol6 = signed_vol6 + v3_dot(r0, v3_cross(r1, r2))
+
+        if w0 == w1 || w1 == w2 || w2 == w0 {
+            degenerate_triangle_count = degenerate_triangle_count + 1
+            continue
+        }
+
+        valid_edge_tris = valid_edge_tris + 1
+        let ek0 = edge_key_u64(w0, w1)
+        let ek1 = edge_key_u64(w1, w2)
+        let ek2 = edge_key_u64(w2, w0)
+        let eks: [u64; 3] = [ek0, ek1, ek2]
+        for k in 0..3 {
+            let ek = eks[k]
+            match edge_counts.lookup(ek) {
+                Option.Some(cnt) => { edge_counts.insert(ek, cnt + 1) }
+                Option.None => {
+                    edge_counts.insert(ek, 1)
+                    edge_keys.push(ek)
+                }
+            }
+        }
+
+        let e01 = v3_sub(p1, p0)
+        let e12 = v3_sub(p2, p1)
+        let e20 = v3_sub(p0, p2)
+        let a = v3_len(e01)
+        let b = v3_len(e12)
+        let c = v3_len(e20)
+        let area = 0.5 * v3_len(v3_cross(e01, v3_sub(p2, p0)))
+        if !std.f64.is_finite(area) || area < 1e-10 {
+            degenerate_triangle_count = degenerate_triangle_count + 1
+            continue
+        }
+
+        min_edge_mm = std.num.min(min_edge_mm, std.num.min(a, std.num.min(b, c)))
+        max_edge_mm = std.num.max(max_edge_mm, std.num.max(a, std.num.max(b, c)))
+
+        let u0 = v3_sub(p1, p0)
+        let v0 = v3_sub(p2, p0)
+        let ang0 = std.f64.atan2(v3_len(v3_cross(u0, v0)), v3_dot(u0, v0)) * RAD_TO_DEG
+        let u1 = v3_sub(p2, p1)
+        let v1 = v3_sub(p0, p1)
+        let ang1 = std.f64.atan2(v3_len(v3_cross(u1, v1)), v3_dot(u1, v1)) * RAD_TO_DEG
+        let u2 = v3_sub(p0, p2)
+        let v2 = v3_sub(p1, p2)
+        let ang2 = std.f64.atan2(v3_len(v3_cross(u2, v2)), v3_dot(u2, v2)) * RAD_TO_DEG
+        min_angle_deg = std.num.min(min_angle_deg, std.num.min(ang0, std.num.min(ang1, ang2)))
+
+        let s = 0.5 * (a + b + c)
+        let ar = std.num.max((a * b * c * s) / (8.0 * area * area), 1.0)
+        if std.f64.is_finite(ar) {
+            max_aspect_ratio = std.num.max(max_aspect_ratio, ar)
+            aspect_ratio_sum = aspect_ratio_sum + ar
+            aspect_ratio_count = aspect_ratio_count + 1
+        }
+    }
+
+    if out_of_range_verts > 0 {
+        issues.push("${out_of_range_verts} vertex/vertices exceeded safe coordinate range (|coord| > 1e11 mm)")
+    }
+    if invalid_index_tris > 0 {
+        issues.push("${invalid_index_tris} triangle(s) had out-of-bounds vertex indices")
+    }
+
+    let boundary_edge_count: u64 = 0
+    let non_manifold_edge_count: u64 = 0
+    for k in 0..edge_keys.len() {
+        let cnt = match edge_counts.lookup(edge_keys[k]) {
+            Option.Some(c) => c
+            Option.None => 0
+        }
+        if cnt == 1 {
+            boundary_edge_count = boundary_edge_count + 1
+        } else if cnt > 2 {
+            non_manifold_edge_count = non_manifold_edge_count + 1
+        }
+    }
+
+    let watertight = valid_edge_tris >= 4
+        && !edge_keys.is_empty()
+        && boundary_edge_count == 0
+        && non_manifold_edge_count == 0
+        && non_finite_verts == 0
+        && invalid_index_tris == 0
+        && out_of_range_verts == 0
+
+    let mesh_volume_mm3 = if std.f64.is_finite(signed_vol6) {
+        std.f64.abs(signed_vol6 / 6.0)
+    } else {
+        0.0
+    }
+
+    let brep_volume_error_pct: Option<f64> = match brep_vol_clean {
+        Option.Some(v) => Option.Some((std.f64.abs(mesh_volume_mm3 - v) / v) * 100.0)
+        Option.None => Option.None
+    }
+
+    let min_angle_out = if min_angle_deg < 1e29 { min_angle_deg } else { 0.0 }
+    let min_edge_out = if min_edge_mm < 1e29 { min_edge_mm } else { 0.0 }
+    let mean_aspect_ratio = if aspect_ratio_count > 0 {
+        aspect_ratio_sum / aspect_ratio_count.to_f64()
+    } else {
+        0.0
+    }
+
+    if boundary_edge_count > 0 {
+        issues.push("Mesh is not watertight: ${boundary_edge_count} open boundary edge(s)")
+    }
+    if non_manifold_edge_count > 0 {
+        issues.push("Mesh has ${non_manifold_edge_count} non-manifold edge(s) (> 2 incident triangles)")
+    }
+    if degenerate_triangle_count > 0 {
+        issues.push("${degenerate_triangle_count} degenerate triangle(s)")
+    }
+    let vol_err_val = match brep_volume_error_pct {
+        Option.Some(e) => e
+        Option.None => 0.0
+    }
+    if vol_err_val > 1.0 {
+        issues.push("Tessellated volume deviates ${vol_err_val}% from exact B-Rep volume")
+    }
+    if aspect_ratio_count > 0 && min_angle_out < 0.5 {
+        issues.push("Sliver triangle detected: minimum interior angle is ${min_angle_out} deg")
+    }
+    if max_aspect_ratio > 500.0 {
+        issues.push("Extreme triangle aspect ratio detected: max aspect ratio is ${max_aspect_ratio}")
+    }
+
+    let grade = if !watertight || non_finite_verts > 0 || out_of_range_verts > 0
+        || invalid_index_tris > 0 || vol_err_val > 5.0 {
+        MeshQualityGrade.Defective
+    } else if degenerate_triangle_count > 0 || vol_err_val > 1.0
+        || (aspect_ratio_count > 0 && min_angle_out < 0.5) || max_aspect_ratio > 500.0 {
+        MeshQualityGrade.Warning
+    } else if vol_err_val > 0.2 || (aspect_ratio_count > 0 && min_angle_out < 2.0) || max_aspect_ratio > 100.0 {
+        MeshQualityGrade.Good
+    } else {
+        MeshQualityGrade.Excellent
+    }
+
+    MeshQualityReport {
+        vertex_count, triangle_count, unique_welded_vertices
+        boundary_edge_count, non_manifold_edge_count, watertight
+        degenerate_triangle_count
+        min_angle_deg: min_angle_out
+        max_aspect_ratio, mean_aspect_ratio
+        min_edge_mm: min_edge_out
+        max_edge_mm, mesh_volume_mm3
+        brep_volume_mm3: brep_vol_clean
+        brep_volume_error_pct, grade, issues
+    }
+}

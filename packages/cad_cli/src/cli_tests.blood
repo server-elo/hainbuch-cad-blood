@@ -1,0 +1,63 @@
+namespace cad_cli.cli_tests
+
+test "cli_subcommands_end_to_end" {
+    let v = cad_cli.main.dispatch_cli(["version"])
+    assert(v.exit_code == 0i32 && v.text.contains("hainbuch-cad-blood 1.0.0"))
+
+    let h = cad_cli.main.dispatch_cli(["--help"])
+    assert(h.exit_code == 0i32 && h.text.contains("mcp-stdio"))
+
+    let fit = cad_cli.main.dispatch_cli(["iso286", "50", "H7", "g6"])
+    assert(fit.exit_code == 0i32 && fit.text.contains("Spielpassung"))
+
+    let thr = cad_cli.main.dispatch_cli(["thread-fit", "M10-6g", "M10-6H"])
+    assert(thr.exit_code == 0i32 && thr.text.contains("interference_free"))
+
+    let clamp = cad_cli.main.dispatch_cli(["clamping", "6000", "40000", "40"])
+    assert(clamp.exit_code == 0i32 && clamp.text.contains("operating_envelope"))
+
+    let camp = cad_cli.main.dispatch_cli(["campbell", "8000", "90", "110"])
+    assert(camp.exit_code == 0i32 && camp.text.contains("critical_speeds"))
+
+    let cfd = cad_cli.main.dispatch_cli(["openfoam", "6000", "40"])
+    assert(cfd.exit_code == 0i32 && cfd.text.contains("conservation_passed"))
+
+    let sm = cad_cli.main.dispatch_cli(["sheet-metal"])
+    assert(sm.exit_code == 0i32 && sm.text.contains("blank_area_mm2"))
+
+    let dxf = cad_cli.main.dispatch_cli(["sheet-metal", "--dxf"])
+    assert(dxf.exit_code == 0i32 && dxf.text.contains("ENTITIES"))
+
+    let tb = cad_cli.main.dispatch_cli(["toolbox", "din912", "8"])
+    assert(tb.exit_code == 0i32 && tb.text.contains("analytical_volume_mm3"))
+
+    let brg = cad_cli.main.dispatch_cli(["toolbox", "din625", "6204"])
+    assert(brg.exit_code == 0i32 && brg.text.contains("analytical_volume_mm3"))
+
+    let pipe = cad_cli.main.dispatch_cli(["pipe-ybc"])
+    assert(pipe.exit_code == 0i32 && pipe.text.contains("bend_count"))
+
+    let weld = cad_cli.main.dispatch_cli(["weldment"])
+    assert(weld.exit_code == 0i32 && weld.text.contains("total_length_mm"))
+
+    let tol = cad_cli.main.dispatch_cli(["tolerance-scan", "6000"])
+    assert(tol.exit_code == 0i32 && tol.text.contains("elastic_mean_runout_um"))
+
+    let ev = cad_cli.main.dispatch_cli(["eval", "sin(0) + sqrt(16) * 3"])
+    assert(ev.exit_code == 0i32 && ev.text.contains("12"))
+
+    let sk = cad_cli.main.dispatch_cli(["sketch-demo"])
+    assert(sk.exit_code == 0i32 && sk.text.contains("\"fully_defined\":true"))
+
+    let cam = cad_cli.main.dispatch_cli(["cam-demo", "heidenhain"])
+    assert(cam.exit_code == 0i32 && cam.text.contains("BEGIN PGM"))
+
+    let ver = cad_cli.main.dispatch_cli(["verify-demo"])
+    assert(ver.exit_code == 0i32 && ver.text.contains("verification_certificate_sha256"))
+
+    let mcp = cad_cli.main.dispatch_cli(["mcp-call", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"])
+    assert(mcp.exit_code == 0i32 && mcp.text.contains("\"result\":{}"))
+
+    let bad = cad_cli.main.dispatch_cli(["no-such-cmd"])
+    assert(bad.exit_code == 2i32 && bad.text.contains("unknown command"))
+}

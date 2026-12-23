@@ -1,0 +1,430 @@
+namespace cad_cli.main
+
+// ============================================================================
+// Hainbuch CAD — Native Pure-Blood CLI & Stdio MCP Server Executable
+// ============================================================================
+
+pub struct CliOutput {
+    pub exit_code: i32
+    pub text: str
+}
+
+fn help_text() -> str {
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("hainbuch-cad-cli v1.0.0 (Pure Blood Edition)\n")
+    b.push_str("Usage: hainbuch-cad-cli <command> [args...]\n\n")
+    b.push_str("Commands:\n")
+    b.push_str("  version                                 Show version & engine banner\n")
+    b.push_str("  iso286 <nominal_mm> <hole> <shaft>      ISO 286-1/2 fit pair evaluation\n")
+    b.push_str("  thread-fit <ext> <int>                  ISO 965-1 mating thread clearance\n")
+    b.push_str("  clamping <rpm> <draw_n> <od_mm>         Nonlinear chuck clamping operating envelope\n")
+    b.push_str("  campbell <rpm> <od_mm> <len_mm>         Gyroscopic Campbell rotordynamics\n")
+    b.push_str("  openfoam <rpm> <pressure_bar>           Strict KSS hydraulic & windage analysis\n")
+    b.push_str("  sheet-metal [--dxf|--svg]               DIN 6935 bracket flat pattern / DXF / SVG\n")
+    b.push_str("  toolbox <family> <size_or_code>         DIN 912/933/934/125/625 analytical volume\n")
+    b.push_str("  pipe-ybc                                DIN 2605 3D pipe centerline & CNC YBC bends\n")
+    b.push_str("  weldment                                EN structural frame miter cut list\n")
+    b.push_str("  tolerance-scan <rpm>                    Halton QMC 360-deg elastic tolerance scan\n")
+    b.push_str("  eval <expr>                             Parametric math expression evaluator\n")
+    b.push_str("  sketch-demo                             Transactional Dual-AD 2D sketch solver demo\n")
+    b.push_str("  cam-demo <fanuc|siemens|heidenhain>     Generate & cross-dialect verify NC program\n")
+    b.push_str("  verify-demo                             Engineering verification gate & SHA-256 cert\n")
+    b.push_str("  mcp-call <jsonrpc_request>              Single-shot JSON-RPC 2.0 MCP call\n")
+    b.push_str("  mcp-stdio                               Live newline-delimited JSON-RPC 2.0 MCP server\n")
+    b.into_str_lossy()
+}
+
+fn parse_f64_arg(s: str) -> Option<f64> {
+    try {
+        Option.Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+fn parse_u64_arg(s: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+        std.Overflow { .. } => Option.None
+    }
+}
+
+/// Deterministic, side-effect-free CLI command dispatcher (unit-testable directly).
+pub fn dispatch_cli(args: [str]) -> CliOutput {
+    if args.is_empty() {
+        return CliOutput { exit_code: 0i32, text: help_text() }
+    }
+    let cmd = args[0]
+
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return CliOutput { exit_code: 0i32, text: help_text() }
+    }
+
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return CliOutput {
+            exit_code: 0i32
+            text: "hainbuch-cad-blood 1.0.0 (Blood 0.0.20, parity target: Hainbuch CAD v19.0.1)\n"
+        }
+    }
+
+    if cmd == "iso286" {
+        if args.len() < 4u64 {
+            return CliOutput { exit_code: 2i32, text: "error: usage: iso286 <nominal_mm> <hole> <shaft>\n" }
+        }
+        let nom = match parse_f64_arg(args[1]) {
+            Option.Some(v) => v
+            Option.None => {
+                return CliOutput { exit_code: 2i32, text: "error: invalid nominal_mm '${args[1]}'\n" }
+            }
+        }
+        return try {
+            let fit = cad_core.iso286.evaluate_fit_pair(nom, args[2], args[3])?
+            let j = std.json.encode(fit)
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.iso286.Iso286Error { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "thread-fit" {
+        if args.len() < 3u64 {
+            return CliOutput { exit_code: 2i32, text: "error: usage: thread-fit <external> <internal>\n" }
+        }
+        return try {
+            let rep = cad_core.threads.check_iso965_thread_fit(args[1], args[2])?
+            let j = std.json.encode(rep)
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.threads.ThreadError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "clamping" {
+        let cfg = cad_core.clamping.ClampingSystemConfig.default()
+        if args.len() >= 2u64 {
+            match parse_f64_arg(args[1]) {
+                Option.Some(v) => { cfg.operating_rpm = v }
+                Option.None => { return CliOutput { exit_code: 2i32, text: "error: invalid rpm '${args[1]}'\n" } }
+            }
+        }
+        if args.len() >= 3u64 {
+            match parse_f64_arg(args[2]) {
+                Option.Some(v) => { cfg.axial_draw_force_n = v }
+                Option.None => { return CliOutput { exit_code: 2i32, text: "error: invalid draw_n '${args[2]}'\n" } }
+            }
+        }
+        if args.len() >= 4u64 {
+            match parse_f64_arg(args[3]) {
+                Option.Some(v) => { cfg.workpiece_od_mm = v }
+                Option.None => { return CliOutput { exit_code: 2i32, text: "error: invalid od_mm '${args[3]}'\n" } }
+            }
+        }
+        return try {
+            let rep = cad_core.clamping.analyze_clamping_system(cfg)?
+            let j = std.json.encode(rep)
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.clamping.ClampingError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "campbell" {
+        let rpm = if args.len() >= 2u64 { parse_f64_arg(args[1]) ?? 8000.0 } else { 8000.0 }
+        let od = if args.len() >= 3u64 { parse_f64_arg(args[2]) ?? 90.0 } else { 90.0 }
+        let len = if args.len() >= 4u64 { parse_f64_arg(args[3]) ?? 110.0 } else { 110.0 }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_rotordynamics\",\"arguments\":{\"operating_rpm\":${rpm},\"rotor_od_mm\":${od},\"rotor_length_mm\":${len}}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "openfoam" {
+        let cfg = cad_core.openfoam.OpenFoamConfig.default()
+        if args.len() >= 2u64 {
+            cfg.spindle_rpm = parse_f64_arg(args[1]) ?? cfg.spindle_rpm
+        }
+        if args.len() >= 3u64 {
+            cfg.supply_pressure_bar = parse_f64_arg(args[2]) ?? cfg.supply_pressure_bar
+        }
+        return try {
+            let rep = cad_core.openfoam.compute_kss_windage_analysis_strict(cfg)?
+            let j = std.json.encode(rep)
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.openfoam.OpenFoamError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "sheet-metal" {
+        let part = cad_core.sheet_metal.SheetMetalPart.sample_bracket()
+        return try {
+            let fp = cad_core.sheet_metal.compute_flat_pattern(part)?
+            if args.len() >= 2u64 && args[1] == "--dxf" {
+                let dxf = cad_core.sheet_metal.export_flat_pattern_dxf(fp)
+                return CliOutput { exit_code: 0i32, text: dxf }
+            }
+            if args.len() >= 2u64 && args[1] == "--svg" {
+                let svg = cad_core.sheet_metal.export_flat_pattern_svg(fp)
+                return CliOutput { exit_code: 0i32, text: svg }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_f64("flat_width_mm", fp.flat_width_mm)
+            w.field_f64("flat_height_mm", fp.flat_height_mm)
+            w.field_f64("blank_area_mm2", fp.blank_area_mm2)
+            w.field_u64("bend_lines", fp.bend_lines.len())
+            w.end_object()
+            let j = w.finish()
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.sheet_metal.SheetMetalError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "toolbox" {
+        if args.len() < 3u64 {
+            return CliOutput { exit_code: 2i32, text: "error: usage: toolbox <din912|din933|din934|din125|din625> <size_or_code>\n" }
+        }
+        let fam = args[1]
+        let arg2 = args[2]
+        let spec = if fam == "din625" {
+            cad_core.toolbox.ToolboxSpec.Din625BallBearing { code: arg2.clone() }
+        } else {
+            let sz = match parse_u64_arg(arg2) {
+                Option.Some(v) => v.to_u32()
+                Option.None => { return CliOutput { exit_code: 2i32, text: "error: invalid metric size '${arg2}'\n" } }
+            }
+            if fam == "din933" {
+                cad_core.toolbox.ToolboxSpec.Din933HexBolt { metric_size: sz, length_mm: 25.0 }
+            } else if fam == "din934" {
+                cad_core.toolbox.ToolboxSpec.Din934HexNut { metric_size: sz }
+            } else if fam == "din125" {
+                cad_core.toolbox.ToolboxSpec.Din125Washer { metric_size: sz }
+            } else {
+                cad_core.toolbox.ToolboxSpec.Din912SocketScrew { metric_size: sz, length_mm: 25.0 }
+            }
+        }
+        return try {
+            let vol = cad_core.toolbox.analytical_volume_mm3(spec)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("family", fam)
+            w.field_str("spec", arg2)
+            w.field_f64("analytical_volume_mm3", vol)
+            w.end_object()
+            let j = w.finish()
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.toolbox.ToolboxError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "pipe-ybc" {
+        return try {
+            let res = cad_core.routing.compute_pipe_centerline_and_schedule(
+                cad_core.routing.PipeRouteSpec.default(),
+                7850.0
+            )?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("schedule", res.report.schedule_label)
+            w.field_f64("total_cut_length_mm", res.report.total_cut_length_mm)
+            w.field_f64("total_mass_kg", res.report.total_mass_kg)
+            w.field_u64("bend_count", res.report.bend_count)
+            w.end_object()
+            let j = w.finish()
+            CliOutput { exit_code: 0i32, text: "${j}\n" }
+        } catch {
+            cad_core.routing.RoutingError { message } => CliOutput { exit_code: 1i32, text: "error: ${message}\n" }
+        }
+    }
+
+    if cmd == "weldment" {
+        let rep = cad_core.weldments.compute_weldment_cut_list(
+            cad_core.weldments.WeldmentFrameSpec.default(),
+            7850.0
+        )
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("profile", rep.profile_label)
+        w.field_u64("members", rep.total_member_count)
+        w.field_f64("total_length_mm", rep.total_length_mm)
+        w.field_f64("total_mass_kg", rep.total_mass_kg)
+        w.end_object()
+        let j = w.finish()
+        return CliOutput { exit_code: 0i32, text: "${j}\n" }
+    }
+
+    if cmd == "tolerance-scan" {
+        let lc = cad_core.tolerance_scan.ScanLoadCase.default()
+        if args.len() >= 2u64 {
+            lc.spindle_rpm = parse_f64_arg(args[1]) ?? lc.spindle_rpm
+        }
+        let rep = cad_core.tolerance_scan.run_assembly_tolerance_scan(
+            "CLI_Chuck_Scan",
+            lc,
+            cad_core.tolerance_scan.default_chuck_tolerance_specs(),
+            64u64
+        )
+        let j = std.json.encode(rep)
+        return CliOutput { exit_code: 0i32, text: "${j}\n" }
+    }
+
+    if cmd == "eval" {
+        if args.len() < 2u64 {
+            return CliOutput { exit_code: 2i32, text: "error: usage: eval <expression>\n" }
+        }
+        let env = Map.new<str, f64>()
+        return try {
+            let v = cad_core.params.eval_expression(args[1], env)?
+            CliOutput { exit_code: 0i32, text: "${v}\n" }
+        } catch {
+            e => CliOutput { exit_code: 1i32, text: "error: ${e.message_de()}\n" }
+        }
+    }
+
+    if cmd == "sketch-demo" {
+        let sk = cad_sketch.sketch2d.Sketch2D.new()
+        let _ = cad_sketch.sketch2d.Sketch2D.add_constrained_rect(mut sk, 0.0, 0.0, 60.0, 40.0)
+        let (ok, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("committed", ok)
+        w.field_bool("fully_defined", rep.status == cad_sketch.sketch2d.SolveStatus.FullyDefined)
+        w.field_i64("degrees_of_freedom", rep.degrees_of_freedom.to_i64())
+        w.field_u64("iterations", rep.iterations)
+        w.field_f64("max_residual", rep.max_residual)
+        w.field_bool("branch_preserved", rep.branch_preserved)
+        w.end_object()
+        let j = w.finish()
+        return CliOutput { exit_code: if ok { 0i32 } else { 1i32 }, text: "${j}\n" }
+    }
+
+    if cmd == "cam-demo" {
+        let dialect = if args.len() >= 2u64 { args[1] } else { "fanuc" }
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_cam_postprocess\",\"arguments\":{\"postprocessor\":\"${dialect}\"}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "verify-demo" {
+        let sess = cad_mcp.server.McpSession.new()
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cad_verify_engineering\",\"arguments\":{}}}"
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, req)
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    if cmd == "mcp-call" {
+        if args.len() < 2u64 {
+            return CliOutput { exit_code: 2i32, text: "error: usage: mcp-call <jsonrpc_request>\n" }
+        }
+        let sess = cad_mcp.server.McpSession.new()
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, args[1])
+        return CliOutput { exit_code: 0i32, text: "${resp}\n" }
+    }
+
+    CliOutput { exit_code: 2i32, text: "error: unknown command '${cmd}'. Run 'help' for usage.\n" }
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("hainbuch-cad-cli: stdout write failed")
+    }
+}
+
+fn run_mcp_stdio() needs { std.sys.Stdio } {
+    let sess = cad_mcp.server.McpSession.new()
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let reading = true
+    while reading {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            reading = false
+        } else {
+            pending.push_bytes(chunk.view_of())
+            // Process every complete newline-terminated JSON-RPC message immediately
+            let has_nl = true
+            while has_nl {
+                let raw = pending.view_of()
+                let nl_pos: Option<u64> = Option.None
+                let k = 0u64
+                while k < raw.len() {
+                    if raw[k] == 10u8 {
+                        nl_pos = Option.Some(k)
+                        k = raw.len()
+                    } else {
+                        k = k + 1u64
+                    }
+                }
+                match nl_pos {
+                    Option.Some(pos) => {
+                        let line_b = std.bytes.Bytes.with_capacity(pos)
+                        for j in 0..pos {
+                            line_b.push_byte(raw[j])
+                        }
+                        let rem_b = std.bytes.Bytes.with_capacity(raw.len() - pos - 1u64)
+                        for j in (pos + 1u64)..raw.len() {
+                            rem_b.push_byte(raw[j])
+                        }
+                        pending = rem_b
+                        let line = line_b.into_str_lossy().trim()
+                        if !line.is_empty() {
+                            let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, line)
+                            if !resp.is_empty() {
+                                write_stdout("${resp}\n")
+                            }
+                        }
+                    }
+                    Option.None => { has_nl = false }
+                }
+            }
+        }
+    }
+    // Flush any final line without trailing newline
+    let tail = pending.into_str_lossy().trim()
+    if !tail.is_empty() {
+        let resp = cad_mcp.server.handle_jsonrpc_request(mut sess, tail)
+        if !resp.is_empty() {
+            write_stdout("${resp}\n")
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        // Strip argv[0] executable path if present (Blood std.os.args passes user args or argv)
+        let cmd_args = Vec.new<str>()
+        let start_idx: u64 = 0u64
+        if !raw_args.is_empty() {
+            let a0 = raw_args[0]
+            if a0.contains("/") || a0.contains("\\") || a0.ends_with("hainbuch-cad-cli") {
+                start_idx = 1u64
+            }
+        }
+        for i in start_idx..raw_args.len() {
+            cmd_args.push(raw_args[i].clone())
+        }
+        if !cmd_args.is_empty() && cmd_args[0] == "mcp-stdio" {
+            run_mcp_stdio()
+        } else {
+            let out = dispatch_cli(cmd_args)
+            write_stdout(out.text)
+        }
+    }
+}

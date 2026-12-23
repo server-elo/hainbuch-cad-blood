@@ -1,0 +1,707 @@
+namespace cad_mcp.server
+
+// ============================================================================
+// Pure-Blood MCP (Model Context Protocol) JSON-RPC 2.0 Server Engine
+// 1:1 pure-logic port of crates/hainbuch-agent/src/mcp.rs + session.rs
+// ============================================================================
+
+pub struct McpSession {
+    pub doc: cad_core.document_featureworks.PartDocument
+    pub history: cad_core.history.UndoHistory<cad_core.document_featureworks.PartDocument>
+    pub sketch: cad_sketch.sketch2d.Sketch2D
+    pub tool_calls_count: u64
+}
+
+pub fn McpSession.new() -> McpSession {
+    McpSession {
+        doc: cad_core.document_featureworks.PartDocument.new("Part1", cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        history: cad_core.history.UndoHistory.new<cad_core.document_featureworks.PartDocument>()
+        sketch: cad_sketch.sketch2d.Sketch2D.new()
+        tool_calls_count: 0u64
+    }
+}
+
+fn parse_material_name(name: str) -> cad_core.materials.MaterialKind {
+    if name == "Aluminum6061" || name == "al6061" || name == "Al6061" {
+        return cad_core.materials.MaterialKind.Aluminum6061
+    }
+    if name == "Stainless304" || name == "1.4301" {
+        return cad_core.materials.MaterialKind.Stainless304
+    }
+    if name == "TitaniumTi6Al4V" || name == "Ti6Al4V" {
+        return cad_core.materials.MaterialKind.TitaniumTi6Al4V
+    }
+    if name == "BrassCuZn39Pb3" || name == "Brass" {
+        return cad_core.materials.MaterialKind.BrassCuZn39Pb3
+    }
+    if name == "PomDelrin" || name == "POM" {
+        return cad_core.materials.MaterialKind.PomDelrin
+    }
+    if name == "Inconel718" {
+        return cad_core.materials.MaterialKind.Inconel718
+    }
+    cad_core.materials.MaterialKind.AlloySteel42CrMo4
+}
+
+fn build_jsonrpc_ok(id_raw: str, result_json: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(result_json.len() + 64u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"result\":")
+    b.push_str(result_json)
+    b.push_str("}")
+    b.into_str_lossy()
+}
+
+fn build_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    let err_obj = w.finish()
+    let b = std.bytes.Bytes.with_capacity(err_obj.len() + 64u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"error\":")
+    b.push_str(err_obj)
+    b.push_str("}")
+    b.into_str_lossy()
+}
+
+fn wrap_tool_result(payload_json: str, is_error: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", payload_json)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+fn error_payload_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+fn push_tool_def(mut w: std.json.Writer, name: str, desc: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.key("inputSchema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+/// Returns the complete MCP `tools/list` result payload covering all 20 pure-Blood engineering tools.
+pub fn list_mcp_tools_json() -> str {
+    let w = std.json.Writer.with_capacity(4096u64)
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    push_tool_def(mut w, "cad_new_part", "Create a new parametric PartDocument and reset undo history.")
+    push_tool_def(mut w, "cad_get_state", "Inspect active PartDocument features, parameters, SHA-256 fingerprint, undo depth, and sketch state.")
+    push_tool_def(mut w, "cad_add_feature", "Add a parametric feature (extrude_boss, extrude_cut, fillet, chamfer, shell) with undo snapshot.")
+    push_tool_def(mut w, "cad_set_parameter", "Define/update a global parametric equation and evaluate the parameter DAG.")
+    push_tool_def(mut w, "cad_undo_redo", "Undo or redo the last PartDocument mutation.")
+    push_tool_def(mut w, "cad_preflight_rebuild", "Run DAG cycle-blocking and parameter-binding preflight rebuild verification.")
+    push_tool_def(mut w, "cad_iso286_fit", "Evaluate ISO 286-1/2 hole/shaft tolerance pair (clearances, interferences, fit class).")
+    push_tool_def(mut w, "cad_thread_fit", "Evaluate ISO 965-1 metric thread limits or external/internal mating clearance.")
+    push_tool_def(mut w, "cad_clamping", "Compute nonlinear chuck clamping operating envelope (wedge, Lame, centrifugal, thermal, uncertainty).")
+    push_tool_def(mut w, "cad_rotordynamics", "Compute gyroscopic Campbell diagram, damped forward/backward whirl, and critical speed margins.")
+    push_tool_def(mut w, "cad_openfoam_cfd", "Evaluate strict KSS coolant hydraulic losses, conservation error, chip ingress, and windage.")
+    push_tool_def(mut w, "cad_sheet_metal", "Compute DIN 6935 bend allowances, flange collision check, flat pattern area, DXF & SVG export.")
+    push_tool_def(mut w, "cad_toolbox", "Query DIN 912/933/934/125/7/625 standard parts and exact analytical volumes.")
+    push_tool_def(mut w, "cad_pipe_routing", "Compute DIN 2605 3D pipe centerline and CNC YBC bend schedule.")
+    push_tool_def(mut w, "cad_weldment_cut_list", "Compute EN structural profile mitered weldment frame saw cut list.")
+    push_tool_def(mut w, "cad_tolerance_scan", "Run Halton quasi-Monte-Carlo 360-deg elastic vs rigid chuck tolerance sensitivity scan.")
+    push_tool_def(mut w, "cad_sketch_solve", "Build and transactionally solve a constrained 2D sketch with Dual-AD LM and branch preservation.")
+    push_tool_def(mut w, "cad_plan_engineering_design", "Synthesize precision flange design parameters from outer diameter, bore, bolt count, and material.")
+    push_tool_def(mut w, "cad_verify_engineering", "Run multi-criterion engineering verification gate and emit tamper-evident SHA-256 certificate.")
+    push_tool_def(mut w, "cad_cam_postprocess", "Generate and cross-dialect validate CNC NC code (Fanuc, Siemens 840D, Heidenhain TNC 640).")
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+fn c_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn c_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { c.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn c_u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try { c.u64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn c_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+fn make_cylinder_mass_inertia(dia_mm: f64, len_mm: f64) -> (cad_core.materials.MassProperties, cad_core.materials.InertiaTensor) {
+    let r = dia_mm * 0.5
+    let pi = 3.14159265358979323846
+    let vol = pi * r * r * len_mm
+    let area = 2.0 * pi * r * (r + len_mm)
+    let i_polar = 0.5 * vol * r * r
+    let i_trans = vol * (3.0 * r * r + len_mm * len_mm) / 12.0
+    let i_min = if i_polar < i_trans { i_polar } else { i_trans }
+    let i_max = if i_polar > i_trans { i_polar } else { i_trans }
+    let mp = cad_core.materials.MassProperties {
+        volume_mm3: vol
+        surface_area_mm2: area
+        center_of_mass: cad_core.materials.Vec3 { x: 0.0, y: len_mm * 0.5, z: 0.0 }
+        bbox_min: cad_core.materials.Vec3 { x: -r, y: 0.0, z: -r }
+        bbox_max: cad_core.materials.Vec3 { x: r, y: len_mm, z: r }
+        num_faces: 3u32
+        num_edges: 2u32
+        num_solids: 1u32
+    }
+    let inertia = cad_core.materials.InertiaTensor {
+        ixx_mm5: i_trans, iyy_mm5: i_polar, izz_mm5: i_trans
+        ixy_mm5: 0.0, ixz_mm5: 0.0, iyz_mm5: 0.0
+        i1_mm5: i_min, i2_mm5: i_trans, i3_mm5: i_max
+        p1_dir: cad_core.materials.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        p2_dir: cad_core.materials.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        p3_dir: cad_core.materials.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        valid: true
+    }
+    (mp, inertia)
+}
+
+fn dispatch_tool_call(mut session: McpSession, tool_name: str, args: std.json.Cursor) -> (str, bool) {
+    session.tool_calls_count = session.tool_calls_count + 1u64
+
+    if tool_name == "cad_new_part" {
+        let name = c_str_or(args, "name", "Part1")
+        let mat_str = c_str_or(args, "material", "AlloySteel42CrMo4")
+        let mat = parse_material_name(mat_str)
+        session.doc = cad_core.document_featureworks.PartDocument.new(name, mat)
+        session.history = cad_core.history.UndoHistory.new<cad_core.document_featureworks.PartDocument>()
+        session.sketch = cad_sketch.sketch2d.Sketch2D.new()
+        let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("part_name", session.doc.name)
+        w.field_str("content_hash", h.hex)
+        w.end_object()
+        return (w.finish(), false)
+    }
+
+    if tool_name == "cad_get_state" {
+        let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("part_name", session.doc.name)
+        w.field_u64("feature_count", session.doc.features.len())
+        w.field_u64("parameter_count", session.doc.parameters.len())
+        w.field_u64("undo_depth", cad_core.history.UndoHistory.undo_len(session.history))
+        w.field_u64("redo_depth", cad_core.history.UndoHistory.redo_len(session.history))
+        w.field_u64("sketch_entities", session.sketch.entities.len())
+        w.field_u64("sketch_constraints", session.sketch.constraints.len())
+        w.field_u64("tool_calls_count", session.tool_calls_count)
+        w.field_str("content_hash", h.hex)
+        w.end_object()
+        return (w.finish(), false)
+    }
+
+    if tool_name == "cad_add_feature" {
+        let kind_s = c_str_or(args, "kind", "extrude_boss")
+        let name = c_str_or(args, "name", "Feature")
+        let val = c_f64_or(args, "value_mm", 10.0)
+        if !val.is_finite() || val <= 0.0 {
+            return (error_payload_json("value_mm must be finite and > 0"), true)
+        }
+        cad_core.history.UndoHistory.push(mut session.history, session.doc.clone())
+        let kind = if kind_s == "extrude_cut" {
+            cad_core.document_featureworks.FeatureKind.ExtrudeCut { depth_mm: val, through_all: false }
+        } else if kind_s == "fillet" {
+            cad_core.document_featureworks.FeatureKind.Fillet { radius_mm: val, radius_end_mm: Option.None, edge_ids: [] }
+        } else if kind_s == "chamfer" {
+            cad_core.document_featureworks.FeatureKind.Chamfer { distance_mm: val, edge_ids: [] }
+        } else if kind_s == "shell" {
+            cad_core.document_featureworks.FeatureKind.Shell { thickness_mm: val, open_face_ids: [] }
+        } else {
+            cad_core.document_featureworks.FeatureKind.ExtrudeBoss { depth_mm: val, midplane: false }
+        }
+        let parents = Vec.new<u32>()
+        let feats = session.doc.features.clone()
+        if !feats.is_empty() {
+            match feats.get_view(feats.len() - 1u64) {
+                Option.Some(last_f) => { parents.push(last_f.id) }
+                Option.None => ()
+            }
+        }
+        let fid = cad_core.document_featureworks.PartDocument.add_feature(mut session.doc, name, parents, kind)
+        let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("feature_id", fid.to_u64())
+        w.field_u64("feature_count", session.doc.features.len())
+        w.field_str("content_hash", h.hex)
+        w.end_object()
+        return (w.finish(), false)
+    }
+
+    if tool_name == "cad_set_parameter" {
+        let pname = c_str_or(args, "name", "")
+        let expr = c_str_or(args, "expression", "")
+        if pname.is_empty() || expr.is_empty() {
+            return (error_payload_json("name and expression are required"), true)
+        }
+        return try {
+            let resolved_val = cad_core.params.eval_expression(expr, session.doc.parameters)?
+            cad_core.history.UndoHistory.push(mut session.history, session.doc.clone())
+            session.doc.parameters.insert(pname.clone(), resolved_val)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("name", pname)
+            w.field_f64("value", resolved_val)
+            w.field_u64("parameter_count", session.doc.parameters.len())
+            w.end_object()
+            (w.finish(), false)
+        } catch {
+            e => (error_payload_json("Parameter error: ${e.message_de()}"), true)
+        }
+    }
+
+    if tool_name == "cad_undo_redo" {
+        let action = c_str_or(args, "action", "undo")
+        let changed = false
+        if action == "redo" {
+            match cad_core.history.UndoHistory.redo(mut session.history, session.doc.clone()) {
+                Option.Some(prev) => {
+                    session.doc = prev
+                    changed = true
+                }
+                Option.None => ()
+            }
+        } else {
+            match cad_core.history.UndoHistory.undo(mut session.history, session.doc.clone()) {
+                Option.Some(prev) => {
+                    session.doc = prev
+                    changed = true
+                }
+                Option.None => ()
+            }
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("action", action)
+        w.field_bool("changed", changed)
+        w.field_u64("feature_count", session.doc.features.len())
+        w.end_object()
+        return (w.finish(), false)
+    }
+
+    if tool_name == "cad_preflight_rebuild" {
+        let rep = cad_core.document_featureworks.PartDocument.preflight_rebuild_guard(mut session.doc)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", !rep.blocked)
+        w.field_bool("blocked", rep.blocked)
+        w.field_bool("stale_geometry_kept", rep.stale_geometry_kept)
+        w.field_u64("topo_order_len", rep.topo_order.len())
+        w.field_u64("diagnostic_count", rep.diagnostics.len())
+        w.end_object()
+        return (w.finish(), rep.blocked)
+    }
+
+    if tool_name == "cad_iso286_fit" {
+        let nom = c_f64_or(args, "nominal_mm", 50.0)
+        let hole = c_str_or(args, "hole", "H7")
+        let shaft = c_str_or(args, "shaft", "g6")
+        return try {
+            let fit = cad_core.iso286.evaluate_fit_pair(nom, hole, shaft)?
+            (std.json.encode(fit), false)
+        } catch {
+            cad_core.iso286.Iso286Error { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_thread_fit" {
+        let ext = c_str_or(args, "external", "M10-6g")
+        let int_s = c_str_or(args, "internal", "M10-6H")
+        return try {
+            let rep = cad_core.threads.check_iso965_thread_fit(ext, int_s)?
+            (std.json.encode(rep), false)
+        } catch {
+            cad_core.threads.ThreadError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_clamping" {
+        let cfg = cad_core.clamping.ClampingSystemConfig.default()
+        cfg.operating_rpm = c_f64_or(args, "operating_rpm", cfg.operating_rpm)
+        cfg.axial_draw_force_n = c_f64_or(args, "axial_draw_force_n", cfg.axial_draw_force_n)
+        cfg.workpiece_od_mm = c_f64_or(args, "workpiece_od_mm", cfg.workpiece_od_mm)
+        cfg.workpiece_id_mm = c_f64_or(args, "workpiece_id_mm", cfg.workpiece_id_mm)
+        cfg.cutting_torque_nm = c_f64_or(args, "cutting_torque_nm", cfg.cutting_torque_nm)
+        return try {
+            let rep = cad_core.clamping.analyze_clamping_system(cfg)?
+            (std.json.encode(rep), false)
+        } catch {
+            cad_core.clamping.ClampingError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_rotordynamics" {
+        let cfg = cad_core.rotordynamics.CampbellConfig.default()
+        cfg.operating_rpm = c_f64_or(args, "operating_rpm", cfg.operating_rpm)
+        cfg.max_rpm = c_f64_or(args, "max_rpm", cfg.max_rpm)
+        let dia = c_f64_or(args, "rotor_od_mm", 90.0)
+        let len = c_f64_or(args, "rotor_length_mm", 110.0)
+        let density = c_f64_or(args, "density_g_cm3", 7.85)
+        let (mp, inertia) = make_cylinder_mass_inertia(dia, len)
+        let rep = cad_core.rotordynamics.compute_campbell_diagram(mp, inertia, density, cfg)
+        return (std.json.encode(rep), false)
+    }
+
+    if tool_name == "cad_openfoam_cfd" {
+        let cfg = cad_core.openfoam.OpenFoamConfig.default()
+        cfg.spindle_rpm = c_f64_or(args, "spindle_rpm", cfg.spindle_rpm)
+        cfg.supply_pressure_bar = c_f64_or(args, "supply_pressure_bar", cfg.supply_pressure_bar)
+        return try {
+            let rep = cad_core.openfoam.compute_kss_windage_analysis_strict(cfg)?
+            (std.json.encode(rep), false)
+        } catch {
+            cad_core.openfoam.OpenFoamError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_sheet_metal" {
+        let part = cad_core.sheet_metal.SheetMetalPart.sample_bracket()
+        let thick = c_f64_or(args, "thickness_mm", part.params.thickness_mm)
+        part.params.thickness_mm = thick
+        return try {
+            let fp = cad_core.sheet_metal.compute_flat_pattern(part)?
+            let dxf = cad_core.sheet_metal.export_flat_pattern_dxf(fp)
+            let svg = cad_core.sheet_metal.export_flat_pattern_svg(fp)
+            let cols = cad_core.sheet_metal.detect_flange_collisions(part)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_f64("flat_width_mm", fp.flat_width_mm)
+            w.field_f64("flat_height_mm", fp.flat_height_mm)
+            w.field_f64("blank_area_mm2", fp.blank_area_mm2)
+            w.field_u64("bend_line_count", fp.bend_lines.len())
+            w.field_u64("collision_count", cols.len())
+            w.field_u64("dxf_bytes", dxf.len())
+            w.field_u64("svg_bytes", svg.len())
+            w.end_object()
+            (w.finish(), false)
+        } catch {
+            cad_core.sheet_metal.SheetMetalError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_toolbox" {
+        let family = c_str_or(args, "family", "din912")
+        let size = c_u64_or(args, "metric_size", 8u64).to_u32()
+        let len_mm = c_f64_or(args, "length_mm", 25.0)
+        let code = c_str_or(args, "bearing_code", "6204")
+        let spec = if family == "din933" {
+            cad_core.toolbox.ToolboxSpec.Din933HexBolt { metric_size: size, length_mm: len_mm }
+        } else if family == "din934" {
+            cad_core.toolbox.ToolboxSpec.Din934HexNut { metric_size: size }
+        } else if family == "din125" {
+            cad_core.toolbox.ToolboxSpec.Din125Washer { metric_size: size }
+        } else if family == "din625" {
+            cad_core.toolbox.ToolboxSpec.Din625BallBearing { code }
+        } else {
+            cad_core.toolbox.ToolboxSpec.Din912SocketScrew { metric_size: size, length_mm: len_mm }
+        }
+        return try {
+            let vol = cad_core.toolbox.analytical_volume_mm3(spec)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("family", family)
+            w.field_f64("analytical_volume_mm3", vol)
+            w.field_u64("catalog_entries", cad_core.toolbox.list_toolbox_catalog().len())
+            w.end_object()
+            (w.finish(), false)
+        } catch {
+            cad_core.toolbox.ToolboxError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_pipe_routing" {
+        let spec = cad_core.routing.PipeRouteSpec.default()
+        return try {
+            let res = cad_core.routing.compute_pipe_centerline_and_schedule(spec, 7850.0)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("schedule", res.report.schedule_label)
+            w.field_f64("total_cut_length_mm", res.report.total_cut_length_mm)
+            w.field_f64("total_mass_kg", res.report.total_mass_kg)
+            w.field_u64("bend_count", res.report.bend_count)
+            w.field_u64("segment_count", res.wire_segs.len())
+            w.end_object()
+            (w.finish(), false)
+        } catch {
+            cad_core.routing.RoutingError { message } => (error_payload_json(message), true)
+        }
+    }
+
+    if tool_name == "cad_weldment_cut_list" {
+        let spec = cad_core.weldments.WeldmentFrameSpec.default()
+        let density = c_f64_or(args, "density_kg_m3", 7850.0)
+        let rep = cad_core.weldments.compute_weldment_cut_list(spec, density)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("profile", rep.profile_label)
+        w.field_u64("member_count", rep.total_member_count)
+        w.field_f64("total_length_mm", rep.total_length_mm)
+        w.field_f64("total_mass_kg", rep.total_mass_kg)
+        w.end_object()
+        return (w.finish(), false)
+    }
+
+    if tool_name == "cad_tolerance_scan" {
+        let lc = cad_core.tolerance_scan.ScanLoadCase.default()
+        lc.spindle_rpm = c_f64_or(args, "spindle_rpm", lc.spindle_rpm)
+        let samples = c_u64_or(args, "samples", 64u64)
+        let rep = cad_core.tolerance_scan.run_assembly_tolerance_scan(
+            session.doc.name,
+            lc,
+            cad_core.tolerance_scan.default_chuck_tolerance_specs(),
+            samples
+        )
+        return (std.json.encode(rep), false)
+    }
+
+    if tool_name == "cad_sketch_solve" {
+        let width = c_f64_or(args, "width_mm", 40.0)
+        let height = c_f64_or(args, "height_mm", 25.0)
+        let sk = cad_sketch.sketch2d.Sketch2D.new()
+        let _ = cad_sketch.sketch2d.Sketch2D.add_constrained_rect(mut sk, 0.0, 0.0, width, height)
+        let (committed, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+        session.sketch = sk
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", committed)
+        w.field_bool("fully_defined", rep.status == cad_sketch.sketch2d.SolveStatus.FullyDefined)
+        w.field_i64("degrees_of_freedom", rep.degrees_of_freedom.to_i64())
+        w.field_u64("iterations", rep.iterations)
+        w.field_f64("max_residual", rep.max_residual)
+        w.field_u64("branch_flips_detected", rep.branch_flips_detected)
+        w.field_bool("branch_preserved", rep.branch_preserved)
+        w.end_object()
+        return (w.finish(), !committed)
+    }
+
+    if tool_name == "cad_plan_engineering_design" {
+        let od = c_f64_or(args, "outer_diameter_mm", 120.0)
+        let bore = c_f64_or(args, "bore_diameter_mm", 40.0)
+        let req = cad_core.verify_security.FlangeDesignRequirements {
+            part_name: c_str_or(args, "part_name", session.doc.name)
+            outer_dia_mm: Option.Some(od)
+            bore_dia_mm: Option.Some(bore)
+            thickness_mm: Option.Some(c_f64_or(args, "thickness_mm", 18.0))
+            bolt_count: Option.Some(c_u64_or(args, "bolt_count", 6u64))
+            bolt_circle_dia_mm: Option.Some(c_f64_or(args, "bolt_circle_dia_mm", 0.5 * (od + bore)))
+            bolt_hole_dia_mm: Option.Some(c_f64_or(args, "bolt_diameter_mm", 8.5))
+            density_g_cm3: c_f64_or(args, "density_g_cm3", 7.85)
+            target_safety_factor: c_f64_or(args, "target_safety_factor", 2.0)
+        }
+        let plan = cad_core.verify_security.plan_flange_design(req)
+        return (std.json.encode(plan), false)
+    }
+
+    if tool_name == "cad_verify_engineering" {
+        let h = cad_core.document_featureworks.PartDocument.content_hash(session.doc)
+        let inp = cad_core.verify_security.PartMetricsInput {
+            part_name: session.doc.name.clone()
+            model_fingerprint_sha256: h.hex
+            rebuild_error_count: c_u64_or(args, "rebuild_error_count", 0u64)
+            rebuild_warning_count: c_u64_or(args, "rebuild_warning_count", 0u64)
+            volume_mm3: c_f64_or(args, "volume_mm3", 25000.0)
+            surface_area_mm2: c_f64_or(args, "surface_area_mm2", 6200.0)
+            density_g_cm3: c_f64_or(args, "density_g_cm3", 7.85)
+            bbox_size_mm: [50.0, 50.0, 10.0]
+            mesh_watertight: c_bool_or(args, "mesh_watertight", true)
+            measured_min_wall_mm: Option.Some(c_f64_or(args, "min_wall_mm", 3.5))
+        }
+        let spec = cad_core.verify_security.EngineeringSpec.default()
+        let rep = cad_core.verify_security.verify_part_engineering(inp, spec)
+        return (std.json.encode(rep), false)
+    }
+
+    if tool_name == "cad_cam_postprocess" {
+        let dialect_s = c_str_or(args, "postprocessor", "fanuc")
+        let post = if dialect_s == "siemens" {
+            cad_core.cam.PostProcessor.Siemens840D
+        } else if dialect_s == "heidenhain" {
+            cad_core.cam.PostProcessor.HeidenhainTnc
+        } else {
+            cad_core.cam.PostProcessor.IsoFanuc
+        }
+        let tools = cad_core.cam.default_tool_library(cad_core.materials.MaterialKind.AlloySteel42CrMo4)
+        let tool = match tools.get_cloned(0u64) {
+            Option.Some(t) => t
+            Option.None => { return (error_payload_json("Empty tool library"), true) }
+        }
+        let moves = [
+            cad_core.cam.CamMove3D { from_mm: [0.0, 0.0, 50.0], to_mm: [10.0, 10.0, 5.0], rapid: true, tool_number: tool.number },
+            cad_core.cam.CamMove3D { from_mm: [10.0, 10.0, 5.0], to_mm: [10.0, 10.0, -2.0], rapid: false, tool_number: tool.number },
+            cad_core.cam.CamMove3D { from_mm: [10.0, 10.0, -2.0], to_mm: [60.0, 10.0, -2.0], rapid: false, tool_number: tool.number },
+            cad_core.cam.CamMove3D { from_mm: [60.0, 10.0, -2.0], to_mm: [60.0, 10.0, 50.0], rapid: true, tool_number: tool.number },
+        ]
+        let nc = cad_core.cam.postprocess_moves_to_nc("HAINBUCH_OP10", post, tool, moves, [0.0, 0.0, -20.0], [80.0, 80.0, 0.0])
+        let issues = cad_core.cam.validate_postprocessor_output(nc, post)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", issues.is_empty())
+        w.field_str("dialect", cad_core.cam.PostProcessor.label(post))
+        w.field_u64("issue_count", issues.len())
+        w.field_str("gcode", nc)
+        w.end_object()
+        return (w.finish(), !issues.is_empty())
+    }
+
+    (error_payload_json("Unknown MCP tool '${tool_name}'"), true)
+}
+
+/// Processes a single JSON-RPC 2.0 MCP message and returns the JSON-RPC response string
+/// (or empty string `""` for notifications that expect no reply).
+pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return build_jsonrpc_error("null", -32700i64, "Empty JSON-RPC request")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes)
+
+    // Strictly validate full JSON syntax and ensure top-level value is an Object
+    let vcur = std.json.Cursor.new(bytes)
+    let valid_json_obj = try {
+        let k = vcur.kind()?
+        if k != std.json.Kind.Object {
+            false
+        } else {
+            vcur.skip_value()?
+            vcur.at_end()
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !valid_json_obj {
+        return build_jsonrpc_error("null", -32700i64, "Parse error: malformed JSON or non-object JSON-RPC payload")
+    }
+
+    let id_raw = try {
+        match cur.opt_field("id")? {
+            Option.Some(id_c) => {
+                let raw_b = id_c.raw()?
+                let tmp = std.bytes.Bytes.with_capacity(raw_b.len())
+                tmp.push_bytes(raw_b)
+                tmp.into_str_lossy()
+            }
+            Option.None => "null"
+        }
+    } catch {
+        std.json.Bad { .. } => "null"
+    }
+
+    let method_opt: Option<str> = try {
+        cur.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+
+    let method = match method_opt {
+        Option.Some(m) => m
+        Option.None => {
+            return build_jsonrpc_error(id_raw, -32600i64, "Invalid Request: missing method")
+        }
+    }
+    if method.is_empty() {
+        return build_jsonrpc_error(id_raw, -32600i64, "Invalid Request: missing method")
+    }
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return ""
+    }
+
+    if method == "initialize" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("protocolVersion", "2024-11-05")
+        w.key("capabilities")
+        w.begin_object()
+        w.key("tools")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        w.key("serverInfo")
+        w.begin_object()
+        w.field_str("name", "hainbuch-cad-blood")
+        w.field_str("version", "1.0.0")
+        w.end_object()
+        w.end_object()
+        return build_jsonrpc_ok(id_raw, w.finish())
+    }
+
+    if method == "ping" {
+        return build_jsonrpc_ok(id_raw, "{}")
+    }
+
+    if method == "tools/list" {
+        return build_jsonrpc_ok(id_raw, list_mcp_tools_json())
+    }
+
+    if method == "tools/call" {
+        let params_opt: Option<std.json.Cursor> = try {
+            cur.opt_field("params")?
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        let params = match params_opt {
+            Option.Some(p) => p
+            Option.None => {
+                return build_jsonrpc_error(id_raw, -32602i64, "Invalid params: missing params object")
+            }
+        }
+        let tool_name = c_str_or(params, "name", "")
+        if tool_name.is_empty() {
+            return build_jsonrpc_error(id_raw, -32602i64, "Invalid params: missing tool name")
+        }
+        let empty_obj = std.bytes.of_str("{}")
+        let args_cur = try {
+            match params.opt_field("arguments")? {
+                Option.Some(a) => a
+                Option.None => std.json.Cursor.new(empty_obj)
+            }
+        } catch {
+            std.json.Bad { .. } => std.json.Cursor.new(empty_obj)
+        }
+        let (payload, is_err) = dispatch_tool_call(mut session, tool_name, args_cur)
+        return build_jsonrpc_ok(id_raw, wrap_tool_result(payload, is_err))
+    }
+
+    build_jsonrpc_error(id_raw, -32601i64, "Method not found: ${method}")
+}

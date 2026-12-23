@@ -118,3 +118,30 @@ test "sketch2d_lm_solve_mus_auto_repair_and_profiles" {
     assert r3_after.status == cad_sketch.sketch2d.SolveStatus.FullyDefined
     assert r3_after.max_residual < 1e-6
 }
+
+test "profiles2d_arc_nesting_and_self_intersection" {
+    // 3-point semicircular arc on radius 10 from (10,0) through (0,10) to (-10,0)
+    let arc = cad_sketch.profiles2d.sample_arc_3pt_2d([10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], 8u64)
+    assert(arc.len() == 8u64)
+    assert(std.f64.abs(arc[0][0] - 10.0) < 1e-9 && std.f64.abs(arc[0][1]) < 1e-9)
+    assert(std.f64.abs(arc[4][0]) < 1e-9 && std.f64.abs(arc[4][1] - 10.0) < 1e-9)
+
+    // Bow-tie self-intersecting quad MUST be caught; clean square MUST pass
+    let bowtie: Vec<[f64; 2]> = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]]
+    assert(cad_sketch.profiles2d.polygon_has_self_intersection(bowtie))
+    let outer: Vec<[f64; 2]> = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]
+    assert(!cad_sketch.profiles2d.polygon_has_self_intersection(outer))
+    assert(std.f64.abs(cad_sketch.profiles2d.polygon_area_2d(outer) - 10000.0) < 1e-9)
+
+    // Nested concentric squares: depth 0 (outer), depth 1 (hole), depth 2 (inner boss island)
+    let hole: Vec<[f64; 2]> = [[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]]
+    let island: Vec<[f64; 2]> = [[35.0, 35.0], [65.0, 35.0], [65.0, 65.0], [35.0, 65.0]]
+    assert(!cad_sketch.profiles2d.polygons_boundaries_intersect(outer, hole))
+    let polys: Vec<Vec<[f64; 2]>> = [outer, hole, island]
+    let depths = cad_sketch.profiles2d.classify_nested_profile_depths(polys)
+    assert(depths.len() == 3u64 && depths[0] == 0u64 && depths[1] == 1u64 && depths[2] == 2u64)
+
+    let circ = cad_sketch.sketch2d.ClosedProfile2D.Circle { entity_id: 1u32, cx: 0.0, cy: 0.0, radius: 10.0 }
+    let circ_area = cad_sketch.profiles2d.profile_area_2d(circ)
+    assert(std.f64.abs(circ_area - 314.1592653589793) < 1e-6)
+}

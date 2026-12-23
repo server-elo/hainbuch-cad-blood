@@ -1,0 +1,8 @@
+Package {
+    name: "cad_mcp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cad_core" }
+        Dep { name: "cad_sketch" }
+    ]
+}

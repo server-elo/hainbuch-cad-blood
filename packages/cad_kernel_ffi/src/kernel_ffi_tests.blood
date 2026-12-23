@@ -1,0 +1,218 @@
+namespace cad_kernel_ffi.kernel_ffi_tests
+
+fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn check_orthonormal_rh(f: cad_kernel_ffi.occt_abi.PlaneFrame) -> bool {
+    let c = cross3(f.u_axis, f.v_axis)
+    approx(dot3(f.u_axis, f.u_axis), 1.0, 1e-10)
+        && approx(dot3(f.v_axis, f.v_axis), 1.0, 1e-10)
+        && approx(dot3(f.normal, f.normal), 1.0, 1e-10)
+        && approx(dot3(f.u_axis, f.v_axis), 0.0, 1e-10)
+        && approx(c[0], f.normal[0], 1e-10)
+        && approx(c[1], f.normal[1], 1e-10)
+        && approx(c[2], f.normal[2], 1e-10)
+}
+
+test "plane_frame_standard_transforms_and_midplane" {
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.front()))
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.back()))
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.top()))
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.bottom()))
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.right()))
+    assert(check_orthonormal_rh(cad_kernel_ffi.occt_abi.PlaneFrame.left()))
+
+    let off = cad_kernel_ffi.occt_abi.PlaneFrame.offset(cad_kernel_ffi.occt_abi.PlaneFrame.front(), 25.0)
+    assert(approx(off.origin[2], 25.0, 1e-12))
+
+    let rot = cad_kernel_ffi.occt_abi.PlaneFrame.rotated_uv(off, 30.0, -45.0)
+    assert(check_orthonormal_rh(rot))
+
+    // Parallel midplane between z=0 and z=20 -> z=10
+    let p_a = cad_kernel_ffi.occt_abi.PlaneFrame.front()
+    let p_b = cad_kernel_ffi.occt_abi.PlaneFrame.offset(p_a, 20.0)
+    let mid = match cad_kernel_ffi.occt_abi.PlaneFrame.midplane(p_a, p_b) {
+        Option.Some(m) => m
+        Option.None => {
+            assert(false)
+            cad_kernel_ffi.occt_abi.PlaneFrame.front()
+        }
+    }
+    assert(check_orthonormal_rh(mid))
+    assert(approx(mid.origin[2], 10.0, 1e-9))
+
+    // Angled midplane between XY (n=+Z) and XZ (n=+Y) -> 45 deg bisector
+    let ang_mid = match cad_kernel_ffi.occt_abi.PlaneFrame.midplane(
+        cad_kernel_ffi.occt_abi.PlaneFrame.front(),
+        cad_kernel_ffi.occt_abi.PlaneFrame.top()
+    ) {
+        Option.Some(m) => m
+        Option.None => {
+            assert(false)
+            cad_kernel_ffi.occt_abi.PlaneFrame.front()
+        }
+    }
+    assert(check_orthonormal_rh(ang_mid))
+    let inv_sqrt2 = 0.7071067811865475
+    assert(approx(ang_mid.normal[1], inv_sqrt2, 1e-9))
+    assert(approx(ang_mid.normal[2], inv_sqrt2, 1e-9))
+
+    // Cylinder tangent plane
+    let tan_p = match cad_kernel_ffi.occt_abi.PlaneFrame.from_cylinder_tangent([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 15.0, 90.0) {
+        Option.Some(m) => m
+        Option.None => {
+            assert(false)
+            cad_kernel_ffi.occt_abi.PlaneFrame.front()
+        }
+    }
+    assert(check_orthonormal_rh(tan_p))
+    assert(approx(tan_p.origin[1], 15.0, 1e-9))
+
+    // Three points & collinear rejection
+    let p3 = cad_kernel_ffi.occt_abi.PlaneFrame.from_three_points([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0])
+    assert(p3.is_some())
+    let col = cad_kernel_ffi.occt_abi.PlaneFrame.from_three_points([0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0])
+    assert(col.is_none())
+
+    let wp = cad_kernel_ffi.occt_abi.PlaneFrame.to_world(off, 3.0, 4.0)
+    assert(approx(wp[0], 3.0, 1e-12) && approx(wp[1], 4.0, 1e-12) && approx(wp[2], 25.0, 1e-12))
+
+    let c_abi = cad_kernel_ffi.occt_abi.PlaneFrame.to_c_abi(off)
+    assert(approx(c_abi.oz, 25.0, 1e-12))
+}
+
+test "brep_projection_three_state_and_inertia_and_c_header" {
+    let raw_ok = cad_kernel_ffi.occt_abi.OcctBrepProjection {
+        closest_x: 10.0, closest_y: 0.0, closest_z: 0.0
+        normal_x: 1.0, normal_y: 0.0, normal_z: 0.0
+        signed_distance_mm: 0.005, projection_residual_mm: 1e-9
+        face_id: 3, projection_status: 2, globally_certified: 1, valid: 1
+    }
+    let p_ok = cad_kernel_ffi.occt_abi.BrepPointProjection.from_c_abi(raw_ok)
+    assert(p_ok.status == cad_kernel_ffi.occt_abi.BrepProjectionStatus.Valid)
+    assert(p_ok.globally_certified && p_ok.valid)
+
+    let raw_unv = cad_kernel_ffi.occt_abi.OcctBrepProjection {
+        closest_x: 10.0, closest_y: 0.0, closest_z: 0.0
+        normal_x: 1.0, normal_y: 0.0, normal_z: 0.0
+        signed_distance_mm: 0.005, projection_residual_mm: 1e-5
+        face_id: 3, projection_status: 1, globally_certified: 0, valid: 1
+    }
+    let p_unv = cad_kernel_ffi.occt_abi.BrepPointProjection.from_c_abi(raw_unv)
+    assert(p_unv.status == cad_kernel_ffi.occt_abi.BrepProjectionStatus.Unverified)
+    assert(!p_unv.globally_certified && p_unv.valid)
+
+    // Negative / NaN residual MUST be rejected as Invalid, never coerced to 0.0
+    let raw_bad = cad_kernel_ffi.occt_abi.OcctBrepProjection {
+        closest_x: 10.0, closest_y: 0.0, closest_z: 0.0
+        normal_x: 1.0, normal_y: 0.0, normal_z: 0.0
+        signed_distance_mm: 0.005, projection_residual_mm: -1.0
+        face_id: 3, projection_status: 2, globally_certified: 1, valid: 1
+    }
+    let p_bad = cad_kernel_ffi.occt_abi.BrepPointProjection.from_c_abi(raw_bad)
+    assert(p_bad.status == cad_kernel_ffi.occt_abi.BrepProjectionStatus.Invalid)
+    assert(!p_bad.valid && std.f64.is_nan(p_bad.projection_residual_mm))
+
+    // Cuboid 10x20x30 mm -> V = 6000 mm^3; I_xx = V*(b^2+c^2)/12 = 6000*1300/12 = 650000 mm^5
+    let tensor = cad_kernel_ffi.occt_abi.InertiaTensor {
+        ixx_mm5: 650000.0, iyy_mm5: 500000.0, izz_mm5: 250000.0
+        ixy_mm5: 0.0, ixz_mm5: 0.0, iyz_mm5: 0.0
+        i1_mm5: 250000.0, i2_mm5: 500000.0, i3_mm5: 650000.0
+        p1_dir: [0.0, 0.0, 1.0], p2_dir: [0.0, 1.0, 0.0], p3_dir: [1.0, 0.0, 0.0]
+        valid: true
+    }
+    let mi = cad_kernel_ffi.occt_abi.InertiaTensor.mass_inertia_kg_mm2(tensor, 7.85)
+    assert(mi.valid && approx(mi.i1, 250000.0 * 7.85e-6, 1e-9))
+    let rg = cad_kernel_ffi.occt_abi.InertiaTensor.radii_of_gyration_mm(tensor, 6000.0)
+    assert(approx(rg[0], std.f64.sqrt(250000.0 / 6000.0), 1e-9))
+    let mat = cad_kernel_ffi.occt_abi.InertiaTensor.matrix_mm5(tensor)
+    assert(approx(mat[0][0], 650000.0, 1e-9))
+
+    // Healing prerequisites: non-planar requires BOTH normals & BOTH curvatures
+    assert(cad_kernel_ffi.occt_abi.check_healing_geom_prerequisites(
+        cad_kernel_ffi.occt_abi.HealingGeomPrereqs {
+            is_planar: true, has_normal_a: true, has_normal_b: true
+            has_curv_a: false, has_curv_b: false
+        }
+    ))
+    assert(!cad_kernel_ffi.occt_abi.check_healing_geom_prerequisites(
+        cad_kernel_ffi.occt_abi.HealingGeomPrereqs {
+            is_planar: false, has_normal_a: true, has_normal_b: true
+            has_curv_a: true, has_curv_b: false
+        }
+    ))
+
+    // Verified C11 ABI header emission
+    let hdr = cad_kernel_ffi.occt_abi.emit_occt_c_header()
+    assert(hdr.contains("HAINBUCH_OCCT_ABI_H"))
+    assert(hdr.contains("OcctPlaneFrame"))
+    assert(hdr.contains("occt_make_box"))
+    assert(hdr.contains("occt_project_point_brep"))
+    assert(hdr.contains("occt_export_step_ap242"))
+}
+
+test "hungarian_bipartite_face_assignment_and_mesh_quality_audit" {
+    // Clear 2x2 diagonal match: costs [[0.01, 5.0], [5.0, 0.02]]
+    let res_ok = cad_kernel_ffi.occt_abi.solve_bipartite_face_assignment(2, 2, [0.01, 5.0, 5.0, 0.02])
+    assert(res_ok.matched_count == 2)
+    assert(res_ok.ambiguous_count == 0)
+    assert(res_ok.assigned_cur_1based[0] == 1 && res_ok.assigned_cur_1based[1] == 2)
+
+    // Symmetric near-tie: [[0.10, 0.12], [0.12, 0.10]] -> margin 0.04 <= 0.15 + 0.05 -> BOTH ambiguous!
+    let res_amb = cad_kernel_ffi.occt_abi.solve_bipartite_face_assignment(2, 2, [0.10, 0.12, 0.12, 0.10])
+    assert(res_amb.ambiguous_count == 2)
+    assert(res_amb.matched_count == 0)
+    assert(res_amb.is_ambiguous[0] && res_amb.is_ambiguous[1])
+
+    // Watertight 10x10x10 mm cube (8 verts, 12 outward CCW triangles -> V = 1000 mm^3)
+    let cube = cad_kernel_ffi.occt_abi.RenderMesh {
+        positions: [
+            [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 10.0, 10.0], [0.0, 10.0, 10.0],
+        ]
+        indices: [
+            0, 2, 1, 0, 3, 2,
+            4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4,
+            1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6,
+            3, 0, 4, 3, 4, 7,
+        ]
+    }
+    let qr = cad_kernel_ffi.occt_abi.RenderMesh.audit_mesh_quality(cube, Option.Some(1000.0))
+    assert(qr.watertight)
+    assert(qr.boundary_edge_count == 0 && qr.non_manifold_edge_count == 0)
+    assert(approx(qr.mesh_volume_mm3, 1000.0, 1e-6))
+    assert(qr.grade == cad_kernel_ffi.occt_abi.MeshQualityGrade.Excellent)
+
+    // Remove one face -> 4 open boundary edges -> Defective
+    let open_box = cad_kernel_ffi.occt_abi.RenderMesh {
+        positions: [
+            [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 10.0, 10.0], [0.0, 10.0, 10.0],
+        ]
+        indices: [
+            0, 2, 1, 0, 3, 2,
+            0, 1, 5, 0, 5, 4,
+            1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6,
+            3, 0, 4, 3, 4, 7,
+        ]
+    }
+    let qr_open = cad_kernel_ffi.occt_abi.RenderMesh.audit_mesh_quality(open_box, Option.None)
+    assert(!qr_open.watertight && qr_open.boundary_edge_count == 4)
+    assert(qr_open.grade == cad_kernel_ffi.occt_abi.MeshQualityGrade.Defective)
+}
