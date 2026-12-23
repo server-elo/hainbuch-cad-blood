@@ -306,7 +306,7 @@ pub fn DesktopAppController.new(autosave_path: str) -> DesktopAppController {
         tx: TransactionManager.new(),
         autosave: AutosaveManager.new(autosave_path, 30u64),
         pdm: PdmRevisionTracker.new(),
-        last_message: "Hainbuch CAD v3.0 Desktop bereit.",
+        last_message: "Hainbuch CAD v4.0 Desktop bereit.",
     }
 }
 

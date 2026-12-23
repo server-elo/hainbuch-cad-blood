@@ -12,7 +12,7 @@ pub enum UiLanguage {
 pub fn tr(lang: UiLanguage, key: str) -> str {
     match lang {
         UiLanguage.De => {
-            if key == "app_title" { "HAINBUCH CAD v3.0 — Engineering Workbench" }
+            if key == "app_title" { "HAINBUCH CAD v4.0 — Engineering Workbench" }
             else if key == "feature_manager" { "FeatureManager" }
             else if key == "property_manager" { "Eigenschafts-Manager" }
             else if key == "rebuild_ok" { "Neuaufbau erfolgreich" }
@@ -24,7 +24,7 @@ pub fn tr(lang: UiLanguage, key: str) -> str {
             else { key.clone() }
         }
         UiLanguage.En => {
-            if key == "app_title" { "HAINBUCH CAD v3.0 — Engineering Workbench" }
+            if key == "app_title" { "HAINBUCH CAD v4.0 — Engineering Workbench" }
             else if key == "feature_manager" { "FeatureManager" }
             else if key == "property_manager" { "PropertyManager" }
             else if key == "rebuild_ok" { "Rebuild succeeded" }

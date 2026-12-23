@@ -1047,7 +1047,7 @@ pub fn handle_jsonrpc_request(mut session: McpSession, raw_json: str) -> str nee
         w.key("serverInfo")
         w.begin_object()
         w.field_str("name", "hainbuch-cad-blood")
-        w.field_str("version", "3.0.0")
+        w.field_str("version", "4.0.0")
         w.end_object()
         w.end_object()
         return build_jsonrpc_ok(id_raw, w.finish())

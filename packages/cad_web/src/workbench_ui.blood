@@ -8,7 +8,7 @@ pub fn render_interactive_workbench_html(part_name: str, feature_count: u64, doc
     let b = std.bytes.Bytes.with_capacity(12288u64)
     let short_h = if doc_hash.len() >= 12u64 { doc_hash[0u64..12u64].clone() } else { doc_hash.clone() }
     b.push_str("<!DOCTYPE html><html lang=\"de\"><head><meta charset=\"utf-8\">")
-    b.push_str("<title>HAINBUCH CAD v3.0 — Interactive 3D Pure-Blood Workbench</title>")
+    b.push_str("<title>HAINBUCH CAD v4.0 — Interactive 3D Pure-Blood + Live OCCT 7.9.3 Workbench</title>")
     b.push_str("<style>")
     b.push_str("*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1017;color:#e6edf3;display:grid;grid-template-columns:300px 1fr;grid-template-rows:48px 1fr;height:100vh;overflow:hidden}")
     b.push_str("header{grid-column:1/-1;background:#131b26;border-bottom:1px solid #263244;display:flex;align-items:center;justify-content:space-between;padding:0 16px}")
@@ -75,7 +75,7 @@ pub fn render_interactive_workbench_html(part_name: str, feature_count: u64, doc
     b.push_str("<div id=\"pane_png3d\" class=\"pane\"><img id=\"imgPng\" src=\"/api/render.png\" alt=\"3D Quad View PNG\"/></div>")
     b.push_str("<div id=\"pane_mcp\" class=\"pane\"><div class=\"card\"><b>MCP JSON-RPC 2.0 Tool Explorer</b><p style=\"font-size:12px;color:#9fb2c9\">Inspect all 44 typed JSON schemas via <code>tools/list</code>.</p><button class=\"btn\" onclick=\"listTools()\">Fetch tools/list (44 schemas)</button></div></div>")
 
-    b.push_str("<pre id=\"out\">Hainbuch CAD v3.0 Pure-Blood Workbench bereit. Drag im 3D-Viewport zum Rotieren, Mausrad zum Zoomen.</pre></main>")
+    b.push_str("<pre id=\"out\">Hainbuch CAD v4.0 Pure-Blood + Live OCCT 7.9.3 Workbench bereit. Drag im 3D-Viewport zum Rotieren, Mausrad zum Zoomen.</pre></main>")
 
     // Inline zero-dependency 3D shaded + wireframe orbit renderer
     b.push_str("<script>")

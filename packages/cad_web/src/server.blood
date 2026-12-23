@@ -276,7 +276,7 @@ pub fn handle_http_request_with_limiter(
         let html = cad_web.workbench_ui.render_interactive_workbench_html(session.doc.name, session.doc_full.features.len(), h.hex, nonce)
         text_response(200u32, "OK", "text/html; charset=utf-8", html)
     } else if req.method == "GET" && req.path == "/api/health" {
-        text_response(200u32, "OK", "application/json", "{\"ok\":true,\"server\":\"hainbuch-cad-web-blood\",\"version\":\"3.0.0\",\"mcp_tools\":44}")
+        text_response(200u32, "OK", "application/json", "{\"ok\":true,\"server\":\"hainbuch-cad-web-blood\",\"version\":\"4.0.0\",\"occt_live\":true,\"mcp_tools\":44}")
     } else if req.method == "GET" && req.path == "/api/state" {
         let out_j = cad_mcp.server.handle_jsonrpc_request(
             mut session,
@@ -437,7 +437,7 @@ pub fn serve_loopback_http(port: u16) needs { std.sys.Net, std.sys.Stdio, std.sy
             let sess = cad_mcp.server.McpSession.new()
             let lim = cad_web.security.IpRateLimiter.new(sec.rate_limit_max_requests, sec.rate_limit_window_s)
             let req_seq = 0u64
-            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Hainbuch CAD Web v3.0 (Pure Blood Interactive 3D) listening on http://127.0.0.1:${port}/\n"))?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("Hainbuch CAD Web v4.0 (Pure Blood + Live OCCT 7.9.3) listening on http://127.0.0.1:${port}/\n"))?; true } catch { std.sys.IoError { .. } => false }
             let running = true
             while running {
                 let conn_opt = try {
