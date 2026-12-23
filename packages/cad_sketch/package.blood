@@ -1,0 +1,4 @@
+Package {
+    name: "cad_sketch"
+    version: "0.1.0"
+}

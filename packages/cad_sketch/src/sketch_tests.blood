@@ -1,0 +1,120 @@
+namespace cad_sketch.sketch_tests
+
+// Full parity test suite for `packages/cad_sketch`:
+// 1. Forward-mode Dual AD exact derivatives (sqrt, atan2, div/sqrt safety)
+// 2. Rounding-free `orient2d_sign` across extreme `+/-f64.MAX` & subnormals
+// 3. 3D parametric sketches (Line3D chaining, centripetal Catmull-Rom Spline3D, Helix3D)
+// 4. 2D constraint solver (FullyDefined, Parallel/Perpendicular/Tangent/Angle/Symmetric,
+//    branch-flip rollback under BranchPolicy.Preserve, deletion-based MUS & SketchXpert auto_repair,
+//    closed-profile extraction)
+
+test "dual_ad_exact_derivatives_and_guards" {
+    let x = cad_sketch.ad.Dual.var(3.0, 0u64)
+    let y = cad_sketch.ad.Dual.var(4.0, 1u64)
+    let r = cad_sketch.ad.Dual.sqrt(cad_sketch.ad.Dual.add(
+        cad_sketch.ad.Dual.mul(x, x),
+        cad_sketch.ad.Dual.mul(y, y),
+    ))
+    assert (r.v - 5.0).abs() < 1e-12
+    assert (r.d[0] - 0.6).abs() < 1e-12
+    assert (r.d[1] - 0.8).abs() < 1e-12
+    assert r.d[2].abs() < 1e-12
+
+    let a = cad_sketch.ad.Dual.atan2(y, x)
+    assert (a.v - std.f64.atan2(4.0, 3.0)).abs() < 1e-12
+    assert (a.d[0] - (-4.0 / 25.0)).abs() < 1e-12
+    assert (a.d[1] - (3.0 / 25.0)).abs() < 1e-12
+
+    let q = cad_sketch.ad.Dual.div(cad_sketch.ad.Dual.var(5.0, 0u64), cad_sketch.ad.Dual.var(0.0, 1u64))
+    assert q.v.is_finite() && q.d[0].is_finite() && q.d[1].is_finite()
+    let neg_r = cad_sketch.ad.Dual.sqrt(cad_sketch.ad.Dual.var(-4.0, 0u64))
+    assert neg_r.v == 0.0 && neg_r.d[0] == 0.0
+}
+
+test "exact_orient2d_sign_extreme_f64_and_subnormals" {
+    let sub = std.f64.from_bits(1u64)
+    let fmax = std.f64.from_bits(0x7fefffffffffffffu64)
+    let s1 = cad_sketch.exact.orient2d_sign([-1e308, 0.0], [1e308, 0.0], [0.0, 1.0])
+    assert s1 == Option.Some(1i32)
+    let s2 = cad_sketch.exact.orient2d_sign([-fmax, -fmax], [fmax, fmax], [0.0, sub])
+    assert s2 == Option.Some(1i32)
+    let s3 = cad_sketch.exact.orient2d_sign([-fmax, -fmax], [fmax, fmax], [0.0, 0.0])
+    assert s3 == Option.Some(0i32)
+    let s4 = cad_sketch.exact.orient2d_sign([std.f64.pow(2.0, -60.0), 0.0], [1.0, 1.0], [2.0, 2.0])
+    assert s4 == Option.Some(-1i32)
+    let s5 = cad_sketch.exact.orient2d_sign([0.0 / 0.0, 0.0], [1.0, 0.0], [0.0, 1.0])
+    assert s5 == Option<i32>.None
+}
+
+test "sketch3d_lines_catmull_rom_and_helix" {
+    let sk3 = cad_sketch.sketch3d.Sketch3D.new()
+    let ok_lines = try {
+        let _ = cad_sketch.sketch3d.Sketch3D.add_line(mut sk3, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0], false)?
+        let _ = cad_sketch.sketch3d.Sketch3D.add_line(mut sk3, [100.0, 0.0, 0.0], [100.0, 50.0, 0.0], false)?
+        let _ = cad_sketch.sketch3d.Sketch3D.add_helix(mut sk3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, 5.0, 2.0, true)?
+        true
+    } catch {
+        cad_sketch.sketch3d.Sketch3DError { .. } => false,
+    }
+    assert ok_lines
+    let spines = cad_sketch.sketch3d.Sketch3D.sample_spine_polylines(sk3, 36u64)
+    // Two connected Line3D segments merge into 1 chained polyline of 3 points + 1 helix polyline = 2 spines
+    assert spines.len() == 2u64
+    assert spines[0u64].len() == 3u64
+    let len = cad_sketch.sketch3d.Sketch3D.total_length_mm(sk3)
+    // Line chain = 150 mm; 2-turn helix R=10 pitch=5 -> 2 * sqrt((2*pi*10)^2 + 5^2) ~ 126.06 mm -> total ~ 276 mm
+    assert len > 274.0 && len < 278.0
+}
+
+test "sketch2d_lm_solve_mus_auto_repair_and_profiles" {
+    // 1. Constrained rectangle solves cleanly to FullyDefined & extracts 1 closed polygon profile
+    let sk = cad_sketch.sketch2d.Sketch2D.new()
+    let pts = cad_sketch.sketch2d.Sketch2D.add_constrained_rect(mut sk, 0.0, 0.0, 60.0, 40.0)
+    // Perturb corner p2 before solving
+    let _ = pts
+    let (ok_tx, rep) = cad_sketch.sketch2d.Sketch2D.solve_transactional(mut sk)
+    assert ok_tx
+    assert rep.status == cad_sketch.sketch2d.SolveStatus.FullyDefined
+    assert rep.degrees_of_freedom == 0i32
+    assert rep.max_residual < 1e-6
+    assert rep.branch_preserved
+
+    let profs = cad_sketch.sketch2d.Sketch2D.extract_profiles(sk)
+    assert profs.len() == 1u64
+
+    // 2. Tangent line-to-circle + Radius constraint
+    let sk2 = cad_sketch.sketch2d.Sketch2D.new()
+    let a = cad_sketch.sketch2d.Sketch2D.add_point(mut sk2, 0.0, 0.0, true)
+    let b = cad_sketch.sketch2d.Sketch2D.add_point(mut sk2, 50.0, 0.0, true)
+    let l1 = cad_sketch.sketch2d.Sketch2D.add_line(mut sk2, a, b, false)
+    let circ = cad_sketch.sketch2d.Sketch2D.add_circle(mut sk2, 25.0, 18.0, 12.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk2, cad_sketch.sketch2d.SketchConstraint.Radius { id: 0u32, circle: circ, value: 10.0 })
+    let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk2, cad_sketch.sketch2d.SketchConstraint.TangentLineCircle { id: 0u32, line: l1, circle: circ })
+    let r2 = cad_sketch.sketch2d.Sketch2D.solve(mut sk2)
+    assert r2.max_residual < 1e-6
+    assert r2.branch_preserved
+
+    // 3. Contradictory distances -> Inconsistent -> MUS finds minimal core & auto_repair restores consistency!
+    let sk3 = cad_sketch.sketch2d.Sketch2D.new()
+    let p0 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk3, 0.0, 0.0, true)
+    let p1 = cad_sketch.sketch2d.Sketch2D.add_point(mut sk3, 25.0, 0.0, false)
+    let _ = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk3, cad_sketch.sketch2d.SketchConstraint.Horizontal { id: 0u32, a: p0, b: p1 })
+    let c_d1 = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk3, cad_sketch.sketch2d.SketchConstraint.Distance { id: 0u32, a: p0, b: p1, value: 30.0 })
+    let c_d2 = cad_sketch.sketch2d.Sketch2D.add_constraint(mut sk3, cad_sketch.sketch2d.SketchConstraint.Distance { id: 0u32, a: p0, b: p1, value: 50.0 })
+    let _ = (c_d1, c_d2)
+    let r3 = cad_sketch.sketch2d.Sketch2D.solve(mut sk3)
+    assert r3.status == cad_sketch.sketch2d.SolveStatus.Inconsistent
+
+    let mus = cad_sketch.sketch2d.Sketch2D.analyze_conflicts_with_budget(sk3, 32u64)
+    let mus_ok = match mus {
+        cad_sketch.sketch2d.ConflictAnalysis.VerifiedMinimalCore(ids) => ids.len() == 2u64,
+        _ => false,
+    }
+    assert mus_ok
+
+    let repaired = cad_sketch.sketch2d.Sketch2D.auto_repair(mut sk3)
+    assert match repaired { Option.Some(_) => true, Option.None => false }
+    let r3_after = cad_sketch.sketch2d.Sketch2D.solve(mut sk3)
+    assert r3_after.status == cad_sketch.sketch2d.SolveStatus.FullyDefined
+    assert r3_after.max_residual < 1e-6
+}

@@ -1,0 +1,241 @@
+namespace cad_sketch.exact
+
+// Exact rounding-free 2D geometric sign predicates over IEEE-754 significands
+// for sketch branch preservation and collinearity / self-intersection checks.
+// 1:1 port of crates/hainbuch-sketch/src/exact.rs.
+
+const SIGN_MASK: u64 = 0x8000000000000000u64
+const FRAC_MASK: u64 = 0x000fffffffffffffu64
+const IMPLICIT_BIT: u64 = 0x0010000000000000u64
+
+fn is_sign_negative(x: f64) -> bool {
+    (x.to_bits() & SIGN_MASK) != 0u64
+}
+
+fn significand_exponent(value: f64) -> (u64, i32) {
+    let bits = value.to_bits()
+    let frac = bits & FRAC_MASK
+    let exp = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    if exp == 0i32 {
+        (frac, -1074i32)
+    } else {
+        (frac | IMPLICIT_BIT, exp - 1075i32)
+    }
+}
+
+fn clz_u64(x: u64) -> u32 {
+    if x == 0u64 { return 64u32 }
+    let n = 0u32
+    let v = x
+    if (v & 0xffffffff00000000u64) == 0u64 { n += 32u32; v = v << 32u64 }
+    if (v & 0xffff000000000000u64) == 0u64 { n += 16u32; v = v << 16u64 }
+    if (v & 0xff00000000000000u64) == 0u64 { n += 8u32; v = v << 8u64 }
+    if (v & 0xf000000000000000u64) == 0u64 { n += 4u32; v = v << 4u64 }
+    if (v & 0xc000000000000000u64) == 0u64 { n += 2u32; v = v << 2u64 }
+    if (v & 0x8000000000000000u64) == 0u64 { n += 1u32 }
+    n
+}
+
+@derive(std.Copy)
+struct ProdKey {
+    sgn: i32,
+    exp: i32,
+    hi: u64,
+    lo: u64,
+}
+
+fn product_key(a: f64, b: f64) -> ProdKey {
+    let (sa, ea) = significand_exponent(a)
+    let (sb, eb) = significand_exponent(b)
+    let prod = std.u64.mul_wide(sa, sb)
+    if prod.hi == 0u64 && prod.lo == 0u64 {
+        return ProdKey { sgn: 0i32, exp: 0i32, hi: 0u64, lo: 0u64 }
+    }
+    let sgn = if is_sign_negative(a) == is_sign_negative(b) { 1i32 } else { -1i32 }
+    let shift: u32 = if prod.hi != 0u64 { clz_u64(prod.hi) } else { 64u32 + clz_u64(prod.lo) }
+    let s64 = shift.to_u64()
+    let nh = if s64 == 0u64 {
+        prod.hi
+    } else if s64 < 64u64 {
+        (prod.hi << s64) | (prod.lo >> (64u64 - s64))
+    } else {
+        prod.lo << (s64 - 64u64)
+    }
+    let nl = if s64 == 0u64 {
+        prod.lo
+    } else if s64 < 64u64 {
+        prod.lo << s64
+    } else {
+        0u64
+    }
+    ProdKey { sgn: sgn, exp: ea + eb + 127i32 - shift.to_i32(), hi: nh, lo: nl }
+}
+
+/// Exact sign (`-1`, `0`, `+1`) of `a1 * b1 - a2 * b2` using rounding-free 128-bit significands.
+pub fn diff_products_sign(a1: f64, b1: f64, a2: f64, b2: f64) -> Option<i32> {
+    if !a1.is_finite() || !b1.is_finite() || !a2.is_finite() || !b2.is_finite() {
+        return Option<i32>.None
+    }
+    let p1 = product_key(a1, b1)
+    let p2 = product_key(a2, b2)
+    if p1.sgn < p2.sgn { return Option.Some(-1i32) }
+    if p1.sgn > p2.sgn { return Option.Some(1i32) }
+    if p1.sgn == 0i32 { return Option.Some(0i32) }
+    let mag_cmp = if p1.exp != p2.exp {
+        if p1.exp < p2.exp { -1i32 } else { 1i32 }
+    } else if p1.hi != p2.hi {
+        if p1.hi < p2.hi { -1i32 } else { 1i32 }
+    } else if p1.lo != p2.lo {
+        if p1.lo < p2.lo { -1i32 } else { 1i32 }
+    } else {
+        0i32
+    }
+    if mag_cmp < 0i32 { Option.Some(-p1.sgn) }
+    else if mag_cmp > 0i32 { Option.Some(p1.sgn) }
+    else { Option.Some(0i32) }
+}
+
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b
+    let bv = s - a
+    let err = (a - (s - bv)) - (b + bv)
+    (s, err)
+}
+
+@derive(std.Copy)
+struct SumTerm {
+    u: f64,
+    v: f64,
+    sgn: i32,
+}
+
+@derive(std.Copy)
+struct NonZeroProd {
+    psign: i32,
+    hi: u64,
+    lo: u64,
+    exp: i32,
+}
+
+fn add_shifted_limb(mut limbs: Vec<u64>, idx: u64, val: u64) {
+    if val == 0u64 { return }
+    let k = idx
+    let carry = val
+    let n = limbs.len()
+    while carry > 0u64 && k < n {
+        let (sum, c_out) = std.u64.add_carry(limbs[k], carry, 0u64)
+        limbs[k] = sum
+        carry = c_out
+        k += 1u64
+    }
+}
+
+fn exact_sum_of_products_sign(terms: [SumTerm]) -> Option<i32> {
+    let nonzero: Vec<NonZeroProd> = Vec.with_capacity(terms.len())
+    let min_exp: i32 = 2147483647i32
+    let max_exp: i32 = -2147483647i32
+    let ti = 0u64
+    while ti < terms.len() {
+        let t = terms[ti]
+        if !t.u.is_finite() || !t.v.is_finite() { return Option<i32>.None }
+        if t.sgn != 0i32 {
+            let (su, eu) = significand_exponent(t.u)
+            let (sv, ev) = significand_exponent(t.v)
+            let prod = std.u64.mul_wide(su, sv)
+            if prod.hi != 0u64 || prod.lo != 0u64 {
+                let base_sgn = if t.sgn > 0i32 { 1i32 } else { -1i32 }
+                let psign = if is_sign_negative(t.u) == is_sign_negative(t.v) { base_sgn } else { -base_sgn }
+                let exp = eu + ev
+                if exp < min_exp { min_exp = exp }
+                if exp > max_exp { max_exp = exp }
+                nonzero.push(NonZeroProd { psign: psign, hi: prod.hi, lo: prod.lo, exp: exp })
+            }
+        }
+        ti += 1u64
+    }
+    if nonzero.len() == 0u64 { return Option.Some(0i32) }
+    let span_i = max_exp - min_exp
+    let max_shift: u64 = if span_i > 0i32 { span_i.to_u64() } else { 0u64 }
+    let n_limbs = (max_shift + 192u64) / 64u64 + 3u64
+    let pos_limbs: Vec<u64> = Vec.with_capacity(n_limbs)
+    let neg_limbs: Vec<u64> = Vec.with_capacity(n_limbs)
+    let zi = 0u64
+    while zi < n_limbs { pos_limbs.push(0u64); neg_limbs.push(0u64); zi += 1u64 }
+
+    let ni = 0u64
+    while ni < nonzero.len() {
+        let nz = nonzero[ni]
+        let bit_shift = (nz.exp - min_exp).to_u64()
+        let word_idx = bit_shift / 64u64
+        let bit_rem = bit_shift % 64u64
+        if nz.psign > 0i32 {
+            if bit_rem == 0u64 {
+                add_shifted_limb(mut pos_limbs, word_idx, nz.lo)
+                add_shifted_limb(mut pos_limbs, word_idx + 1u64, nz.hi)
+            } else {
+                add_shifted_limb(mut pos_limbs, word_idx, nz.lo << bit_rem)
+                add_shifted_limb(mut pos_limbs, word_idx + 1u64, (nz.lo >> (64u64 - bit_rem)) | (nz.hi << bit_rem))
+                add_shifted_limb(mut pos_limbs, word_idx + 2u64, nz.hi >> (64u64 - bit_rem))
+            }
+        } else {
+            if bit_rem == 0u64 {
+                add_shifted_limb(mut neg_limbs, word_idx, nz.lo)
+                add_shifted_limb(mut neg_limbs, word_idx + 1u64, nz.hi)
+            } else {
+                add_shifted_limb(mut neg_limbs, word_idx, nz.lo << bit_rem)
+                add_shifted_limb(mut neg_limbs, word_idx + 1u64, (nz.lo >> (64u64 - bit_rem)) | (nz.hi << bit_rem))
+                add_shifted_limb(mut neg_limbs, word_idx + 2u64, nz.hi >> (64u64 - bit_rem))
+            }
+        }
+        ni += 1u64
+    }
+
+    let k = n_limbs
+    while k > 0u64 {
+        k -= 1u64
+        if pos_limbs[k] != neg_limbs[k] {
+            return Option.Some(if pos_limbs[k] > neg_limbs[k] { 1i32 } else { -1i32 })
+        }
+    }
+    Option.Some(0i32)
+}
+
+/// Exact 2D orientation sign of triangle `(a, b, c)`: `+1` CCW, `-1` CW, `0` strictly collinear.
+/// 100% exact across the entire finite `f64` domain `[-f64.MAX, +f64.MAX]` including subnormals.
+pub fn orient2d_sign(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<i32> {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() || !c[0].is_finite() || !c[1].is_finite() {
+        return Option<i32>.None
+    }
+    let (dx1, ex1) = two_diff(b[0], a[0])
+    let (dy1, ey1) = two_diff(b[1], a[1])
+    let (dx2, ex2) = two_diff(c[0], a[0])
+    let (dy2, ey2) = two_diff(c[1], a[1])
+
+    if !dx1.is_finite() || !ex1.is_finite() || !dy1.is_finite() || !ey1.is_finite()
+        || !dx2.is_finite() || !ex2.is_finite() || !dy2.is_finite() || !ey2.is_finite()
+    {
+        let raw_terms: Vec<SumTerm> = Vec.with_capacity(6u64)
+        raw_terms.push(SumTerm { u: b[0], v: c[1], sgn: 1i32 })
+        raw_terms.push(SumTerm { u: b[0], v: a[1], sgn: -1i32 })
+        raw_terms.push(SumTerm { u: a[0], v: c[1], sgn: -1i32 })
+        raw_terms.push(SumTerm { u: b[1], v: c[0], sgn: -1i32 })
+        raw_terms.push(SumTerm { u: b[1], v: a[0], sgn: 1i32 })
+        raw_terms.push(SumTerm { u: a[1], v: c[0], sgn: 1i32 })
+        return exact_sum_of_products_sign(raw_terms)
+    }
+
+    if ex1 == 0.0 && ey1 == 0.0 && ex2 == 0.0 && ey2 == 0.0 {
+        return diff_products_sign(dx1, dy2, dy1, dx2)
+    }
+
+    let terms: Vec<SumTerm> = Vec.with_capacity(8u64)
+    terms.push(SumTerm { u: dx1, v: dy2, sgn: 1i32 })
+    terms.push(SumTerm { u: dx1, v: ey2, sgn: 1i32 })
+    terms.push(SumTerm { u: ex1, v: dy2, sgn: 1i32 })
+    terms.push(SumTerm { u: ex1, v: ey2, sgn: 1i32 })
+    terms.push(SumTerm { u: dy1, v: dx2, sgn: -1i32 })
+    terms.push(SumTerm { u: dy1, v: ex2, sgn: -1i32 })
+    terms.push(SumTerm { u: ey1, v: dx2, sgn: -1i32 })
+    terms.push(SumTerm { u: ey1, v: ex2, sgn: -1i32 })
+    exact_sum_of_products_sign(terms)
+}

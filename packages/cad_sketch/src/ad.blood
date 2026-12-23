@@ -1,0 +1,115 @@
+namespace cad_sketch.ad
+
+// Forward-mode automatic differentiation (8-variable dual numbers) for exact constraint Jacobians.
+// 1:1 port of crates/hainbuch-sketch/src/ad.rs.
+
+pub const NV: u64 = 8u64
+
+pub struct Dual {
+    pub v: f64,
+    pub d: [f64; 8],
+}
+
+pub fn Dual.cst(v: f64) -> Dual {
+    Dual { v: v, d: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn Dual.var(v: f64, k: u64) -> Dual {
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if k < NV {
+        d[k] = 1.0
+    }
+    Dual { v: v, d: d }
+}
+
+pub fn Dual.add(a: Dual, b: Dual) -> Dual {
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = a.d[i] + b.d[i]
+        i += 1u64
+    }
+    Dual { v: a.v + b.v, d: d }
+}
+
+pub fn Dual.sub(a: Dual, b: Dual) -> Dual {
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = a.d[i] - b.d[i]
+        i += 1u64
+    }
+    Dual { v: a.v - b.v, d: d }
+}
+
+pub fn Dual.mul(a: Dual, b: Dual) -> Dual {
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = a.d[i] * b.v + b.d[i] * a.v
+        i += 1u64
+    }
+    Dual { v: a.v * b.v, d: d }
+}
+
+pub fn Dual.div(a: Dual, b: Dual) -> Dual {
+    if !a.v.is_finite() || !b.v.is_finite() {
+        return Dual.cst(0.0 / 0.0)
+    }
+    if b.v.abs() < 1e-15 {
+        return Dual.cst(0.0)
+    }
+    let inv = 1.0 / b.v
+    let inv_sq = inv * inv
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = (a.d[i] * b.v - a.v * b.d[i]) * inv_sq
+        i += 1u64
+    }
+    Dual { v: a.v * inv, d: d }
+}
+
+pub fn Dual.neg(a: Dual) -> Dual {
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = -a.d[i]
+        i += 1u64
+    }
+    Dual { v: -a.v, d: d }
+}
+
+pub fn Dual.sqrt(a: Dual) -> Dual {
+    if !a.v.is_finite() {
+        return Dual.cst(0.0 / 0.0)
+    }
+    if a.v <= 0.0 {
+        return Dual.cst(0.0)
+    }
+    let r = a.v.sqrt()
+    let denom = if r > 1e-12 { r } else { 1e-12 }
+    let s = 0.5 / denom
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < NV {
+        d[i] = a.d[i] * s
+        i += 1u64
+    }
+    Dual { v: r, d: d }
+}
+
+pub fn Dual.atan2(y: Dual, x: Dual) -> Dual {
+    let v = std.f64.atan2(y.v, x.v)
+    let r2 = x.v * x.v + y.v * y.v
+    let d: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if r2.is_finite() && r2 >= 1e-30 {
+        let inv = 1.0 / r2
+        let i = 0u64
+        while i < NV {
+            d[i] = (x.v * y.d[i] - y.v * x.d[i]) * inv
+            i += 1u64
+        }
+    }
+    Dual { v: v, d: d }
+}

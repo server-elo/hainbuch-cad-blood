@@ -1,0 +1,1675 @@
+namespace cad_sketch.sketch2d
+
+// Pure-Blood 2D Parametric Sketch Engine:
+// - All 8 entity types (Point, Line, Circle, Arc, Rectangle, Slot, Ellipse, Spline)
+// - All 17 geometric/dimensional constraints with exact forward-mode Dual AD Jacobians
+// - Levenberg-Marquardt solver + complete-pivoting Gaussian rank / DOF / redundancy / conflict diagnosis
+// - Exact orient2d_sign solution-branch preservation (`BranchPolicy.Preserve`, transactional rollback)
+// - Deletion-based Minimal Unsatisfiable Subset (MUS) conflict diagnosis & SketchXpert `auto_repair`
+// - Closed-profile extraction, offset/mirror editing ops, relation inference, spline & ellipse samplers.
+// 1:1 port of crates/hainbuch-sketch/src/lib.rs.
+
+pub const MAX_SKETCH_DIM_MM: f64 = 1_000_000.0
+const PI: f64 = 3.14159265358979323846264338327950288
+const TAU: f64 = 6.28318530717958647692528676655900577
+const FRAC_1_SQRT_2: f64 = 0.70710678118654752440084436210484904
+const INF: f64 = 1.0e308
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum SolveStatus {
+    UnderDefined,
+    FullyDefined,
+    OverDefined,
+    Inconsistent,
+    NotConverged,
+}
+
+@derive(std.Copy, std.Eq, std.Json)
+pub enum BranchPolicy {
+    Preserve,
+    AllowExplicitFlip,
+    ExploreAlternatives,
+}
+
+pub enum SketchEntity {
+    Point { id: u32, x: f64, y: f64, fixed: bool, construction: bool },
+    Line { id: u32, start: u32, end: u32, construction: bool },
+    Circle { id: u32, center: u32, radius: f64, construction: bool },
+    Arc { id: u32, center: u32, start: u32, end: u32, ccw: bool, construction: bool },
+    Rectangle { id: u32, cx: f64, cy: f64, width: f64, height: f64, construction: bool },
+    Slot { id: u32, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, construction: bool },
+    Ellipse { id: u32, center: u32, rx: f64, ry: f64, rotation_rad: f64, construction: bool },
+    Spline { id: u32, control_points: Vec<u32>, closed: bool, construction: bool },
+}
+
+pub fn SketchEntity.id(e: SketchEntity) -> u32 {
+    match e {
+        SketchEntity.Point { id, .. } => id,
+        SketchEntity.Line { id, .. } => id,
+        SketchEntity.Circle { id, .. } => id,
+        SketchEntity.Arc { id, .. } => id,
+        SketchEntity.Rectangle { id, .. } => id,
+        SketchEntity.Slot { id, .. } => id,
+        SketchEntity.Ellipse { id, .. } => id,
+        SketchEntity.Spline { id, .. } => id,
+    }
+}
+
+pub fn SketchEntity.is_construction(e: SketchEntity) -> bool {
+    match e {
+        SketchEntity.Point { construction, .. } => construction,
+        SketchEntity.Line { construction, .. } => construction,
+        SketchEntity.Circle { construction, .. } => construction,
+        SketchEntity.Arc { construction, .. } => construction,
+        SketchEntity.Rectangle { construction, .. } => construction,
+        SketchEntity.Slot { construction, .. } => construction,
+        SketchEntity.Ellipse { construction, .. } => construction,
+        SketchEntity.Spline { construction, .. } => construction,
+    }
+}
+
+@derive(std.Copy)
+pub enum SketchConstraint {
+    Fixed { id: u32, point: u32, x: f64, y: f64 },
+    Coincident { id: u32, a: u32, b: u32 },
+    Horizontal { id: u32, a: u32, b: u32 },
+    Vertical { id: u32, a: u32, b: u32 },
+    Distance { id: u32, a: u32, b: u32, value: f64 },
+    HorizontalDistance { id: u32, a: u32, b: u32, value: f64 },
+    VerticalDistance { id: u32, a: u32, b: u32, value: f64 },
+    Radius { id: u32, circle: u32, value: f64 },
+    Parallel { id: u32, line_a: u32, line_b: u32 },
+    Perpendicular { id: u32, line_a: u32, line_b: u32 },
+    EqualLength { id: u32, line_a: u32, line_b: u32 },
+    EqualRadius { id: u32, circle_a: u32, circle_b: u32 },
+    Concentric { id: u32, circle_a: u32, circle_b: u32 },
+    TangentLineCircle { id: u32, line: u32, circle: u32 },
+    Symmetric { id: u32, a: u32, b: u32, axis_line: u32 },
+    Angle { id: u32, line_a: u32, line_b: u32, angle_deg: f64 },
+    EllipseRadii { id: u32, ellipse: u32, rx: f64, ry: f64 },
+}
+
+pub fn SketchConstraint.id(c: SketchConstraint) -> u32 {
+    match c {
+        SketchConstraint.Fixed { id, .. } => id,
+        SketchConstraint.Coincident { id, .. } => id,
+        SketchConstraint.Horizontal { id, .. } => id,
+        SketchConstraint.Vertical { id, .. } => id,
+        SketchConstraint.Distance { id, .. } => id,
+        SketchConstraint.HorizontalDistance { id, .. } => id,
+        SketchConstraint.VerticalDistance { id, .. } => id,
+        SketchConstraint.Radius { id, .. } => id,
+        SketchConstraint.Parallel { id, .. } => id,
+        SketchConstraint.Perpendicular { id, .. } => id,
+        SketchConstraint.EqualLength { id, .. } => id,
+        SketchConstraint.EqualRadius { id, .. } => id,
+        SketchConstraint.Concentric { id, .. } => id,
+        SketchConstraint.TangentLineCircle { id, .. } => id,
+        SketchConstraint.Symmetric { id, .. } => id,
+        SketchConstraint.Angle { id, .. } => id,
+        SketchConstraint.EllipseRadii { id, .. } => id,
+    }
+}
+
+@derive(std.Copy)
+pub enum WireSegment2D {
+    Line { start: [f64; 2], end: [f64; 2] },
+    Arc3Pt { start: [f64; 2], mid: [f64; 2], end: [f64; 2] },
+}
+
+pub enum ClosedProfile2D {
+    Circle { entity_id: u32, cx: f64, cy: f64, radius: f64 },
+    Polygon { entity_ids: Vec<u32>, points: Vec<[f64; 2]> },
+    WireLoop { entity_ids: Vec<u32>, segments: Vec<WireSegment2D> },
+    Ellipse { entity_id: u32, cx: f64, cy: f64, rx: f64, ry: f64, rotation_rad: f64 },
+    BSplineLoop { entity_id: u32, control_points: Vec<[f64; 2]> },
+}
+
+@derive(std.Json)
+pub struct SolveReport {
+    pub status: SolveStatus,
+    pub degrees_of_freedom: i32,
+    pub max_residual: f64,
+    pub iterations: u64,
+    pub rank: u64,
+    pub num_variables: u64,
+    pub num_equations: u64,
+    pub redundant_equations: u64,
+    pub conflicting_constraints: Vec<u32>,
+    pub redundant_constraints: Vec<u32>,
+    pub has_non_finite: bool,
+    pub branch_flips_detected: u64,
+    pub branch_preserved: bool,
+}
+
+@derive(std.Eq, std.Json)
+pub enum ConflictAnalysis {
+    Consistent,
+    VerifiedMinimalCore(Vec<u32>),
+    SuspectedConflict(Vec<u32>),
+    BudgetExceeded(Vec<u32>),
+    NumericalFailure,
+}
+
+@derive(std.Json)
+pub struct SketchRepairSuggestion {
+    pub remove_constraint_ids: Vec<u32>,
+    pub resulting_status: SolveStatus,
+    pub resulting_dof: i32,
+    pub resulting_max_residual: f64,
+    pub reason_de: str,
+}
+
+@derive(std.Copy)
+pub struct BBox2D {
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+}
+
+pub struct Sketch2D {
+    pub entities: Vec<SketchEntity>,
+    pub constraints: Vec<SketchConstraint>,
+    pub next_entity_id: u32,
+    pub next_constraint_id: u32,
+}
+
+pub fn Sketch2D.new() -> Sketch2D {
+    Sketch2D {
+        entities: Vec.new(),
+        constraints: Vec.new(),
+        next_entity_id: 1u32,
+        next_constraint_id: 1u32,
+    }
+}
+
+fn alloc_eid(mut sk: Sketch2D) -> u32 {
+    let max_e = 0u32
+    let i = 0u64
+    while i < sk.entities.len() {
+        let id = SketchEntity.id(sk.entities[i])
+        if id > max_e { max_e = id }
+        i += 1u64
+    }
+    let cand = if sk.next_entity_id > 1u32 { sk.next_entity_id } else { 1u32 }
+    if cand <= max_e { cand = max_e + 1u32 }
+    sk.next_entity_id = cand + 1u32
+    cand
+}
+
+fn alloc_cid(mut sk: Sketch2D) -> u32 {
+    let max_c = 0u32
+    let i = 0u64
+    while i < sk.constraints.len() {
+        let id = SketchConstraint.id(sk.constraints[i])
+        if id > max_c { max_c = id }
+        i += 1u64
+    }
+    let cand = if sk.next_constraint_id > 1u32 { sk.next_constraint_id } else { 1u32 }
+    if cand <= max_c { cand = max_c + 1u32 }
+    sk.next_constraint_id = cand + 1u32
+    cand
+}
+
+pub fn Sketch2D.add_point(mut sk: Sketch2D, x: f64, y: f64, fixed: bool) -> u32 {
+    let id = alloc_eid(mut sk)
+    sk.entities.push(SketchEntity.Point { id: id, x: x, y: y, fixed: fixed, construction: false })
+    id
+}
+
+pub fn Sketch2D.add_line(mut sk: Sketch2D, start: u32, end: u32, construction: bool) -> u32 {
+    let id = alloc_eid(mut sk)
+    sk.entities.push(SketchEntity.Line { id: id, start: start, end: end, construction: construction })
+    id
+}
+
+pub fn Sketch2D.add_circle(mut sk: Sketch2D, cx: f64, cy: f64, radius: f64, construction: bool) -> u32 {
+    let cid = Sketch2D.add_point(mut sk, cx, cy, false)
+    let id = alloc_eid(mut sk)
+    sk.entities.push(SketchEntity.Circle { id: id, center: cid, radius: radius, construction: construction })
+    id
+}
+
+pub fn Sketch2D.add_rectangle(mut sk: Sketch2D, cx: f64, cy: f64, width: f64, height: f64, construction: bool) -> u32 {
+    let id = alloc_eid(mut sk)
+    sk.entities.push(SketchEntity.Rectangle { id: id, cx: cx, cy: cy, width: width, height: height, construction: construction })
+    id
+}
+
+pub fn Sketch2D.add_constraint(mut sk: Sketch2D, c: SketchConstraint) -> u32 {
+    let id = alloc_cid(mut sk)
+    let stamped = match c {
+        SketchConstraint.Fixed { point, x, y, .. } => SketchConstraint.Fixed { id: id, point: point, x: x, y: y },
+        SketchConstraint.Coincident { a, b, .. } => SketchConstraint.Coincident { id: id, a: a, b: b },
+        SketchConstraint.Horizontal { a, b, .. } => SketchConstraint.Horizontal { id: id, a: a, b: b },
+        SketchConstraint.Vertical { a, b, .. } => SketchConstraint.Vertical { id: id, a: a, b: b },
+        SketchConstraint.Distance { a, b, value, .. } => SketchConstraint.Distance { id: id, a: a, b: b, value: value },
+        SketchConstraint.HorizontalDistance { a, b, value, .. } => SketchConstraint.HorizontalDistance { id: id, a: a, b: b, value: value },
+        SketchConstraint.VerticalDistance { a, b, value, .. } => SketchConstraint.VerticalDistance { id: id, a: a, b: b, value: value },
+        SketchConstraint.Radius { circle, value, .. } => SketchConstraint.Radius { id: id, circle: circle, value: value },
+        SketchConstraint.Parallel { line_a, line_b, .. } => SketchConstraint.Parallel { id: id, line_a: line_a, line_b: line_b },
+        SketchConstraint.Perpendicular { line_a, line_b, .. } => SketchConstraint.Perpendicular { id: id, line_a: line_a, line_b: line_b },
+        SketchConstraint.EqualLength { line_a, line_b, .. } => SketchConstraint.EqualLength { id: id, line_a: line_a, line_b: line_b },
+        SketchConstraint.EqualRadius { circle_a, circle_b, .. } => SketchConstraint.EqualRadius { id: id, circle_a: circle_a, circle_b: circle_b },
+        SketchConstraint.Concentric { circle_a, circle_b, .. } => SketchConstraint.Concentric { id: id, circle_a: circle_a, circle_b: circle_b },
+        SketchConstraint.TangentLineCircle { line, circle, .. } => SketchConstraint.TangentLineCircle { id: id, line: line, circle: circle },
+        SketchConstraint.Symmetric { a, b, axis_line, .. } => SketchConstraint.Symmetric { id: id, a: a, b: b, axis_line: axis_line },
+        SketchConstraint.Angle { line_a, line_b, angle_deg, .. } => SketchConstraint.Angle { id: id, line_a: line_a, line_b: line_b, angle_deg: angle_deg },
+        SketchConstraint.EllipseRadii { ellipse, rx, ry, .. } => SketchConstraint.EllipseRadii { id: id, ellipse: ellipse, rx: rx, ry: ry },
+    }
+    sk.constraints.push(stamped)
+    id
+}
+
+pub fn Sketch2D.remove_constraint(mut sk: Sketch2D, cid: u32) -> bool {
+    let next: Vec<SketchConstraint> = Vec.with_capacity(sk.constraints.len())
+    let removed = false
+    let i = 0u64
+    while i < sk.constraints.len() {
+        if SketchConstraint.id(sk.constraints[i]) == cid {
+            removed = true
+        } else {
+            next.push(sk.constraints[i])
+        }
+        i += 1u64
+    }
+    sk.constraints = next
+    removed
+}
+
+pub fn Sketch2D.point_coords(sk: Sketch2D, pid: u32) -> Option<[f64; 2]> {
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Point { id, x, y, .. } => { if id == pid { return Option.Some([x, y]) } }
+            _ => {}
+        }
+        i += 1u64
+    }
+    Option<[f64; 2]>.None
+}
+
+pub fn Sketch2D.line_endpoints(sk: Sketch2D, lid: u32) -> Option<[u32; 2]> {
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Line { id, start, end, .. } => { if id == lid { return Option.Some([start, end]) } }
+            _ => {}
+        }
+        i += 1u64
+    }
+    Option<[u32; 2]>.None
+}
+
+fn circle_center_id(sk: Sketch2D, cid: u32) -> Option<u32> {
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Circle { id, center, .. } => { if id == cid { return Option.Some(center) } }
+            SketchEntity.Arc { id, center, .. } => { if id == cid { return Option.Some(center) } }
+            _ => {}
+        }
+        i += 1u64
+    }
+    Option<u32>.None
+}
+
+pub fn Sketch2D.add_constrained_rect(mut sk: Sketch2D, x0: f64, y0: f64, w: f64, h: f64) -> [u32; 4] {
+    let p0 = Sketch2D.add_point(mut sk, x0, y0, true)
+    let p1 = Sketch2D.add_point(mut sk, x0 + w, y0, false)
+    let p2 = Sketch2D.add_point(mut sk, x0 + w, y0 + h, false)
+    let p3 = Sketch2D.add_point(mut sk, x0, y0 + h, false)
+    let _ = Sketch2D.add_line(mut sk, p0, p1, false)
+    let _ = Sketch2D.add_line(mut sk, p1, p2, false)
+    let _ = Sketch2D.add_line(mut sk, p2, p3, false)
+    let _ = Sketch2D.add_line(mut sk, p3, p0, false)
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.Horizontal { id: 0u32, a: p0, b: p1 })
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.Horizontal { id: 0u32, a: p3, b: p2 })
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.Vertical { id: 0u32, a: p1, b: p2 })
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.Vertical { id: 0u32, a: p0, b: p3 })
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.HorizontalDistance { id: 0u32, a: p0, b: p1, value: w })
+    let _ = Sketch2D.add_constraint(mut sk, SketchConstraint.VerticalDistance { id: 0u32, a: p0, b: p3, value: h })
+    [p0, p1, p2, p3]
+}
+
+// ============================================================================
+// Variable Mapping & Exact Dual-AD Equation Assembly
+// ============================================================================
+
+@derive(std.Copy)
+enum VarSlot {
+    PointX(u64),
+    PointY(u64),
+    CircleR(u64),
+    EllipseRx(u64),
+    EllipseRy(u64),
+}
+
+struct SolverMapping {
+    slots: Vec<VarSlot>,
+    x: Vec<f64>,
+    pt_x_var: Map<u64, u64>,
+    pt_y_var: Map<u64, u64>,
+    circ_r_var: Map<u64, u64>,
+    ell_rx_var: Map<u64, u64>,
+    ell_ry_var: Map<u64, u64>,
+}
+
+fn build_solver_mapping(sk: Sketch2D) -> SolverMapping {
+    let slots: Vec<VarSlot> = Vec.new()
+    let x: Vec<f64> = Vec.new()
+    let pt_x_var: Map<u64, u64> = Map.new()
+    let pt_y_var: Map<u64, u64> = Map.new()
+    let circ_r_var: Map<u64, u64> = Map.new()
+    let ell_rx_var: Map<u64, u64> = Map.new()
+    let ell_ry_var: Map<u64, u64> = Map.new()
+
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Point { id, x: px, y: py, fixed, .. } => {
+                if !fixed {
+                    let vx = x.len()
+                    slots.push(VarSlot.PointX(i))
+                    x.push(px)
+                    pt_x_var.insert(id.to_u64(), vx)
+                    let vy = x.len()
+                    slots.push(VarSlot.PointY(i))
+                    x.push(py)
+                    pt_y_var.insert(id.to_u64(), vy)
+                }
+            }
+            SketchEntity.Circle { id, radius, .. } => {
+                let vr = x.len()
+                slots.push(VarSlot.CircleR(i))
+                x.push(radius)
+                circ_r_var.insert(id.to_u64(), vr)
+            }
+            SketchEntity.Ellipse { id, rx, ry, .. } => {
+                let vrx = x.len()
+                slots.push(VarSlot.EllipseRx(i))
+                x.push(rx)
+                ell_rx_var.insert(id.to_u64(), vrx)
+                let vry = x.len()
+                slots.push(VarSlot.EllipseRy(i))
+                x.push(ry)
+                ell_ry_var.insert(id.to_u64(), vry)
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    SolverMapping {
+        slots: slots,
+        x: x,
+        pt_x_var: pt_x_var,
+        pt_y_var: pt_y_var,
+        circ_r_var: circ_r_var,
+        ell_rx_var: ell_rx_var,
+        ell_ry_var: ell_ry_var,
+    }
+}
+
+fn write_vars_to_sketch(mut sk: Sketch2D, map: SolverMapping, x: [f64]) {
+    let i = 0u64
+    while i < map.slots.len() && i < x.len() {
+        match map.slots[i] {
+            VarSlot.PointX(ei) => {
+                match sk.entities[ei] {
+                    SketchEntity.Point { id, y, fixed, construction, .. } => {
+                        sk.entities[ei] = SketchEntity.Point { id: id, x: x[i], y: y, fixed: fixed, construction: construction }
+                    }
+                    _ => {}
+                }
+            }
+            VarSlot.PointY(ei) => {
+                match sk.entities[ei] {
+                    SketchEntity.Point { id, x: px, fixed, construction, .. } => {
+                        sk.entities[ei] = SketchEntity.Point { id: id, x: px, y: x[i], fixed: fixed, construction: construction }
+                    }
+                    _ => {}
+                }
+            }
+            VarSlot.CircleR(ei) => {
+                match sk.entities[ei] {
+                    SketchEntity.Circle { id, center, construction, .. } => {
+                        let r = if x[i] < 1e-4 { 1e-4 } else { x[i] }
+                        sk.entities[ei] = SketchEntity.Circle { id: id, center: center, radius: r, construction: construction }
+                    }
+                    _ => {}
+                }
+            }
+            VarSlot.EllipseRx(ei) => {
+                match sk.entities[ei] {
+                    SketchEntity.Ellipse { id, center, ry, rotation_rad, construction, .. } => {
+                        let v = if x[i] < 1e-4 { 1e-4 } else { x[i] }
+                        sk.entities[ei] = SketchEntity.Ellipse { id: id, center: center, rx: v, ry: ry, rotation_rad: rotation_rad, construction: construction }
+                    }
+                    _ => {}
+                }
+            }
+            VarSlot.EllipseRy(ei) => {
+                match sk.entities[ei] {
+                    SketchEntity.Ellipse { id, center, rx, rotation_rad, construction, .. } => {
+                        let v = if x[i] < 1e-4 { 1e-4 } else { x[i] }
+                        sk.entities[ei] = SketchEntity.Ellipse { id: id, center: center, rx: rx, ry: v, rotation_rad: rotation_rad, construction: construction }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn get_circle_r(sk: Sketch2D, map: SolverMapping, x: [f64], cid: u32) -> Option<f64> {
+    match map.circ_r_var.lookup(cid.to_u64()) {
+        Option.Some(vr) => return Option.Some(x[vr]),
+        Option.None => {}
+    }
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Circle { id, radius, .. } => { if id == cid { return Option.Some(radius) } }
+            _ => {}
+        }
+        i += 1u64
+    }
+    Option<f64>.None
+}
+
+struct EqSystem {
+    residuals: Vec<f64>,
+    jac: Vec<f64>,
+    eq_cid: Vec<u32>,
+    n_vars: u64,
+}
+
+fn push_dual_eq(
+    mut sys: EqSystem,
+    cid: u32,
+    res: cad_sketch.ad.Dual,
+    local_var_map: [Option<u64>; 8],
+) {
+    let row = sys.residuals.len()
+    sys.residuals.push(res.v)
+    sys.eq_cid.push(cid)
+    let j = 0u64
+    while j < sys.n_vars { sys.jac.push(0.0); j += 1u64 }
+    let k = 0u64
+    while k < 8u64 {
+        match local_var_map[k] {
+            Option.Some(gcol) => {
+                if gcol < sys.n_vars {
+                    sys.jac[row * sys.n_vars + gcol] += res.d[k]
+                }
+            }
+            Option.None => {}
+        }
+        k += 1u64
+    }
+}
+
+fn dual_pt_x(sk: Sketch2D, map: SolverMapping, x: [f64], pid: u32, slot: u64, mut lvm: [Option<u64>; 8]) -> cad_sketch.ad.Dual {
+    match map.pt_x_var.lookup(pid.to_u64()) {
+        Option.Some(vx) => {
+            lvm[slot] = Option.Some(vx)
+            cad_sketch.ad.Dual.var(x[vx], slot)
+        }
+        Option.None => {
+            let p: [f64; 2] = match Sketch2D.point_coords(sk, pid) { Option.Some(v) => v, Option.None => [0.0, 0.0] }
+            cad_sketch.ad.Dual.cst(p[0])
+        }
+    }
+}
+
+fn dual_pt_y(sk: Sketch2D, map: SolverMapping, x: [f64], pid: u32, slot: u64, mut lvm: [Option<u64>; 8]) -> cad_sketch.ad.Dual {
+    match map.pt_y_var.lookup(pid.to_u64()) {
+        Option.Some(vy) => {
+            lvm[slot] = Option.Some(vy)
+            cad_sketch.ad.Dual.var(x[vy], slot)
+        }
+        Option.None => {
+            let p: [f64; 2] = match Sketch2D.point_coords(sk, pid) { Option.Some(v) => v, Option.None => [0.0, 0.0] }
+            cad_sketch.ad.Dual.cst(p[1])
+        }
+    }
+}
+
+fn empty_lvm() -> [Option<u64>; 8] {
+    [
+        Option<u64>.None, Option<u64>.None, Option<u64>.None, Option<u64>.None,
+        Option<u64>.None, Option<u64>.None, Option<u64>.None, Option<u64>.None,
+    ]
+}
+
+fn dual_dist(ax: cad_sketch.ad.Dual, ay: cad_sketch.ad.Dual, bx: cad_sketch.ad.Dual, by: cad_sketch.ad.Dual) -> cad_sketch.ad.Dual {
+    let dx = cad_sketch.ad.Dual.sub(bx, ax)
+    let dy = cad_sketch.ad.Dual.sub(by, ay)
+    cad_sketch.ad.Dual.sqrt(cad_sketch.ad.Dual.add(cad_sketch.ad.Dual.mul(dx, dx), cad_sketch.ad.Dual.mul(dy, dy)))
+}
+
+fn assemble_equations(sk: Sketch2D, map: SolverMapping, x: [f64]) -> EqSystem {
+    let sys = EqSystem {
+        residuals: Vec.new(),
+        jac: Vec.new(),
+        eq_cid: Vec.new(),
+        n_vars: map.x.len(),
+    }
+    let ci = 0u64
+    while ci < sk.constraints.len() {
+        let c = sk.constraints[ci]
+        let cid = SketchConstraint.id(c)
+        match c {
+            SketchConstraint.Fixed { point, x: tx, y: ty, .. } => {
+                let lvm = empty_lvm()
+                let px = dual_pt_x(sk, map, x, point, 0u64, mut lvm)
+                let py = dual_pt_y(sk, map, x, point, 1u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(px, cad_sketch.ad.Dual.cst(tx)), lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(py, cad_sketch.ad.Dual.cst(ty)), lvm)
+            }
+            SketchConstraint.Coincident { a, b, .. } => {
+                let lvm = empty_lvm()
+                let ax = dual_pt_x(sk, map, x, a, 0u64, mut lvm)
+                let ay = dual_pt_y(sk, map, x, a, 1u64, mut lvm)
+                let bx = dual_pt_x(sk, map, x, b, 2u64, mut lvm)
+                let by = dual_pt_y(sk, map, x, b, 3u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ax, bx), lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ay, by), lvm)
+            }
+            SketchConstraint.Horizontal { a, b, .. } => {
+                let lvm = empty_lvm()
+                let ay = dual_pt_y(sk, map, x, a, 0u64, mut lvm)
+                let by = dual_pt_y(sk, map, x, b, 1u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ay, by), lvm)
+            }
+            SketchConstraint.Vertical { a, b, .. } => {
+                let lvm = empty_lvm()
+                let ax = dual_pt_x(sk, map, x, a, 0u64, mut lvm)
+                let bx = dual_pt_x(sk, map, x, b, 1u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ax, bx), lvm)
+            }
+            SketchConstraint.Distance { a, b, value, .. } => {
+                let lvm = empty_lvm()
+                let ax = dual_pt_x(sk, map, x, a, 0u64, mut lvm)
+                let ay = dual_pt_y(sk, map, x, a, 1u64, mut lvm)
+                let bx = dual_pt_x(sk, map, x, b, 2u64, mut lvm)
+                let by = dual_pt_y(sk, map, x, b, 3u64, mut lvm)
+                let d = dual_dist(ax, ay, bx, by)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(d, cad_sketch.ad.Dual.cst(value)), lvm)
+            }
+            SketchConstraint.HorizontalDistance { a, b, value, .. } => {
+                let lvm = empty_lvm()
+                let ax = dual_pt_x(sk, map, x, a, 0u64, mut lvm)
+                let bx = dual_pt_x(sk, map, x, b, 1u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.sub(bx, ax), cad_sketch.ad.Dual.cst(value)), lvm)
+            }
+            SketchConstraint.VerticalDistance { a, b, value, .. } => {
+                let lvm = empty_lvm()
+                let ay = dual_pt_y(sk, map, x, a, 0u64, mut lvm)
+                let by = dual_pt_y(sk, map, x, b, 1u64, mut lvm)
+                push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.sub(by, ay), cad_sketch.ad.Dual.cst(value)), lvm)
+            }
+            SketchConstraint.Radius { circle, value, .. } => {
+                match map.circ_r_var.lookup(circle.to_u64()) {
+                    Option.Some(vr) => {
+                        let lvm = empty_lvm()
+                        lvm[0] = Option.Some(vr)
+                        let r = cad_sketch.ad.Dual.var(x[vr], 0u64)
+                        push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(r, cad_sketch.ad.Dual.cst(value)), lvm)
+                    }
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.Parallel { line_a, line_b, .. } => {
+                match Sketch2D.line_endpoints(sk, line_a) {
+                    Option.Some(ea) => match Sketch2D.line_endpoints(sk, line_b) {
+                        Option.Some(eb) => {
+                            let lvm = empty_lvm()
+                            let ax1 = dual_pt_x(sk, map, x, ea[0], 0u64, mut lvm)
+                            let ay1 = dual_pt_y(sk, map, x, ea[0], 1u64, mut lvm)
+                            let ax2 = dual_pt_x(sk, map, x, ea[1], 2u64, mut lvm)
+                            let ay2 = dual_pt_y(sk, map, x, ea[1], 3u64, mut lvm)
+                            let bx1 = dual_pt_x(sk, map, x, eb[0], 4u64, mut lvm)
+                            let by1 = dual_pt_y(sk, map, x, eb[0], 5u64, mut lvm)
+                            let bx2 = dual_pt_x(sk, map, x, eb[1], 6u64, mut lvm)
+                            let by2 = dual_pt_y(sk, map, x, eb[1], 7u64, mut lvm)
+                            let dxa = cad_sketch.ad.Dual.sub(ax2, ax1)
+                            let dya = cad_sketch.ad.Dual.sub(ay2, ay1)
+                            let dxb = cad_sketch.ad.Dual.sub(bx2, bx1)
+                            let dyb = cad_sketch.ad.Dual.sub(by2, by1)
+                            let cross = cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.mul(dxa, dyb), cad_sketch.ad.Dual.mul(dya, dxb))
+                            let la = dual_dist(ax1, ay1, ax2, ay2)
+                            let lb = dual_dist(bx1, by1, bx2, by2)
+                            let norm = cad_sketch.ad.Dual.add(cad_sketch.ad.Dual.mul(la, lb), cad_sketch.ad.Dual.cst(1e-9))
+                            let scaled = cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.div(cross, norm), cad_sketch.ad.Dual.cst(50.0))
+                            push_dual_eq(mut sys, cid, scaled, lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.Perpendicular { line_a, line_b, .. } => {
+                match Sketch2D.line_endpoints(sk, line_a) {
+                    Option.Some(ea) => match Sketch2D.line_endpoints(sk, line_b) {
+                        Option.Some(eb) => {
+                            let lvm = empty_lvm()
+                            let ax1 = dual_pt_x(sk, map, x, ea[0], 0u64, mut lvm)
+                            let ay1 = dual_pt_y(sk, map, x, ea[0], 1u64, mut lvm)
+                            let ax2 = dual_pt_x(sk, map, x, ea[1], 2u64, mut lvm)
+                            let ay2 = dual_pt_y(sk, map, x, ea[1], 3u64, mut lvm)
+                            let bx1 = dual_pt_x(sk, map, x, eb[0], 4u64, mut lvm)
+                            let by1 = dual_pt_y(sk, map, x, eb[0], 5u64, mut lvm)
+                            let bx2 = dual_pt_x(sk, map, x, eb[1], 6u64, mut lvm)
+                            let by2 = dual_pt_y(sk, map, x, eb[1], 7u64, mut lvm)
+                            let dxa = cad_sketch.ad.Dual.sub(ax2, ax1)
+                            let dya = cad_sketch.ad.Dual.sub(ay2, ay1)
+                            let dxb = cad_sketch.ad.Dual.sub(bx2, bx1)
+                            let dyb = cad_sketch.ad.Dual.sub(by2, by1)
+                            let dot = cad_sketch.ad.Dual.add(cad_sketch.ad.Dual.mul(dxa, dxb), cad_sketch.ad.Dual.mul(dya, dyb))
+                            let la = dual_dist(ax1, ay1, ax2, ay2)
+                            let lb = dual_dist(bx1, by1, bx2, by2)
+                            let norm = cad_sketch.ad.Dual.add(cad_sketch.ad.Dual.mul(la, lb), cad_sketch.ad.Dual.cst(1e-9))
+                            let scaled = cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.div(dot, norm), cad_sketch.ad.Dual.cst(50.0))
+                            push_dual_eq(mut sys, cid, scaled, lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.EqualLength { line_a, line_b, .. } => {
+                match Sketch2D.line_endpoints(sk, line_a) {
+                    Option.Some(ea) => match Sketch2D.line_endpoints(sk, line_b) {
+                        Option.Some(eb) => {
+                            let lvm = empty_lvm()
+                            let ax1 = dual_pt_x(sk, map, x, ea[0], 0u64, mut lvm)
+                            let ay1 = dual_pt_y(sk, map, x, ea[0], 1u64, mut lvm)
+                            let ax2 = dual_pt_x(sk, map, x, ea[1], 2u64, mut lvm)
+                            let ay2 = dual_pt_y(sk, map, x, ea[1], 3u64, mut lvm)
+                            let bx1 = dual_pt_x(sk, map, x, eb[0], 4u64, mut lvm)
+                            let by1 = dual_pt_y(sk, map, x, eb[0], 5u64, mut lvm)
+                            let bx2 = dual_pt_x(sk, map, x, eb[1], 6u64, mut lvm)
+                            let by2 = dual_pt_y(sk, map, x, eb[1], 7u64, mut lvm)
+                            let la = dual_dist(ax1, ay1, ax2, ay2)
+                            let lb = dual_dist(bx1, by1, bx2, by2)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(la, lb), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.EqualRadius { circle_a, circle_b, .. } => {
+                match map.circ_r_var.lookup(circle_a.to_u64()) {
+                    Option.Some(va) => match map.circ_r_var.lookup(circle_b.to_u64()) {
+                        Option.Some(vb) => {
+                            let lvm = empty_lvm()
+                            lvm[0] = Option.Some(va)
+                            lvm[1] = Option.Some(vb)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.var(x[va], 0u64), cad_sketch.ad.Dual.var(x[vb], 1u64)), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.Concentric { circle_a, circle_b, .. } => {
+                match circle_center_id(sk, circle_a) {
+                    Option.Some(ca) => match circle_center_id(sk, circle_b) {
+                        Option.Some(cb) => {
+                            let lvm = empty_lvm()
+                            let ax = dual_pt_x(sk, map, x, ca, 0u64, mut lvm)
+                            let ay = dual_pt_y(sk, map, x, ca, 1u64, mut lvm)
+                            let bx = dual_pt_x(sk, map, x, cb, 2u64, mut lvm)
+                            let by = dual_pt_y(sk, map, x, cb, 3u64, mut lvm)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ax, bx), lvm)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(ay, by), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.TangentLineCircle { line, circle, .. } => {
+                match Sketch2D.line_endpoints(sk, line) {
+                    Option.Some(el) => match circle_center_id(sk, circle) {
+                        Option.Some(cc) => {
+                            let lvm = empty_lvm()
+                            let x1 = dual_pt_x(sk, map, x, el[0], 0u64, mut lvm)
+                            let y1 = dual_pt_y(sk, map, x, el[0], 1u64, mut lvm)
+                            let x2 = dual_pt_x(sk, map, x, el[1], 2u64, mut lvm)
+                            let y2 = dual_pt_y(sk, map, x, el[1], 3u64, mut lvm)
+                            let cx = dual_pt_x(sk, map, x, cc, 4u64, mut lvm)
+                            let cy = dual_pt_y(sk, map, x, cc, 5u64, mut lvm)
+                            let rd = match map.circ_r_var.lookup(circle.to_u64()) {
+                                Option.Some(vr) => {
+                                    lvm[6] = Option.Some(vr)
+                                    cad_sketch.ad.Dual.var(x[vr], 6u64)
+                                }
+                                Option.None => {
+                                    let rv = match get_circle_r(sk, map, x, circle) { Option.Some(v) => v, Option.None => 1.0 }
+                                    cad_sketch.ad.Dual.cst(rv)
+                                }
+                            }
+                            let dx = cad_sketch.ad.Dual.sub(x2, x1)
+                            let dy = cad_sketch.ad.Dual.sub(y2, y1)
+                            let l = cad_sketch.ad.Dual.add(dual_dist(x1, y1, x2, y2), cad_sketch.ad.Dual.cst(1e-9))
+                            let num = cad_sketch.ad.Dual.sub(
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(cx, x1), dy),
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(cy, y1), dx),
+                            )
+                            let signed_d = cad_sketch.ad.Dual.div(num, l)
+                            let abs_d = cad_sketch.ad.Dual.sqrt(cad_sketch.ad.Dual.add(cad_sketch.ad.Dual.mul(signed_d, signed_d), cad_sketch.ad.Dual.cst(1e-18)))
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(abs_d, rd), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.Symmetric { a, b, axis_line, .. } => {
+                match Sketch2D.line_endpoints(sk, axis_line) {
+                    Option.Some(el) => {
+                        let lvm = empty_lvm()
+                        let ax = dual_pt_x(sk, map, x, a, 0u64, mut lvm)
+                        let ay = dual_pt_y(sk, map, x, a, 1u64, mut lvm)
+                        let bx = dual_pt_x(sk, map, x, b, 2u64, mut lvm)
+                        let by = dual_pt_y(sk, map, x, b, 3u64, mut lvm)
+                        let lx1 = dual_pt_x(sk, map, x, el[0], 4u64, mut lvm)
+                        let ly1 = dual_pt_y(sk, map, x, el[0], 5u64, mut lvm)
+                        let lx2 = dual_pt_x(sk, map, x, el[1], 6u64, mut lvm)
+                        let ly2 = dual_pt_y(sk, map, x, el[1], 7u64, mut lvm)
+                        let mx = cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.add(ax, bx), cad_sketch.ad.Dual.cst(0.5))
+                        let my = cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.add(ay, by), cad_sketch.ad.Dual.cst(0.5))
+                        let dx = cad_sketch.ad.Dual.sub(lx2, lx1)
+                        let dy = cad_sketch.ad.Dual.sub(ly2, ly1)
+                        let l = cad_sketch.ad.Dual.add(dual_dist(lx1, ly1, lx2, ly2), cad_sketch.ad.Dual.cst(1e-9))
+                        // Midpoint lies on axis line
+                        let on_axis = cad_sketch.ad.Dual.div(
+                            cad_sketch.ad.Dual.sub(
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(mx, lx1), dy),
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(my, ly1), dx),
+                            ),
+                            l,
+                        )
+                        // Vector (b - a) perpendicular to axis line
+                        let perp = cad_sketch.ad.Dual.div(
+                            cad_sketch.ad.Dual.add(
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(bx, ax), dx),
+                                cad_sketch.ad.Dual.mul(cad_sketch.ad.Dual.sub(by, ay), dy),
+                            ),
+                            l,
+                        )
+                        push_dual_eq(mut sys, cid, on_axis, lvm)
+                        push_dual_eq(mut sys, cid, perp, lvm)
+                    }
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.Angle { line_a, line_b, angle_deg, .. } => {
+                match Sketch2D.line_endpoints(sk, line_a) {
+                    Option.Some(ea) => match Sketch2D.line_endpoints(sk, line_b) {
+                        Option.Some(eb) => {
+                            let lvm = empty_lvm()
+                            let ax1 = dual_pt_x(sk, map, x, ea[0], 0u64, mut lvm)
+                            let ay1 = dual_pt_y(sk, map, x, ea[0], 1u64, mut lvm)
+                            let ax2 = dual_pt_x(sk, map, x, ea[1], 2u64, mut lvm)
+                            let ay2 = dual_pt_y(sk, map, x, ea[1], 3u64, mut lvm)
+                            let bx1 = dual_pt_x(sk, map, x, eb[0], 4u64, mut lvm)
+                            let by1 = dual_pt_y(sk, map, x, eb[0], 5u64, mut lvm)
+                            let bx2 = dual_pt_x(sk, map, x, eb[1], 6u64, mut lvm)
+                            let by2 = dual_pt_y(sk, map, x, eb[1], 7u64, mut lvm)
+                            let dxa = cad_sketch.ad.Dual.sub(ax2, ax1)
+                            let dya = cad_sketch.ad.Dual.sub(ay2, ay1)
+                            let dxb = cad_sketch.ad.Dual.sub(bx2, bx1)
+                            let dyb = cad_sketch.ad.Dual.sub(by2, by1)
+                            let target = angle_deg * PI / 180.0
+                            let a1 = cad_sketch.ad.Dual.atan2(dya, dxa)
+                            let a2 = cad_sketch.ad.Dual.atan2(dyb, dxb)
+                            let diff = cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.sub(a2, a1), cad_sketch.ad.Dual.cst(target))
+                            // Wrap into (-PI, PI] smoothly via 2*pi shift
+                            let k_wrap = ((diff.v + PI) / TAU).floor()
+                            let wrapped = cad_sketch.ad.Dual.sub(diff, cad_sketch.ad.Dual.cst(k_wrap * TAU))
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.mul(wrapped, cad_sketch.ad.Dual.cst(50.0)), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            SketchConstraint.EllipseRadii { ellipse, rx, ry, .. } => {
+                let ek = ellipse.to_u64()
+                match map.ell_rx_var.lookup(ek) {
+                    Option.Some(vrx) => match map.ell_ry_var.lookup(ek) {
+                        Option.Some(vry) => {
+                            let lvm = empty_lvm()
+                            lvm[0] = Option.Some(vrx)
+                            lvm[1] = Option.Some(vry)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.var(x[vrx], 0u64), cad_sketch.ad.Dual.cst(rx)), lvm)
+                            push_dual_eq(mut sys, cid, cad_sketch.ad.Dual.sub(cad_sketch.ad.Dual.var(x[vry], 1u64), cad_sketch.ad.Dual.cst(ry)), lvm)
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+        }
+        ci += 1u64
+    }
+    sys
+}
+
+fn solve_linear_dense(mut a: Vec<f64>, mut b: Vec<f64>, n: u64) -> Option<Vec<f64>> {
+    let col = 0u64
+    while col < n {
+        let piv_r = col
+        let max_v = a[col * n + col].abs()
+        let r = col + 1u64
+        while r < n {
+            let v = a[r * n + col].abs()
+            if v > max_v { max_v = v; piv_r = r }
+            r += 1u64
+        }
+        if max_v < 1e-14 { return Option<Vec<f64>>.None }
+        if piv_r != col {
+            let k = col
+            while k < n {
+                let tmp = a[col * n + k]
+                a[col * n + k] = a[piv_r * n + k]
+                a[piv_r * n + k] = tmp
+                k += 1u64
+            }
+            let tb = b[col]
+            b[col] = b[piv_r]
+            b[piv_r] = tb
+        }
+        let piv = a[col * n + col]
+        let r2 = col + 1u64
+        while r2 < n {
+            let f = a[r2 * n + col] / piv
+            if f.abs() >= 1e-18 {
+                let k2 = col
+                while k2 < n { a[r2 * n + k2] -= f * a[col * n + k2]; k2 += 1u64 }
+                b[r2] -= f * b[col]
+            }
+            r2 += 1u64
+        }
+        col += 1u64
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let zi = 0u64
+    while zi < n { out.push(0.0); zi += 1u64 }
+    let bi = n
+    while bi > 0u64 {
+        bi -= 1u64
+        let sum = b[bi]
+        let k = bi + 1u64
+        while k < n { sum -= a[bi * n + k] * out[k]; k += 1u64 }
+        out[bi] = sum / a[bi * n + bi]
+    }
+    Option.Some(out)
+}
+
+fn dense_matrix_rank(mut mat: Vec<f64>, rows: u64, cols: u64, tol: f64) -> u64 {
+    if rows == 0u64 || cols == 0u64 { return 0u64 }
+    let rank = 0u64
+    let limit = if rows < cols { rows } else { cols }
+    let step = 0u64
+    while step < limit {
+        let best_r = step
+        let best_c = step
+        let best_v = 0.0
+        let r = step
+        while r < rows {
+            let c = step
+            while c < cols {
+                let v = mat[r * cols + c].abs()
+                if v > best_v { best_v = v; best_r = r; best_c = c }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        if best_v <= tol { break }
+        if best_r != step {
+            let c = step
+            while c < cols {
+                let t = mat[step * cols + c]
+                mat[step * cols + c] = mat[best_r * cols + c]
+                mat[best_r * cols + c] = t
+                c += 1u64
+            }
+        }
+        if best_c != step {
+            let r2 = 0u64
+            while r2 < rows {
+                let t = mat[r2 * cols + step]
+                mat[r2 * cols + step] = mat[r2 * cols + best_c]
+                mat[r2 * cols + best_c] = t
+                r2 += 1u64
+            }
+        }
+        let piv = mat[step * cols + step]
+        let r3 = step + 1u64
+        while r3 < rows {
+            let f = mat[r3 * cols + step] / piv
+            if f.abs() >= 1e-18 {
+                let c2 = step
+                while c2 < cols { mat[r3 * cols + c2] -= f * mat[step * cols + c2]; c2 += 1u64 }
+            }
+            r3 += 1u64
+        }
+        rank += 1u64
+        step += 1u64
+    }
+    rank
+}
+
+fn push_unique_u32(mut vec: Vec<u32>, v: u32) {
+    let i = 0u64
+    while i < vec.len() {
+        if vec[i] == v { return }
+        i += 1u64
+    }
+    vec.push(v)
+}
+
+/// Counts exact geometric solution-branch inversions in `candidate` relative to `orig`
+/// (reversing non-angle-driven lines, flipping topological corner `orient2d_sign`, or
+/// flipping tangent-line/circle half-planes).
+pub fn Sketch2D.count_branch_flips_vs(orig: Sketch2D, candidate: Sketch2D) -> u64 {
+    let flips = 0u64
+    let angle_lines: Vec<u32> = Vec.new()
+    let ci = 0u64
+    while ci < orig.constraints.len() {
+        match orig.constraints[ci] {
+            SketchConstraint.Angle { line_a, line_b, .. } => {
+                push_unique_u32(mut angle_lines, line_a)
+                push_unique_u32(mut angle_lines, line_b)
+            }
+            _ => {}
+        }
+        ci += 1u64
+    }
+
+    // 1. Line direction reversals on non-angle-driven lines
+    let ei = 0u64
+    while ei < orig.entities.len() {
+        match orig.entities[ei] {
+            SketchEntity.Line { id, start, end, .. } => {
+                let is_ang = false
+                let ai = 0u64
+                while ai < angle_lines.len() { if angle_lines[ai] == id { is_ang = true; break }; ai += 1u64 }
+                if !is_ang {
+                    match Sketch2D.point_coords(orig, start) {
+                        Option.Some(pa0) => match Sketch2D.point_coords(orig, end) {
+                            Option.Some(pb0) => match Sketch2D.point_coords(candidate, start) {
+                                Option.Some(pa1) => match Sketch2D.point_coords(candidate, end) {
+                                    Option.Some(pb1) => {
+                                        let d0 = [pb0[0] - pa0[0], pb0[1] - pa0[1]]
+                                        let d1 = [pb1[0] - pa1[0], pb1[1] - pa1[1]]
+                                        let l0 = (d0[0] * d0[0] + d0[1] * d0[1]).sqrt()
+                                        let l1 = (d1[0] * d1[0] + d1[1] * d1[1]).sqrt()
+                                        if l0 > 1e-3 && l1 > 1e-4 {
+                                            let dot = (d0[0] * d1[0] + d0[1] * d1[1]) / (l0 * l1)
+                                            if dot < -FRAC_1_SQRT_2 { flips += 1u64 }
+                                        }
+                                    }
+                                    Option.None => {}
+                                },
+                                Option.None => {}
+                            },
+                            Option.None => {}
+                        },
+                        Option.None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        ei += 1u64
+    }
+
+    // 2. Topological corner orientation flips via exact `orient2d_sign`
+    let pi = 0u64
+    while pi < orig.entities.len() {
+        match orig.entities[pi] {
+            SketchEntity.Point { id: pivot, .. } => {
+                let nbrs: Vec<u32> = Vec.new()
+                let li = 0u64
+                while li < orig.entities.len() {
+                    match orig.entities[li] {
+                        SketchEntity.Line { start, end, .. } => {
+                            if start == pivot { push_unique_u32(mut nbrs, end) }
+                            else if end == pivot { push_unique_u32(mut nbrs, start) }
+                        }
+                        _ => {}
+                    }
+                    li += 1u64
+                }
+                if nbrs.len() >= 2u64 {
+                    match Sketch2D.point_coords(orig, pivot) {
+                        Option.Some(p0) => match Sketch2D.point_coords(candidate, pivot) {
+                            Option.Some(p1) => {
+                                let m = if nbrs.len() < 12u64 { nbrs.len() } else { 12u64 }
+                                let a_i = 0u64
+                                while a_i < m {
+                                    match Sketch2D.point_coords(orig, nbrs[a_i]) {
+                                        Option.Some(a0) => match Sketch2D.point_coords(candidate, nbrs[a_i]) {
+                                            Option.Some(a1) => {
+                                                let c_i = a_i + 1u64
+                                                while c_i < m {
+                                                    match Sketch2D.point_coords(orig, nbrs[c_i]) {
+                                                        Option.Some(c0) => match Sketch2D.point_coords(candidate, nbrs[c_i]) {
+                                                            Option.Some(c1) => {
+                                                                let va0 = [a0[0] - p0[0], a0[1] - p0[1]]
+                                                                let vc0 = [c0[0] - p0[0], c0[1] - p0[1]]
+                                                                let la0 = (va0[0] * va0[0] + va0[1] * va0[1]).sqrt()
+                                                                let lc0 = (vc0[0] * vc0[0] + vc0[1] * vc0[1]).sqrt()
+                                                                let cr0 = va0[0] * vc0[1] - va0[1] * vc0[0]
+                                                                if la0 > 1e-3 && lc0 > 1e-3 && cr0.abs() > 0.02 * la0 * lc0 {
+                                                                    let s0 = match cad_sketch.exact.orient2d_sign(p0, a0, c0) { Option.Some(v) => v, Option.None => 0i32 }
+                                                                    let s1 = match cad_sketch.exact.orient2d_sign(p1, a1, c1) { Option.Some(v) => v, Option.None => 0i32 }
+                                                                    let va1 = [a1[0] - p1[0], a1[1] - p1[1]]
+                                                                    let vc1 = [c1[0] - p1[0], c1[1] - p1[1]]
+                                                                    let la1 = (va1[0] * va1[0] + va1[1] * va1[1]).sqrt()
+                                                                    let lc1 = (vc1[0] * vc1[0] + vc1[1] * vc1[1]).sqrt()
+                                                                    let cr1 = va1[0] * vc1[1] - va1[1] * vc1[0]
+                                                                    if s0 != 0i32 && s1 == -s0 && la1 > 1e-4 && lc1 > 1e-4 && cr1.abs() > 0.01 * la1 * lc1 {
+                                                                        flips += 1u64
+                                                                    }
+                                                                }
+                                                            }
+                                                            Option.None => {}
+                                                        },
+                                                        Option.None => {}
+                                                    }
+                                                    c_i += 1u64
+                                                }
+                                            }
+                                            Option.None => {}
+                                        },
+                                        Option.None => {}
+                                    }
+                                    a_i += 1u64
+                                }
+                            }
+                            Option.None => {}
+                        },
+                        Option.None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        pi += 1u64
+    }
+
+    // 3. Tangent-line / circle half-plane flips
+    let ti = 0u64
+    while ti < orig.constraints.len() {
+        match orig.constraints[ti] {
+            SketchConstraint.TangentLineCircle { line, circle, .. } => {
+                match Sketch2D.line_endpoints(orig, line) {
+                    Option.Some(el) => match circle_center_id(orig, circle) {
+                        Option.Some(cc) => {
+                            match Sketch2D.point_coords(orig, el[0]) {
+                                Option.Some(a0) => match Sketch2D.point_coords(orig, el[1]) {
+                                    Option.Some(b0) => match Sketch2D.point_coords(orig, cc) {
+                                        Option.Some(c0) => match Sketch2D.point_coords(candidate, el[0]) {
+                                            Option.Some(a1) => match Sketch2D.point_coords(candidate, el[1]) {
+                                                Option.Some(b1) => match Sketch2D.point_coords(candidate, cc) {
+                                                    Option.Some(c1) => {
+                                                        let dx0 = b0[0] - a0[0]
+                                                        let dy0 = b0[1] - a0[1]
+                                                        let l0 = (dx0 * dx0 + dy0 * dy0).sqrt()
+                                                        let dx1 = b1[0] - a1[0]
+                                                        let dy1 = b1[1] - a1[1]
+                                                        let l1 = (dx1 * dx1 + dy1 * dy1).sqrt()
+                                                        if l0 > 1e-3 && l1 > 1e-4 {
+                                                            let sd0 = ((c0[0] - a0[0]) * dy0 - (c0[1] - a0[1]) * dx0) / l0
+                                                            let sd1 = ((c1[0] - a1[0]) * dy1 - (c1[1] - a1[1]) * dx1) / l1
+                                                            let sgn0 = if sd0 >= 0.0 { 1.0 } else { -1.0 }
+                                                            if sd0.abs() > 1e-3 && sd1 * sgn0 < -1e-4 { flips += 1u64 }
+                                                        }
+                                                    }
+                                                    Option.None => {}
+                                                },
+                                                Option.None => {}
+                                            },
+                                            Option.None => {}
+                                        },
+                                        Option.None => {}
+                                    },
+                                    Option.None => {}
+                                },
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    },
+                    Option.None => {}
+                }
+            }
+            _ => {}
+        }
+        ti += 1u64
+    }
+    flips
+}
+
+/// Core Levenberg-Marquardt 2D constraint solver with exact Dual-AD Jacobians, complete-pivoting
+/// rank/DOF/redundancy classification, and exact `orient2d_sign` branch-flip auditing.
+pub fn Sketch2D.solve(mut sk: Sketch2D) -> SolveReport {
+    let orig_snapshot = sk.clone()
+    let map = build_solver_mapping(sk)
+    let x = map.x.clone()
+    let n_vars = x.len()
+    let lambda = 1e-4
+    let iters = 0u64
+
+    while iters < 80u64 && n_vars > 0u64 && sk.constraints.len() > 0u64 {
+        let sys = assemble_equations(sk, map, x)
+        let m = sys.residuals.len()
+        if m == 0u64 { break }
+        let max_r = 0.0
+        let cost = 0.0
+        let finite = true
+        let ri = 0u64
+        while ri < m {
+            let rv = sys.residuals[ri]
+            if !rv.is_finite() { finite = false; break }
+            if rv.abs() > max_r { max_r = rv.abs() }
+            cost += rv * rv
+            ri += 1u64
+        }
+        if !finite || max_r < 1e-9 { break }
+
+        // Build normal equations (J^T J + lambda I) dx = -J^T r
+        let h: Vec<f64> = Vec.with_capacity(n_vars * n_vars)
+        let hi = 0u64
+        while hi < n_vars * n_vars { h.push(0.0); hi += 1u64 }
+        let g: Vec<f64> = Vec.with_capacity(n_vars)
+        let gi = 0u64
+        while gi < n_vars { g.push(0.0); gi += 1u64 }
+
+        let r = 0u64
+        while r < m {
+            let rv = sys.residuals[r]
+            let a = 0u64
+            while a < n_vars {
+                let ja = sys.jac[r * n_vars + a]
+                if ja != 0.0 {
+                    g[a] -= ja * rv
+                    h[a * n_vars + a] += ja * ja
+                    let b = a + 1u64
+                    while b < n_vars {
+                        let jb = sys.jac[r * n_vars + b]
+                        if jb != 0.0 {
+                            let p = ja * jb
+                            h[a * n_vars + b] += p
+                            h[b * n_vars + a] += p
+                        }
+                        b += 1u64
+                    }
+                }
+                a += 1u64
+            }
+            r += 1u64
+        }
+        let di = 0u64
+        while di < n_vars { h[di * n_vars + di] += lambda; di += 1u64 }
+
+        let dx = match solve_linear_dense(mut h, mut g, n_vars) {
+            Option.Some(v) => v,
+            Option.None => { lambda = if lambda * 10.0 < 1e8 { lambda * 10.0 } else { 1e8 }; iters += 1u64; continue }
+        }
+        let max_dx = 0.0
+        let xi = 0u64
+        while xi < n_vars { if dx[xi].abs() > max_dx { max_dx = dx[xi].abs() }; xi += 1u64 }
+        if max_dx < 1e-11 { break }
+
+        let x_try: Vec<f64> = Vec.with_capacity(n_vars)
+        let k = 0u64
+        while k < n_vars { x_try.push(x[k] + dx[k]); k += 1u64 }
+        let sys_try = assemble_equations(sk, map, x_try)
+        let cost_try = 0.0
+        let ok_try = true
+        let ti = 0u64
+        while ti < sys_try.residuals.len() {
+            let rv = sys_try.residuals[ti]
+            if !rv.is_finite() { ok_try = false; break }
+            cost_try += rv * rv
+            ti += 1u64
+        }
+        if ok_try && cost_try < cost {
+            x = x_try
+            lambda = if lambda * 0.3 > 1e-11 { lambda * 0.3 } else { 1e-11 }
+        } else {
+            lambda = if lambda * 5.0 < 1e8 { lambda * 5.0 } else { 1e8 }
+        }
+        iters += 1u64
+    }
+
+    write_vars_to_sketch(mut sk, map, x)
+    let fin = assemble_equations(sk, map, x)
+    let m_fin = fin.residuals.len()
+    let max_res = 0.0
+    let has_nf = false
+    let conflicting: Vec<u32> = Vec.new()
+    let ri = 0u64
+    while ri < m_fin {
+        let rv = fin.residuals[ri]
+        if !rv.is_finite() {
+            has_nf = true
+            push_unique_u32(mut conflicting, fin.eq_cid[ri])
+        } else {
+            if rv.abs() > max_res { max_res = rv.abs() }
+            if rv.abs() > 1e-5 { push_unique_u32(mut conflicting, fin.eq_cid[ri]) }
+        }
+        ri += 1u64
+    }
+
+    let jac_copy = fin.jac.clone()
+    let rank = dense_matrix_rank(mut jac_copy, m_fin, n_vars, 1e-6)
+    let redundant_eqs = if m_fin > rank { m_fin - rank } else { 0u64 }
+    let dof = n_vars.to_i32() - rank.to_i32()
+
+    // Identify redundant constraints incrementally by row rank growth
+    let redundant_cids: Vec<u32> = Vec.new()
+    if redundant_eqs > 0u64 && n_vars > 0u64 {
+        let basis_rows: Vec<u64> = Vec.new()
+        let prev_rk = 0u64
+        let eq_i = 0u64
+        while eq_i < m_fin {
+            basis_rows.push(eq_i)
+            let sub: Vec<f64> = Vec.with_capacity(basis_rows.len() * n_vars)
+            let bi = 0u64
+            while bi < basis_rows.len() {
+                let row_idx = basis_rows[bi]
+                let c = 0u64
+                while c < n_vars { sub.push(fin.jac[row_idx * n_vars + c]); c += 1u64 }
+                bi += 1u64
+            }
+            let new_rk = dense_matrix_rank(mut sub, basis_rows.len(), n_vars, 1e-6)
+            if new_rk == prev_rk {
+                let _ = basis_rows.pop() ?? 0u64
+                push_unique_u32(mut redundant_cids, fin.eq_cid[eq_i])
+            } else {
+                prev_rk = new_rk
+            }
+            eq_i += 1u64
+        }
+    }
+
+    let status = if has_nf || max_res > 1e-5 {
+        if redundant_eqs > 0u64 { SolveStatus.Inconsistent } else { SolveStatus.NotConverged }
+    } else if redundant_eqs > 0u64 {
+        SolveStatus.OverDefined
+    } else if dof <= 0i32 {
+        SolveStatus.FullyDefined
+    } else {
+        SolveStatus.UnderDefined
+    }
+
+    let flips = Sketch2D.count_branch_flips_vs(orig_snapshot, sk)
+    SolveReport {
+        status: status,
+        degrees_of_freedom: dof,
+        max_residual: if has_nf { 1e9 } else { max_res },
+        iterations: iters,
+        rank: rank,
+        num_variables: n_vars,
+        num_equations: m_fin,
+        redundant_equations: redundant_eqs,
+        conflicting_constraints: conflicting,
+        redundant_constraints: redundant_cids,
+        has_non_finite: has_nf,
+        branch_flips_detected: flips,
+        branch_preserved: flips == 0u64,
+    }
+}
+
+/// Transactional branch-policy solve: commits to `sk` ONLY when the solve converges cleanly
+/// AND satisfies `policy` (under `BranchPolicy.Preserve`, any geometric inversion rolls back `sk`!).
+pub fn Sketch2D.solve_with_policy(mut sk: Sketch2D, policy: BranchPolicy) -> (bool, SolveReport) {
+    let trial = sk.clone()
+    let rep = Sketch2D.solve(mut trial)
+    let clean = !rep.has_non_finite
+        && rep.max_residual <= 1e-5
+        && rep.status != SolveStatus.Inconsistent
+        && rep.status != SolveStatus.NotConverged
+    let branch_ok = match policy {
+        BranchPolicy.Preserve => rep.branch_preserved,
+        BranchPolicy.AllowExplicitFlip => true,
+        BranchPolicy.ExploreAlternatives => true,
+    }
+    if clean && branch_ok {
+        sk = trial
+        (true, rep)
+    } else {
+        (false, rep)
+    }
+}
+
+pub fn Sketch2D.solve_transactional(mut sk: Sketch2D) -> (bool, SolveReport) {
+    Sketch2D.solve_with_policy(mut sk, BranchPolicy.Preserve)
+}
+
+/// Deletion-based Minimal Unsatisfiable Subset (MUS) conflict diagnosis with deterministic probe budget.
+pub fn Sketch2D.analyze_conflicts_with_budget(sk: Sketch2D, max_probes: u64) -> ConflictAnalysis {
+    let base_trial = sk.clone()
+    let base = Sketch2D.solve(mut base_trial)
+    if base.has_non_finite { return ConflictAnalysis.NumericalFailure }
+    if base.status == SolveStatus.FullyDefined || base.status == SolveStatus.UnderDefined || base.status == SolveStatus.OverDefined {
+        return ConflictAnalysis.Consistent
+    }
+    if base.status == SolveStatus.NotConverged {
+        return ConflictAnalysis.SuspectedConflict(base.conflicting_constraints)
+    }
+    // Deletion-based MUS extraction
+    let active: Vec<u32> = Vec.with_capacity(sk.constraints.len())
+    let i = 0u64
+    while i < sk.constraints.len() { active.push(SketchConstraint.id(sk.constraints[i])); i += 1u64 }
+    let probes = 0u64
+    let idx = 0u64
+    while idx < active.len() {
+        if probes >= max_probes {
+            return ConflictAnalysis.BudgetExceeded(active)
+        }
+        let drop_id = active[idx]
+        let sub = sk.clone()
+        let keep: Vec<SketchConstraint> = Vec.new()
+        let ci = 0u64
+        while ci < sk.constraints.len() {
+            let cid = SketchConstraint.id(sk.constraints[ci])
+            let in_act = false
+            let ai = 0u64
+            while ai < active.len() { if active[ai] == cid && cid != drop_id { in_act = true; break }; ai += 1u64 }
+            if in_act { keep.push(sk.constraints[ci]) }
+            ci += 1u64
+        }
+        sub.constraints = keep
+        probes += 1u64
+        let rep = Sketch2D.solve(mut sub)
+        if rep.status == SolveStatus.Inconsistent {
+            // drop_id was NOT needed to preserve inconsistency -> permanently delete it from MUS
+            let next_act: Vec<u32> = Vec.new()
+            let ai = 0u64
+            while ai < active.len() { if active[ai] != drop_id { next_act.push(active[ai]) }; ai += 1u64 }
+            active = next_act
+        } else {
+            idx += 1u64
+        }
+    }
+    ConflictAnalysis.VerifiedMinimalCore(active)
+}
+
+fn status_rank(s: SolveStatus) -> u64 {
+    match s {
+        SolveStatus.FullyDefined => 4u64,
+        SolveStatus.UnderDefined => 3u64,
+        SolveStatus.OverDefined => 2u64,
+        SolveStatus.NotConverged => 1u64,
+        SolveStatus.Inconsistent => 0u64,
+    }
+}
+
+/// SketchXpert single-constraint deletion repair suggestions ranked by resulting solver health.
+pub fn Sketch2D.suggest_repairs(sk: Sketch2D, max_suggestions: u64) -> Vec<SketchRepairSuggestion> {
+    let base_cl = sk.clone()
+    let base = Sketch2D.solve(mut base_cl)
+    let out: Vec<SketchRepairSuggestion> = Vec.new()
+    if base.status == SolveStatus.FullyDefined || base.status == SolveStatus.UnderDefined {
+        return out
+    }
+    let cands: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < base.conflicting_constraints.len() { push_unique_u32(mut cands, base.conflicting_constraints[i]); i += 1u64 }
+    let j = 0u64
+    while j < base.redundant_constraints.len() { push_unique_u32(mut cands, base.redundant_constraints[j]); j += 1u64 }
+    if cands.len() == 0u64 {
+        let k = 0u64
+        while k < sk.constraints.len() { push_unique_u32(mut cands, SketchConstraint.id(sk.constraints[k])); k += 1u64 }
+    }
+
+    let ci = 0u64
+    while ci < cands.len() {
+        let cid = cands[ci]
+        let trial = sk.clone()
+        let _ = Sketch2D.remove_constraint(mut trial, cid)
+        let rep = Sketch2D.solve(mut trial)
+        let better = status_rank(rep.status) > status_rank(base.status)
+            || (status_rank(rep.status) == status_rank(base.status) && rep.max_residual + 1e-6 < base.max_residual)
+        if better {
+            let rem: Vec<u32> = Vec.new()
+            rem.push(cid)
+            out.push(SketchRepairSuggestion {
+                remove_constraint_ids: rem,
+                resulting_status: rep.status,
+                resulting_dof: rep.degrees_of_freedom,
+                resulting_max_residual: rep.max_residual,
+                reason_de: "Entfernen von Bedingung #${cid} loest Konflikt/Ueberbestimmung",
+            })
+        }
+        ci += 1u64
+    }
+
+    // Sort best suggestions first (highest status_rank, then lowest residual)
+    let si = 1u64
+    while si < out.len() {
+        let key = out[si].clone()
+        let sj = si
+        while sj > 0u64 {
+            let prev = out[sj - 1u64]
+            let prev_worse = status_rank(prev.resulting_status) < status_rank(key.resulting_status)
+                || (status_rank(prev.resulting_status) == status_rank(key.resulting_status) && prev.resulting_max_residual > key.resulting_max_residual)
+            if !prev_worse { break }
+            out[sj] = out[sj - 1u64].clone()
+            sj -= 1u64
+        }
+        out[sj] = key
+        si += 1u64
+    }
+    while out.len() > max_suggestions {
+        let _ = out.pop() ?? SketchRepairSuggestion {
+            remove_constraint_ids: Vec.new(),
+            resulting_status: SolveStatus.Inconsistent,
+            resulting_dof: 0i32,
+            resulting_max_residual: 0.0,
+            reason_de: "",
+        }
+    }
+    out
+}
+
+/// Applies the top-ranked SketchXpert repair atomically (never mutating `sk` unless health improves).
+pub fn Sketch2D.auto_repair(mut sk: Sketch2D) -> Option<SketchRepairSuggestion> {
+    let sugs = Sketch2D.suggest_repairs(sk, 1u64)
+    if sugs.len() == 0u64 { return Option<SketchRepairSuggestion>.None }
+    let best = sugs[0u64].clone()
+    let trial = sk.clone()
+    let i = 0u64
+    while i < best.remove_constraint_ids.len() {
+        let _ = Sketch2D.remove_constraint(mut trial, best.remove_constraint_ids[i])
+        i += 1u64
+    }
+    let _ = Sketch2D.solve(mut trial)
+    sk = trial
+    Option.Some(best)
+}
+
+/// Extracts closed 2D profiles (circles, rectangles, ellipses, splines, and closed line loops).
+pub fn Sketch2D.extract_profiles(sk: Sketch2D) -> Vec<ClosedProfile2D> {
+    let profiles: Vec<ClosedProfile2D> = Vec.new()
+    let line_ids: Vec<u32> = Vec.new()
+    let line_starts: Vec<u32> = Vec.new()
+    let line_ends: Vec<u32> = Vec.new()
+
+    let i = 0u64
+    while i < sk.entities.len() {
+        if !SketchEntity.is_construction(sk.entities[i]) {
+            match sk.entities[i] {
+                SketchEntity.Circle { id, center, radius, .. } => {
+                    match Sketch2D.point_coords(sk, center) {
+                        Option.Some(c) => {
+                            if radius > 1e-6 {
+                                profiles.push(ClosedProfile2D.Circle { entity_id: id, cx: c[0], cy: c[1], radius: radius })
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                SketchEntity.Rectangle { id, cx, cy, width, height, .. } => {
+                    if width > 1e-6 && height > 1e-6 {
+                        let hw = 0.5 * width
+                        let hh = 0.5 * height
+                        let pts: Vec<[f64; 2]> = Vec.new()
+                        pts.push([cx - hw, cy - hh])
+                        pts.push([cx + hw, cy - hh])
+                        pts.push([cx + hw, cy + hh])
+                        pts.push([cx - hw, cy + hh])
+                        let eids: Vec<u32> = Vec.new()
+                        eids.push(id)
+                        profiles.push(ClosedProfile2D.Polygon { entity_ids: eids, points: pts })
+                    }
+                }
+                SketchEntity.Ellipse { id, center, rx, ry, rotation_rad, .. } => {
+                    match Sketch2D.point_coords(sk, center) {
+                        Option.Some(c) => {
+                            if rx > 1e-6 && ry > 1e-6 {
+                                profiles.push(ClosedProfile2D.Ellipse { entity_id: id, cx: c[0], cy: c[1], rx: rx, ry: ry, rotation_rad: rotation_rad })
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                SketchEntity.Spline { id, control_points, closed, .. } => {
+                    if closed && control_points.len() >= 3u64 {
+                        let pts: Vec<[f64; 2]> = Vec.new()
+                        let ci = 0u64
+                        while ci < control_points.len() {
+                            match Sketch2D.point_coords(sk, control_points[ci]) {
+                                Option.Some(p) => pts.push(p),
+                                Option.None => {}
+                            }
+                            ci += 1u64
+                        }
+                        if pts.len() >= 3u64 {
+                            profiles.push(ClosedProfile2D.BSplineLoop { entity_id: id, control_points: pts })
+                        }
+                    }
+                }
+                SketchEntity.Line { id, start, end, .. } => {
+                    line_ids.push(id)
+                    line_starts.push(start)
+                    line_ends.push(end)
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+
+    // Chain closed Line loops into Polygon profiles
+    let used: Vec<bool> = Vec.with_capacity(line_ids.len())
+    let ui = 0u64
+    while ui < line_ids.len() { used.push(false); ui += 1u64 }
+    let seed = 0u64
+    while seed < line_ids.len() {
+        if !used[seed] {
+            used[seed] = true
+            let start_pid = line_starts[seed]
+            let cur_pid = line_ends[seed]
+            let loop_eids: Vec<u32> = Vec.new()
+            let loop_pids: Vec<u32> = Vec.new()
+            loop_eids.push(line_ids[seed])
+            loop_pids.push(start_pid)
+            let closed_ok = false
+            let steps = 0u64
+            while steps < line_ids.len() {
+                if cur_pid == start_pid && loop_eids.len() >= 3u64 { closed_ok = true; break }
+                loop_pids.push(cur_pid)
+                let found = false
+                let j = 0u64
+                while j < line_ids.len() {
+                    if !used[j] {
+                        if line_starts[j] == cur_pid {
+                            used[j] = true; loop_eids.push(line_ids[j]); cur_pid = line_ends[j]; found = true; break
+                        } else if line_ends[j] == cur_pid {
+                            used[j] = true; loop_eids.push(line_ids[j]); cur_pid = line_starts[j]; found = true; break
+                        }
+                    }
+                    j += 1u64
+                }
+                if !found { break }
+                steps += 1u64
+            }
+            if cur_pid == start_pid && loop_eids.len() >= 3u64 { closed_ok = true }
+            if closed_ok {
+                let pts: Vec<[f64; 2]> = Vec.new()
+                let pi = 0u64
+                while pi < loop_pids.len() {
+                    match Sketch2D.point_coords(sk, loop_pids[pi]) { Option.Some(p) => pts.push(p), Option.None => {} }
+                    pi += 1u64
+                }
+                if pts.len() >= 3u64 {
+                    profiles.push(ClosedProfile2D.Polygon { entity_ids: loop_eids, points: pts })
+                }
+            }
+        }
+        seed += 1u64
+    }
+    profiles
+}
+
+pub fn sample_ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64, rotation_rad: f64, segments: u64) -> Vec<[f64; 2]> {
+    let n = if segments < 8u64 { 8u64 } else if segments > 512u64 { 512u64 } else { segments }
+    let cr = rotation_rad.cos()
+    let sr = rotation_rad.sin()
+    let pts: Vec<[f64; 2]> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let th = TAU * i.to_f64() / n.to_f64()
+        let lx = rx * th.cos()
+        let ly = ry * th.sin()
+        pts.push([cx + lx * cr - ly * sr, cy + lx * sr + ly * cr])
+        i += 1u64
+    }
+    pts
+}
+
+pub fn Sketch2D.bounding_box(sk: Sketch2D) -> Option<BBox2D> {
+    let lo: [f64; 2] = [INF, INF]
+    let hi: [f64; 2] = [-INF, -INF]
+    let any = false
+    let i = 0u64
+    while i < sk.entities.len() {
+        match sk.entities[i] {
+            SketchEntity.Point { x, y, .. } => {
+                if x.is_finite() && y.is_finite() {
+                    if x < lo[0] { lo[0] = x }
+                    if x > hi[0] { hi[0] = x }
+                    if y < lo[1] { lo[1] = y }
+                    if y > hi[1] { hi[1] = y }
+                    any = true
+                }
+            }
+            SketchEntity.Circle { center, radius, .. } => {
+                match Sketch2D.point_coords(sk, center) {
+                    Option.Some(c) => {
+                        if c[0] - radius < lo[0] { lo[0] = c[0] - radius }
+                        if c[0] + radius > hi[0] { hi[0] = c[0] + radius }
+                        if c[1] - radius < lo[1] { lo[1] = c[1] - radius }
+                        if c[1] + radius > hi[1] { hi[1] = c[1] + radius }
+                        any = true
+                    }
+                    Option.None => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    if any { Option.Some(BBox2D { min: lo, max: hi }) } else { Option<BBox2D>.None }
+}

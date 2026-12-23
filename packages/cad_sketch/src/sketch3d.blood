@@ -1,0 +1,444 @@
+namespace cad_sketch.sketch3d
+
+// Pure-Blood 3D parametric sketch model for 3D guide paths (`Line3D` chains,
+// C1-continuous centripetal Catmull-Rom `Spline3D`, and exact analytical `Helix3D` coils).
+// 1:1 port of crates/hainbuch-sketch/src/sketch3d.rs.
+
+pub const MAX_SKETCH_DIM_MM: f64 = 1_000_000.0
+pub const MAX_HELIX_TURNS: f64 = 200.0
+const TAU: f64 = 6.28318530717958647692528676655900577
+const INF: f64 = 1.0e308
+
+@derive(std.Eq, std.Json)
+pub struct Sketch3DError {
+    pub message: str,
+}
+
+@derive(std.Copy)
+pub struct BBox3D {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+pub enum Sketch3DEntity {
+    Line3D { start: [f64; 3], end: [f64; 3], construction: bool },
+    Spline3D { points: Vec<[f64; 3]>, closed: bool, construction: bool },
+    Helix3D { origin: [f64; 3], axis: [f64; 3], radius_mm: f64, pitch_mm: f64, turns: f64, right_hand: bool },
+}
+
+pub struct Sketch3D {
+    pub entities: Vec<Sketch3DEntity>,
+}
+
+pub fn Sketch3D.new() -> Sketch3D {
+    Sketch3D { entities: Vec.new() }
+}
+
+fn is_valid_xyz(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[0].abs() <= MAX_SKETCH_DIM_MM
+        && p[1].is_finite() && p[1].abs() <= MAX_SKETCH_DIM_MM
+        && p[2].is_finite() && p[2].abs() <= MAX_SKETCH_DIM_MM
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let dz = b[2] - a[2]
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() { return Option<[f64; 3]>.None }
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    if !l.is_finite() || l < 1e-9 { Option<[f64; 3]>.None } else { Option.Some([v[0] / l, v[1] / l, v[2] / l]) }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn Sketch3D.add_line(
+    mut sk: Sketch3D,
+    start: [f64; 3],
+    end: [f64; 3],
+    construction: bool,
+) -> u64 fails { Sketch3DError } {
+    if !is_valid_xyz(start) || !is_valid_xyz(end) {
+        fail Sketch3DError { message: "Line3D endpoints must be finite and within +/-1000000 mm" }
+    }
+    let len = dist3(start, end)
+    if !len.is_finite() || len < 1e-6 {
+        fail Sketch3DError { message: "Line3D endpoints must not be coincident" }
+    }
+    let idx = sk.entities.len()
+    sk.entities.push(Sketch3DEntity.Line3D { start: start, end: end, construction: construction })
+    idx
+}
+
+@derive(std.Copy)
+pub struct Spline3DOptions {
+    pub closed: bool,
+    pub construction: bool,
+}
+
+pub fn Sketch3D.add_spline(
+    mut sk: Sketch3D,
+    points: [[f64; 3]],
+    opts: Spline3DOptions,
+) -> u64 fails { Sketch3DError } {
+    let min_pts = if opts.closed { 3u64 } else { 2u64 }
+    if points.len() < min_pts {
+        fail Sketch3DError { message: "Spline3D requires at least ${min_pts} points" }
+    }
+    if points.len() > 512u64 {
+        fail Sketch3DError { message: "Spline3D exceeds maximum control points (512)" }
+    }
+    let i = 0u64
+    while i < points.len() {
+        if !is_valid_xyz(points[i]) {
+            fail Sketch3DError { message: "Spline3D point #${i} must be finite and within +/-1000000 mm" }
+        }
+        i += 1u64
+    }
+    let distinct: Vec<[f64; 3]> = Vec.with_capacity(points.len())
+    let pi = 0u64
+    while pi < points.len() {
+        let p = points[pi]
+        if distinct.len() == 0u64 || dist3(distinct[distinct.len() - 1u64], p) >= 1e-6 {
+            distinct.push(p)
+        }
+        pi += 1u64
+    }
+    if opts.closed {
+        while distinct.len() > 1u64 && dist3(distinct[0u64], distinct[distinct.len() - 1u64]) < 1e-6 {
+            let _ = distinct.pop() ?? [0.0, 0.0, 0.0]
+        }
+    }
+    if distinct.len() < min_pts {
+        fail Sketch3DError { message: "Spline3D requires at least ${min_pts} distinct non-coincident points" }
+    }
+    let idx = sk.entities.len()
+    sk.entities.push(Sketch3DEntity.Spline3D {
+        points: distinct,
+        closed: opts.closed,
+        construction: opts.construction,
+    })
+    idx
+}
+
+pub fn Sketch3D.add_helix(
+    mut sk: Sketch3D,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius_mm: f64,
+    pitch_mm: f64,
+    turns: f64,
+    right_hand: bool,
+) -> u64 fails { Sketch3DError } {
+    if !is_valid_xyz(origin) {
+        fail Sketch3DError { message: "Helix3D origin must be finite and within +/-1000000 mm" }
+    }
+    let unit_axis = match normalize3(axis) {
+        Option.Some(u) => u,
+        Option.None => fail Sketch3DError { message: "Helix3D axis must be finite and non-zero" },
+    }
+    if !radius_mm.is_finite() || radius_mm <= 1e-3 || radius_mm > MAX_SKETCH_DIM_MM {
+        fail Sketch3DError { message: "Helix3D radius_mm out of range" }
+    }
+    if !pitch_mm.is_finite() || pitch_mm <= 1e-3 || pitch_mm > MAX_SKETCH_DIM_MM {
+        fail Sketch3DError { message: "Helix3D pitch_mm out of range" }
+    }
+    if !turns.is_finite() || turns <= 1e-3 || turns > MAX_HELIX_TURNS {
+        fail Sketch3DError { message: "Helix3D turns out of range" }
+    }
+    let total_h = pitch_mm * turns
+    if !total_h.is_finite() || total_h > MAX_SKETCH_DIM_MM {
+        fail Sketch3DError { message: "Helix3D total height exceeds +/-1000000 mm" }
+    }
+    let idx = sk.entities.len()
+    sk.entities.push(Sketch3DEntity.Helix3D {
+        origin: origin,
+        axis: unit_axis,
+        radius_mm: radius_mm,
+        pitch_mm: pitch_mm,
+        turns: turns,
+        right_hand: right_hand,
+    })
+    idx
+}
+
+fn catmull_rom_3d(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], u: f64) -> [f64; 3] {
+    let d12 = dist3(p1, p2)
+    if d12 < 1e-9 { return lerp3(p1, p2, u) }
+    let dt01 = max_f64(dist3(p0, p1).sqrt(), 1e-6)
+    let dt12 = d12.sqrt()
+    let dt23 = max_f64(dist3(p2, p3).sqrt(), 1e-6)
+    let t1 = dt01
+    let t2 = t1 + dt12
+    let t3 = t2 + dt23
+    let t = t1 + u * (t2 - t1)
+    let a1 = lerp3(p0, p1, t / t1)
+    let a2 = lerp3(p1, p2, (t - t1) / (t2 - t1))
+    let a3 = lerp3(p2, p3, (t - t2) / (t3 - t2))
+    let b1 = lerp3(a1, a2, t / t2)
+    let b2 = lerp3(a2, a3, (t - t1) / (t3 - t1))
+    lerp3(b1, b2, (t - t1) / (t2 - t1))
+}
+
+pub fn evaluate_spline_3d(pts: [[f64; 3]], closed: bool, samples_per_span: u64) -> Vec<[f64; 3]> {
+    let n = pts.len()
+    if n == 0u64 { return Vec.new() }
+    let k = 0u64
+    while k < n {
+        if !pts[k][0].is_finite() || !pts[k][1].is_finite() || !pts[k][2].is_finite() { return Vec.new() }
+        k += 1u64
+    }
+    if n == 1u64 {
+        let single: Vec<[f64; 3]> = Vec.new()
+        single.push(pts[0u64])
+        return single
+    }
+    let steps = clamp_u64(samples_per_span, 1u64, 256u64)
+    if n == 2u64 {
+        let out: Vec<[f64; 3]> = Vec.new()
+        let s = 0u64
+        while s < steps { out.push(lerp3(pts[0u64], pts[1u64], s.to_f64() / steps.to_f64())); s += 1u64 }
+        if closed {
+            let s2 = 0u64
+            while s2 < steps { out.push(lerp3(pts[1u64], pts[0u64], s2.to_f64() / steps.to_f64())); s2 += 1u64 }
+        } else {
+            out.push(pts[1u64])
+        }
+        return out
+    }
+    let out: Vec<[f64; 3]> = Vec.new()
+    if closed {
+        let i = 0u64
+        while i < n {
+            let p0 = pts[(i + n - 1u64) % n]
+            let p1 = pts[i]
+            let p2 = pts[(i + 1u64) % n]
+            let p3 = pts[(i + 2u64) % n]
+            let s = 0u64
+            while s < steps {
+                out.push(catmull_rom_3d(p0, p1, p2, p3, s.to_f64() / steps.to_f64()))
+                s += 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        let i = 0u64
+        while i + 1u64 < n {
+            let p1 = pts[i]
+            let p2 = pts[i + 1u64]
+            let p0 = if i == 0u64 { [2.0 * p1[0] - p2[0], 2.0 * p1[1] - p2[1], 2.0 * p1[2] - p2[2]] } else { pts[i - 1u64] }
+            let p3 = if i + 2u64 >= n { [2.0 * p2[0] - p1[0], 2.0 * p2[1] - p1[1], 2.0 * p2[2] - p1[2]] } else { pts[i + 2u64] }
+            let s = 0u64
+            while s < steps {
+                out.push(catmull_rom_3d(p0, p1, p2, p3, s.to_f64() / steps.to_f64()))
+                s += 1u64
+            }
+            i += 1u64
+        }
+        out.push(pts[n - 1u64])
+    }
+    out
+}
+
+fn sample_helix_3d(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius_mm: f64,
+    pitch_mm: f64,
+    turns: f64,
+    right_hand: bool,
+    samples_per_span: u64,
+) -> Option<Vec<[f64; 3]>> {
+    let w = match normalize3(axis) { Option.Some(u) => u, Option.None => return Option<Vec<[f64; 3]>>.None }
+    let ref_v: [f64; 3] = if w[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let u = match normalize3(cross3(ref_v, w)) { Option.Some(v) => v, Option.None => return Option<Vec<[f64; 3]>>.None }
+    let v = cross3(w, u)
+    let per_turn = clamp_u64(samples_per_span, 24u64, 256u64)
+    let raw_steps = (turns * per_turn.to_f64()).ceil().to_u64()
+    let total_steps = if raw_steps < 2u64 { 2u64 } else { raw_steps }
+    let dir = if right_hand { 1.0 } else { -1.0 }
+    let out: Vec<[f64; 3]> = Vec.with_capacity(total_steps + 1u64)
+    let i = 0u64
+    while i <= total_steps {
+        let frac = i.to_f64() / total_steps.to_f64()
+        let angle = frac * turns * TAU * dir
+        let axial = frac * turns * pitch_mm
+        let ca = angle.cos()
+        let sa = angle.sin()
+        let pt = [
+            origin[0] + radius_mm * (ca * u[0] + sa * v[0]) + axial * w[0],
+            origin[1] + radius_mm * (ca * u[1] + sa * v[1]) + axial * w[1],
+            origin[2] + radius_mm * (ca * u[2] + sa * v[2]) + axial * w[2],
+        ]
+        if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
+            return Option<Vec<[f64; 3]>>.None
+        }
+        out.push(pt)
+        i += 1u64
+    }
+    Option.Some(out)
+}
+
+@derive(std.Copy)
+struct LineSeg3 {
+    a: [f64; 3],
+    b: [f64; 3],
+}
+
+pub fn Sketch3D.sample_spine_polylines(sk: Sketch3D, samples_per_span: u64) -> Vec<Vec<[f64; 3]>> {
+    let chain_tol = 1e-3
+    let polylines: Vec<Vec<[f64; 3]>> = Vec.new()
+    let line_segs: Vec<LineSeg3> = Vec.new()
+
+    let ei = 0u64
+    while ei < sk.entities.len() {
+        match sk.entities[ei] {
+            Sketch3DEntity.Line3D { start, end, construction } => {
+                if !construction && is_valid_xyz(start) && is_valid_xyz(end) && dist3(start, end) >= 1e-6 {
+                    line_segs.push(LineSeg3 { a: start, b: end })
+                }
+            }
+            Sketch3DEntity.Spline3D { points, closed, construction } => {
+                if !construction {
+                    let sampled = evaluate_spline_3d(points, closed, samples_per_span)
+                    if closed && sampled.len() >= 3u64 { sampled.push(sampled[0u64]) }
+                    if sampled.len() >= 2u64 { polylines.push(sampled) }
+                }
+            }
+            Sketch3DEntity.Helix3D { origin, axis, radius_mm, pitch_mm, turns, right_hand } => {
+                match sample_helix_3d(origin, axis, radius_mm, pitch_mm, turns, right_hand, samples_per_span) {
+                    Option.Some(s) => polylines.push(s),
+                    Option.None => {}
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    if line_segs.len() > 0u64 {
+        let used: Vec<bool> = Vec.with_capacity(line_segs.len())
+        let ui = 0u64
+        while ui < line_segs.len() { used.push(false); ui += 1u64 }
+        let chains: Vec<Vec<[f64; 3]>> = Vec.new()
+        let seed = 0u64
+        while seed < line_segs.len() {
+            if !used[seed] {
+                used[seed] = true
+                let chain: Vec<[f64; 3]> = Vec.new()
+                chain.push(line_segs[seed].a)
+                chain.push(line_segs[seed].b)
+                let fwd = true
+                while fwd {
+                    let tail = chain[chain.len() - 1u64]
+                    let ext = false
+                    let j = 0u64
+                    while j < line_segs.len() {
+                        if !used[j] {
+                            if dist3(tail, line_segs[j].a) <= chain_tol {
+                                used[j] = true; chain.push(line_segs[j].b); ext = true; break
+                            } else if dist3(tail, line_segs[j].b) <= chain_tol {
+                                used[j] = true; chain.push(line_segs[j].a); ext = true; break
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if !ext { fwd = false }
+                }
+                let bwd = true
+                while bwd {
+                    let head = chain[0u64]
+                    let ext = false
+                    let j = 0u64
+                    while j < line_segs.len() {
+                        if !used[j] {
+                            let prep = Option<[f64; 3]>.None
+                            if dist3(head, line_segs[j].b) <= chain_tol {
+                                used[j] = true; prep = Option.Some(line_segs[j].a)
+                            } else if dist3(head, line_segs[j].a) <= chain_tol {
+                                used[j] = true; prep = Option.Some(line_segs[j].b)
+                            }
+                            match prep {
+                                Option.Some(np) => {
+                                    let nc: Vec<[f64; 3]> = Vec.with_capacity(chain.len() + 1u64)
+                                    nc.push(np)
+                                    let ci = 0u64
+                                    while ci < chain.len() { nc.push(chain[ci]); ci += 1u64 }
+                                    chain = nc
+                                    ext = true
+                                    break
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        j += 1u64
+                    }
+                    if !ext { bwd = false }
+                }
+                chains.push(chain)
+            }
+            seed += 1u64
+        }
+        let pi = 0u64
+        while pi < polylines.len() { chains.push(polylines[pi].clone()); pi += 1u64 }
+        return chains
+    }
+    polylines
+}
+
+pub fn Sketch3D.total_length_mm(sk: Sketch3D) -> f64 {
+    let polys = Sketch3D.sample_spine_polylines(sk, 36u64)
+    let total = 0.0
+    let pi = 0u64
+    while pi < polys.len() {
+        let i = 1u64
+        while i < polys[pi].len() {
+            let d = dist3(polys[pi][i - 1u64], polys[pi][i])
+            if d.is_finite() { total += d }
+            i += 1u64
+        }
+        pi += 1u64
+    }
+    total
+}
+
+pub fn Sketch3D.bounding_box(sk: Sketch3D) -> Option<BBox3D> {
+    let polys = Sketch3D.sample_spine_polylines(sk, 16u64)
+    let lo: [f64; 3] = [INF, INF, INF]
+    let hi: [f64; 3] = [-INF, -INF, -INF]
+    let any = false
+    let pi = 0u64
+    while pi < polys.len() {
+        let i = 0u64
+        while i < polys[pi].len() {
+            let p = polys[pi][i]
+            if is_valid_xyz(p) {
+                let k = 0u64
+                while k < 3u64 {
+                    lo[k] = min_f64(lo[k], p[k])
+                    hi[k] = max_f64(hi[k], p[k])
+                    k += 1u64
+                }
+                any = true
+            }
+            i += 1u64
+        }
+        pi += 1u64
+    }
+    if any { Option.Some(BBox3D { min: lo, max: hi }) } else { Option<BBox3D>.None }
+}
